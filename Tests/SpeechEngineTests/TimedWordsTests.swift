@@ -9,8 +9,10 @@ import Testing
 struct TimedWordsTests {
     typealias Segment = FileTests.Segment
 
-    func words(_ segments: [Segment], log: ModelLog = ModelLog()) async throws -> [TimedWord] {
-        let engine = SpeechEngine(loader: fakeLoader(log), dictionary: { _ in .empty })
+    func words(_ segments: [Segment], log: ModelLog = ModelLog(), entries: [DictionaryEntry] = [])
+        async throws -> [TimedWord] {
+        let snapshot = DictionarySnapshot(revision: 1, entries: entries)
+        let engine = SpeechEngine(loader: fakeLoader(log), dictionary: { _ in snapshot })
         let result = await within(30) { () async -> Result<[TimedWord], FileSpeechFailure> in
             do throws(FileSpeechFailure) {
                 return .success(try await engine.transcribeWords(open: {
@@ -35,6 +37,21 @@ struct TimedWordsTests {
         let heard = try await words([.tone(20), .silence(14), .tone(2)])
         #expect(heard.map(\.time) == (0..<36).map(Double.init))
         #expect(Set(heard.map(\.time)).count == heard.count)
+    }
+
+    /// The words are written as a dictation's are, spellings then casing (DESIGN §3.7), while that keeps one text
+    /// for each word heard; where a spelling would not, they get the dictionary's casing alone, and keep their times.
+    @Test func wordsAreWrittenAsTheDictionaryWritesThemWhileEachKeepsItsTime() async throws {
+        let plexa = DictionaryEntry(text: "Plexa", strength: 1, soundsLike: ["w1"])
+        let cased = DictionaryEntry(text: "W3", strength: 1)
+        let written = try await words([.tone(5)], entries: [plexa, cased])
+        #expect(written.map(\.text) == ["W0", "Plexa", "w2", "W3", "w4."])
+        #expect(written.map(\.time) == [0, 1, 2, 3, 4])
+
+        let joining = DictionaryEntry(text: "Quorb", strength: 1, soundsLike: ["w1 w2"])
+        let casedOnly = try await words([.tone(5)], entries: [joining, cased])
+        #expect(casedOnly.map(\.text) == ["W0", "w1", "w2", "W3", "w4."])
+        #expect(casedOnly.map(\.time) == [0, 1, 2, 3, 4])
     }
 
     @Test func aFileThatCannotBeOpenedFailsAtOnce() async throws {

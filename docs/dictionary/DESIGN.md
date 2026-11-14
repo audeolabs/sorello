@@ -910,10 +910,23 @@ are §1.2's; only its phrases are more. (`BiasGraph.phrases`;
   replacement.
 
 Casing restoration then runs on the result. Both run wherever §1.4 runs: on
-every dictation and on every verification re-decode, with the snapshot's
-entries. (`TranscriptRestorer.apply`, `SoundsLike.swift`;
-`SpeechEngine.finishWork`, `suggestCorrection` and `probeStrength`;
-`SoundsLikeTests.replacement`)
+every dictation, every transcribed file and every verification re-decode,
+with the snapshot's entries. The two scans are §1.4's one scan with other
+patterns (`WholeWordReplacer`), made once per snapshot, so a dictionary
+without spellings is written exactly as by casing alone.
+(`TranscriptRestorer`, `SoundsLike.swift`; `SpeechEngine.finishWork`,
+`suggestCorrection` and `probeStrength`; `SoundsLikeTests.replacement`)
+
+- **Progress.** A stream's settled text (ARCHITECTURE.md, section 5,
+  "Progress") is written the same way. A known word settles once no
+  spelling, and then no entry's casing over the spelled text, could join it
+  to a word not known yet. (`TranscriptRestorer.settle`;
+  `SoundsLikeTests.spellingsSettleWhatLaterWordsCannotChange`)
+- **Timed words.** A screen note's words (ARCHITECTURE.md, section 14) keep
+  one text for each word heard, so each keeps its time. When spellings
+  would change how many words there are, the words get casing alone.
+  (`SpeechEngine.transcribeWords`;
+  `TimedWordsTests.wordsAreWrittenAsTheDictionaryWritesThemWhileEachKeepsItsTime`)
 
 **Suggestions.** A correction candidate whose key is any entry's spelling
 is not offered, as if it were ignored: adding it would be refused.
