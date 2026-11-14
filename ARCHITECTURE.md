@@ -49,8 +49,10 @@ two apps share and what keeps them apart.
   `SpokenUnitFormatter` says exactly what it changes. All of these are
   small deterministic rules.
 - **Dictionary.** Names and terms bias the recognizer, each with its own
-  strength, optionally limited to chosen apps. When the user corrects a
-  word right after a dictation, Sorello can offer to add it.
+  strength, optionally limited to chosen apps. A word can list what it
+  sounds like: the wrong spellings the recognizer writes for it, which are
+  boosted with it and replaced by it. When the user corrects a word right
+  after a dictation, Sorello can offer to add it.
 - **Run Log.** The last 20 dictations are kept locally with their audio for
   playback and retry.
 - **Transcribe a file.** An audio or video file on the Mac becomes text, on
@@ -917,8 +919,9 @@ moved or written over, and its store works without it until it opens.
 
 - **Settings**: typed keys over `UserDefaults`, exposed as one observable
   `SettingsStore`.
-- **Dictionary**: `dictionary.json`. Entries, per-app limits, the ignore
-  list for suggestions. 1000 entries at most.
+- **Dictionary**: `dictionary.json`. Entries with their sounds-like
+  spellings, per-app limits, the ignore list for suggestions. 1000 entries
+  at most. A file from 0.0.1 loads unchanged.
 - **Macros**: `macros.json`.
 - **Run Log**: `history/index.json` and one 16 kHz WAV per entry. Twenty
   entries; older ones and their audio are deleted. It stores no app names.
@@ -1500,8 +1503,10 @@ the model the app has downloaded, whether the app is running or not.
   set. `sorello-transcribe` checks a synthetic recording end to end.
   It stays the developer's tool, as it was before the `sorello` command:
   it takes a model bundle with `--model` or downloads one with
-  `--download`, `--source` and `--pin`, and has `--word`, `--realtime`
-  and `--cpu`. Neither `make check` nor a workflow runs it, and no app
+  `--download`, `--source` and `--pin`, and has `--word`, `--sounds-like`,
+  `--realtime` and `--cpu`: `--word` and `--sounds-like` give it
+  dictionary words and their spellings, so boosting can be checked with
+  the real model. Neither `make check` nor a workflow runs it, and no app
   carries it. It reads files as `FileTranscriber` does.
 - A file's transcription is tested with a fake model: the text is the
   one the same audio gives as a recording, read pieces never pile up
