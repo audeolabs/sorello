@@ -249,6 +249,13 @@ enum SessionCountdown {
 enum OnboardingMicrophoneStep {
     static let title = "Microphone"
 
+    static func explanation(keyboardDictationAvailable: Bool) -> String {
+        if keyboardDictationAvailable {
+            return "Dictation recording begins only when you tap Start. With Bluetooth headphones connected, the keyboard may turn on the microphone early so it is ready. Sorello processes audio in memory on this iPhone and never saves or sends it."
+        }
+        return "Only during a session you start."
+    }
+
     /// The main pill: Continue (to the system prompt while the choice is open), or Open Settings once it is off.
     static func primaryButton(_ permission: CapturePermission) -> String {
         permission == .denied ? "Open Settings" : "Continue"

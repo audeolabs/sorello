@@ -1599,10 +1599,13 @@ Notes).
   - Onboarding: the privacy promise as three glyphs, microphone permission
     (the step's pill reads Continue, never "Allow": the system prompt that
     follows asks, as App Review guideline 5.1.1(iv) requires; Open Settings
-    once access is off),
+    once access is off). In a build with in-keyboard dictation, this screen
+    explains before the system prompt that Bluetooth headphones can cause
+    the visible keyboard to ready the microphone before Start and that
+    dictation audio is only taken from the tap. Onboarding also covers
     enabling the keyboard and Full Access, and model preparation with
     progress and an estimate from the last preparation; the user can finish
-    onboarding while it continues. One line under each headline; no step
+    onboarding while it continues. A short explanation under each headline; no step
     glyph on a small iPhone or at accessibility sizes. The main pill sits at
     one height on every step. Finishing cross-fades to Home.
   - Home: the session card as the Live Activity's Lock Screen shows a
@@ -4956,8 +4959,10 @@ app reads only the count. The models are fixed.
    duration or when the keyboard has been gone too long; a voice note ends at
    its cap, and never outlives the session's Live Activity. Device lock
    cancels a dictation in progress and admits none until unlock, and lets a
-   voice note go on; the session ends at idle expiry. In the keyboard,
-   capture runs only from the user's mic tap to Stop, Cancel, the maximum
+   voice note go on; the session ends at idle expiry. In the visible keyboard,
+   a Bluetooth microphone hold can open an input before Start under the
+   conditions in [In-keyboard dictation](#in-keyboard-dictation-experiment).
+   The hold posts no samples. Recording runs only from the user's mic tap to Stop, Cancel, the maximum
    duration, the keyboard hiding or the first status it reads in which the
    host owns the microphone,
    whichever comes first, only while the keyboard is visible, and never

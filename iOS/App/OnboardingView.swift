@@ -110,9 +110,14 @@ struct OnboardingView: View {
     }
 
     private func microphone(compact: Bool) -> some View {
-        VStack(spacing: 22) {
+        #if SORELLO_KEYBOARD_DICTATION
+        let explanation = OnboardingMicrophoneStep.explanation(keyboardDictationAvailable: true)
+        #else
+        let explanation = OnboardingMicrophoneStep.explanation(keyboardDictationAvailable: false)
+        #endif
+        return VStack(spacing: 22) {
             if !compact { HeroSymbol(systemName: "mic") }
-            StepTitle(title: OnboardingMicrophoneStep.title, line: "Only during a session you start.")
+            StepTitle(title: OnboardingMicrophoneStep.title, line: LocalizedStringKey(explanation))
             HStack(spacing: 12) {
                 SymbolTile(systemName: permissionSymbol, tint: permission == .denied ? Theme.ember : .white)
                 Text(permissionText).font(.body.weight(.medium))
@@ -277,7 +282,7 @@ private struct StepTitle: View {
     }
 }
 
-/// A step's one line under its headline.
+/// A step's explanation under its headline.
 private struct StepLine: View {
     var text: LocalizedStringKey
 
