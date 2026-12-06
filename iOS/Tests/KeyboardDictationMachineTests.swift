@@ -16,6 +16,7 @@ enum KeyboardDictationMachineTests {
             ("startupTimeoutCountsOnlyInStarting", testStartupTimeoutCountsOnlyInStarting),
             ("startupTimeoutGoesToTheHostOnlyWhileBound", testStartupTimeoutGoesToTheHostOnlyWhileBound),
             ("captureFailuresDependOnThePhase", testCaptureFailuresDependOnThePhase),
+            ("startingCaptureFailureRetriesOnceWhenAllowed", testStartingCaptureFailureRetriesOnceWhenAllowed),
             ("anAudioGapLosesCaptureOnlyWhileItIsOpen", testAnAudioGapLosesCaptureOnlyWhileItIsOpen),
             ("theMaximumDurationStopsAsIfTapped", testTheMaximumDurationStopsAsIfTapped),
             ("noResultWithinTheFinishTimeoutFails", testNoResultWithinTheFinishTimeoutFails),
@@ -234,6 +235,30 @@ enum KeyboardDictationMachineTests {
         // A new tap clears the shown failure.
         _ = recording.handle(.tap(attempt: UUID(), documentID: nil), at: 3)
         TestSupport.expectEqual(recording.mode(at: 3, wallNow: wall), .starting)
+    }
+
+    private static func testStartingCaptureFailureRetriesOnceWhenAllowed() {
+        var (machine, id) = started()
+        // First retryable failure in starting reopens capture under the same attempt and startup deadline.
+        TestSupport.expectEqual(machine.handle(.captureFailed(attempt: id, mayRetry: true), at: 1), [.reopenCapture(id)])
+        TestSupport.expectEqual(machine.phase, .starting)
+        TestSupport.expectEqual(machine.runningAttemptID, id)
+        TestSupport.expect(!machine.lastEndedCaptureUnavailable, "a retried failure stuck as captureUnavailable")
+        TestSupport.expectEqual(machine.nextDeadline, KeyboardDictationTiming.startupTimeout)
+        // A second failure does not retry again: it ends with captureUnavailable and falls back to the host.
+        TestSupport.expectEqual(machine.handle(.captureFailed(attempt: id, mayRetry: true), at: 2),
+                                [.tearDown(id), .outcome(.captureUnavailable, id), .handToHost(documentID: Fixture.documentA)])
+        TestSupport.expect(machine.lastEndedCaptureUnavailable, "second failure was not remembered")
+        // Audio arriving after a retry proceeds normally.
+        var (recovered, recoveredID) = started()
+        TestSupport.expectEqual(recovered.handle(.captureFailed(attempt: recoveredID, mayRetry: true), at: 1),
+                                [.reopenCapture(recoveredID)])
+        TestSupport.expectEqual(recovered.handle(.audio(attempt: recoveredID, level: 0.4), at: 1.5),
+                                [.step(.firstAudio, recoveredID)])
+        TestSupport.expectEqual(recovered.phase, .recording)
+        // Recording never retries even when mayRetry is true.
+        TestSupport.expectEqual(recovered.handle(.captureFailed(attempt: recoveredID, mayRetry: true), at: 2),
+                                [.tearDown(recoveredID), .outcome(.captureLost, recoveredID)])
     }
 
     private static func testAnAudioGapLosesCaptureOnlyWhileItIsOpen() {

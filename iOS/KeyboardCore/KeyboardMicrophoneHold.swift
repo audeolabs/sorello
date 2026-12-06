@@ -31,6 +31,26 @@ enum KeyboardMicrophoneHold {
         case bluetoothA2DP, bluetoothLE, bluetoothHFP, other
     }
 
+    /// Whether to keep a warm standby web view (no microphone open) ahead of a tap (ARCHITECTURE.md, "In-keyboard
+    /// dictation (experiment)", Capture, Warm standby). Pure; judged at every pass.
+    struct StandbyConditions: Equatable, Sendable {
+        /// The keyboard has appeared (`viewDidAppear`) and is not hiding.
+        var visible: Bool
+        /// A tap would dictate in the keyboard (`KeyboardDictationRoute.decide`).
+        var tapDictatesInKeyboard: Bool
+        /// An in-keyboard dictation is running (starting, recording or transcribing).
+        var dictationRunning: Bool
+        /// A Bluetooth microphone hold is open.
+        var holding: Bool
+        /// Standby failed, terminated or was released by a memory warning since the keyboard appeared.
+        var standbyUnavailable: Bool
+    }
+
+    static func shouldWarmStandby(_ conditions: StandbyConditions) -> Bool {
+        conditions.visible && conditions.tapDictatesInKeyboard && !conditions.dictationRunning
+            && !conditions.holding && !conditions.standbyUnavailable
+    }
+
     static func shouldHold(_ conditions: Conditions) -> Bool {
         conditions.visible && conditions.tapDictatesInKeyboard && conditions.useBuiltInMicrophone
             && conditions.bluetoothHeadphones && !conditions.dictationCapturing && !conditions.heldCaptureReported

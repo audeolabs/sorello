@@ -224,6 +224,9 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
         // the bar under the keyboard on Face ID iPhones. iOS ignores this until the
         // keyboard is connected to the text field, so it is set here, not in viewDidLoad.
         hasDictationKey = true
+        #if SORELLO_KEYBOARD_DICTATION
+        client.didAppear()
+        #endif
     }
 
     #if SORELLO_KEYBOARD_DICTATION

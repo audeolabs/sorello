@@ -2203,6 +2203,11 @@ unchanged and always wins.
     attempt and tear capture down, and then, only if the keyboard is still
     visible and the attempt's field binding still holds, go on as a host tap
     would ("Mic tap"), so the user is never stuck: nothing had been heard.
+    If the attempt took a held or standby web view and that capture fails or
+    ends in `starting` while the host does not own the microphone, the
+    machine retries once (`reopenCapture`) with a fresh web view under the
+    same attempt and startup deadline before failing with
+    `captureUnavailable`.
   - After the first audio, no well-formed chunk for
     `KeyboardDictationTiming.audioGap` (2 s), a malformed chunk, or a track
     that ends by itself is `captureLost`. These apply only while capture is
@@ -2232,20 +2237,50 @@ unchanged and always wins.
     last two show nothing.
 - **Capture** (`Keyboard/WebAudioCapture.swift`). A hidden `WKWebView`,
   1×1 pt and fully transparent, made for one dictation (or for the held
-  microphone below, which a dictation then takes), added to the keyboard's
-  view, and removed with its message handler when the dictation ends.
+  microphone or warm standby below, which a dictation then takes), added to
+  the keyboard's view, and removed with its message handler when the
+  dictation ends.
   - Its page is one fixed string compiled into the keyboard, loaded with
     `loadHTMLString` under the base URL `https://capture.sorello.invalid/`:
     an `https` origin, so the page is a secure context that may call
     `getUserMedia`, under a reserved top-level domain that never resolves.
     Nothing is interpolated into it, and nothing of the field, the text or
-    the settings is ever sent into the web view, beyond which of the three
-    fixed pages it is: `CapturePage.html`, where iOS chooses the input,
+    the settings is ever sent into the web view, beyond which of the four
+    fixed pages it is (`CapturePage.html`, where iOS chooses the input;
     `CapturePage.builtInMicrophoneHTML`, chosen at the tap while the shared
-    `useBuiltInMicrophone` reads on, or `CapturePage.heldMicrophoneHTML`
-    (below). The only scripts Swift runs in it are the fixed
-    `CapturePage.stopScript`, `CapturePage.recordScript` and
-    `CapturePage.holdScript`.
+    `useBuiltInMicrophone` reads on; `CapturePage.heldMicrophoneHTML`; or
+    `CapturePage.standbyHTML`) and, for standby, which fixed start script
+    runs (`CapturePage.startBuiltInScript` or
+    `CapturePage.startSystemScript`). The only scripts Swift runs in it are
+    the fixed `CapturePage.stopScript`, `CapturePage.recordScript`,
+    `CapturePage.holdScript`, `CapturePage.startBuiltInScript`,
+    `CapturePage.startSystemScript` and `CapturePage.holdBuiltInScript`.
+  - **Warm standby.** Spawning a `WKWebView` and its web-content process at
+    the tap adds several tenths of a second before capture even begins. So
+    once the keyboard has appeared (`viewDidAppear`, so `viewWillAppear`
+    never allocates a web view synchronously) and is not hiding, a tap would
+    dictate in the keyboard, no in-keyboard dictation is running (so standby
+    never competes with transcription at the seal), no held microphone is
+    open, and standby has not failed or been released by a memory warning
+    since the keyboard appeared (`KeyboardMicrophoneHold.shouldWarmStandby`,
+    KeyboardCore; pure, tested), the keyboard loads `CapturePage.standbyHTML`
+    ahead of time. Standby never calls `getUserMedia`, creates no audio
+    context, touches no microphone and shows no microphone indicator; its
+    `mayGrantMicrophone` returns false while idle. At a tap without a held
+    capture, the dictation takes the standby web view and runs
+    `CapturePage.startBuiltInScript` or `CapturePage.startSystemScript` (at
+    once, or as soon as the page finishes loading). If Bluetooth headphones
+    appear and a hold opens while standby is open, the hold takes the
+    standby web view and runs `CapturePage.holdBuiltInScript` instead of
+    making a second web view. A standby web view that fails or terminates
+    while idle is closed and not reopened until the keyboard next appears;
+    any memory warning (whether or not a dictation runs) also releases an
+    idle standby web view until the keyboard next appears. If a dictation
+    took a held or standby web view and that capture fails or ends before
+    any audio arrives (still in `starting`) while the host does not own the
+    microphone, the keyboard closes it, marks that warm path off until the
+    keyboard next appears, and the machine retries once (`reopenCapture`)
+    with a fresh web view for the same attempt before failing the attempt.
   - **Held microphone.** With Bluetooth headphones connected, iOS records
     from the headphones first and the switch to the iPhone takes most of a
     second (0.74–1.03 s from the tap on an iPhone 15 Pro with AirPods
@@ -2290,13 +2325,20 @@ unchanged and always wins.
     or, if the page has not loaded yet, as soon as it has. It records from
     the tap: no audio from before the tap is ever posted. If the record
     script fails, the capture reports `failed`. At the record script, the
-    page resumes its audio context if it is not running. While held, a
+    page resumes its audio context if it is not running, and if the page was
+    still waiting for a built-in track's label to settle, starts recording
+    on it at once while continuing to watch for a rename in the background.
+    While held, a
     track WebKit mutes or an audio context iOS interrupts (another app's
-    audio, a call, Siri) is reported as `ended`, and so is a muted track
-    at the record script: WebKit does not bring it back, so the held
+    audio, a call, Siri) is reported as `ended`, and so is an ended or muted
+    track or an interrupted audio context found at the record script
+    (reported directly as `ended`, even while switching): WebKit does not
+    bring it back, so the held
     capture would record nothing (seen in TestFlight build 14: music
     started while held, and no tap recorded until the keyboard was
-    reopened). A muted track while recording is left to the audio gap. The hold ends as soon as a condition stops holding, and when
+    reopened). Our own in-place switch from headphones to the iPhone never
+    reports that loss while held. A muted track while recording is left to
+    the audio gap. The hold ends as soon as a condition stops holding, and when
     the held capture reports anything other than audio (`failed`, `ended`,
     or a malformed message), after which the keyboard does not hold again
     until it next appears. A dictation that took the held capture gives it
@@ -2340,23 +2382,32 @@ unchanged and always wins.
     is not yet proof: WebKit names the first track from its list of inputs
     before iOS has settled the route, and renames it a few tenths of a
     second later (seen on an iPhone with Bluetooth headphones: "iPhone
-    Microphone" became the headphones about 0.3 s after the grant). So when
-    the track names the iPhone and another input is listed, the page keeps
-    the track unrecorded and reads its label again every
-    `sorelloSettleStep` (100 ms) for up to `sorelloSettleLimit` (1.5 s),
-    switching as above as soon as the label names something else, and
-    recording with the track if it still names the iPhone at the limit.
+    Microphone" became the headphones about 0.3 s after the grant). While
+    recording (`!sorelloHeld`), waiting out that settle window before
+    creating audio processing cuts off the start of speech (up to 1.5 s when
+    the route is already the iPhone): so when the track already names the
+    iPhone, recording starts at once while `enumerateDevices` runs and the
+    track's label is watched every `sorelloSettleStep` (100 ms) for up to
+    `sorelloSettleLimit` (1.5 s) whenever another input is listed. If the
+    label renames to something else during that window, the page switches to
+    the iPhone by its `deviceId` and hot-swaps the new stream onto the
+    existing audio context and processor, keeping the chunk sequence and
+    sample rate continuous; the first few tenths of a second before the
+    rename may therefore come from the headset, and nothing is posted while
+    the switch itself runs so `audioGap` still bounds a stuck switch. When
+    held (`sorelloHeld`), or when the first
+    track already names another input, it switches before starting audio
+    processing.
     A track that ended before recording starts, in that wait or any other,
     is reported as `ended`, the same as one that ends while recording, and
     nothing is recorded.
     With only the iPhone listed it records at once. With no input matching it
     records with the first track; if the second request fails, it asks
     once more as the first time and records with what that gives. Labels are read only
-    inside the page and never posted, and no audio is posted before the
-    choice is made. The UI delegate grants
+    inside the page and never posted. The UI delegate grants
     microphone capture only to the main frame of that origin in the web
-    view of the dictation currently running, and denies the camera and
-    every other request.
+    view of the dictation currently running (or an active Bluetooth hold),
+    and denies the camera and every other request.
   - The page posts the samples in chunks of at most 0.25 s through the one
     message handler. Swift accepts only well-formed chunks of at most that
     size from that web view's main frame, in order, and converts them
@@ -5085,7 +5136,12 @@ merge (AGENTS.md).
   dictation tapped as soon as the first stops records its first word with
   the indicator staying on between them, and the
   indicator goes when the headphones disconnect or the choice is turned
-  off. Ideally on iOS 26 and 27 and on iPhones with less
+  off. Without Bluetooth headphones (or with music playing over Bluetooth
+  headphones, so standby runs without a hold), the keyboard shows no
+  microphone indicator and music keeps playing while typing; a tap starts
+  recording without waiting out the 1.5 s settle window, and with Bluetooth
+  music playing Diagnostics still reports the iPhone microphone after the
+  hot-swap. Ideally on iOS 26 and 27 and on iPhones with less
   memory as well; until then, say which were tried.
 - **Voice notes:** making the vault (Face ID or the passcode as the
   fallback; without a passcode, nothing is made); the recovery code, and

@@ -127,6 +127,8 @@ final class KeyboardDictationClient: ObservableObject {
     private var modelCarried = false
     /// Set from `viewWillDisappear` until the keyboard appears again: no in-keyboard dictation starts meanwhile.
     private var hiding = false
+    /// Set once `viewDidAppear` has run: standby web-view warming waits until then so `viewWillAppear` stays fast.
+    private var hasAppeared = false
     /// The dictation the chip showed, by id: a host result's request, or an in-keyboard attempt.
     private var chipLocalAttempt: UUID?
     /// The last in-keyboard attempt, and when it began, for Cancel's bud and Undo (`dictationRequestID`).
@@ -168,6 +170,7 @@ final class KeyboardDictationClient: ObservableObject {
             useBuiltInMicrophone = settings?.useBuiltInMicrophone ?? true
             modelCarried = KeyboardSpeech.carriedModel() != nil
             hiding = false
+            hasAppeared = false
             #endif
             observations = [notifier.observe(.status) { [weak self] in self?.refresh() },
                             notifier.observe(.result) { [weak self] in self?.resultPosted() }]
@@ -189,9 +192,17 @@ final class KeyboardDictationClient: ObservableObject {
     }
 
     #if SORELLO_KEYBOARD_DICTATION
+    /// Call from `viewDidAppear`: allows warm standby to open after keyboard presentation has finished.
+    func didAppear() {
+        guard isVisible, !hiding, !hasAppeared else { return }
+        hasAppeared = true
+        refresh()
+    }
+
     /// Call from `viewWillDisappear`: hiding ends an in-keyboard dictation at once, and its waiting text goes.
     func willHide() {
         hiding = true
+        hasAppeared = false
         headphones.reset()
         local?.hide()
         chipLocalAttempt = nil
@@ -566,10 +577,22 @@ final class KeyboardDictationClient: ObservableObject {
                 conditions.otherAudioPlaying = AVAudioSession.sharedInstance().isOtherAudioPlaying
             }
         }
+        let holding: Bool
         if KeyboardMicrophoneHold.shouldHold(conditions) {
             localDictation()?.hold(true)
+            holding = local?.isHolding == true
         } else {
             local?.hold(false)
+            holding = false
+        }
+        let standby = KeyboardMicrophoneHold.StandbyConditions(
+            visible: conditions.visible && hasAppeared, tapDictatesInKeyboard: tapDictatesInKeyboard,
+            dictationRunning: local?.isRunning == true, holding: holding,
+            standbyUnavailable: local?.standbyUnavailable == true)
+        if KeyboardMicrophoneHold.shouldWarmStandby(standby) {
+            localDictation()?.warmStandby(true)
+        } else {
+            local?.warmStandby(false)
         }
     }
 
