@@ -44,10 +44,19 @@ final class KeyboardLocalDictation {
     /// opened before the tap, posting nothing until the tap's dictation takes it. Its token names it to its own grants.
     private var heldCapture: WebAudioCapture?
     private var heldToken: UUID?
+    /// Warm standby (Capture, Warm standby): a preloaded `WKWebView` with no microphone open, taken at the tap (or
+    /// promoted to a hold when Bluetooth headphones appear).
+    private var standbyCapture: WebAudioCapture?
+    private var standbyToken: UUID?
     /// The current dictation's capture is the held one it took at its tap, so it may give it back at its stop.
     private var captureTookHold = false
+    /// The current dictation's capture came from a held or standby web view: if it fails before any audio arrives,
+    /// retry once with a fresh web view for the same attempt.
+    private var captureTookPrewarmed = false
     /// A held capture reported something since the keyboard appeared: no holding again until it next appears.
     private(set) var heldCaptureReported = false
+    /// A standby web view failed or was released on a memory warning since the keyboard appeared.
+    private(set) var standbyUnavailable = false
     private var pipeline: KeyboardAudioPipeline?
     private var transcription: KeyboardTranscription?
     private var meter: LevelMeter?
@@ -105,17 +114,47 @@ final class KeyboardLocalDictation {
     func cancel(_ attemptID: UUID) { handle(.cancel(attempt: attemptID)) }
 
     /// Opens or closes the held microphone, as `KeyboardMicrophoneHold.shouldHold` judged at this pass. Never while a
-    /// dictation's capture is open, and never with a harness's page.
+    /// dictation's capture is open, and never with a harness's page. Promotes an open standby web view when available.
     func hold(_ shouldHold: Bool) {
         guard shouldHold, !machine.isCaptureOpen, !heldCaptureReported, capturePageOverride == nil else { return releaseHold() }
-        guard heldCapture == nil, let container = hooks.container() else { return }
+        guard heldCapture == nil else { return }
         let token = UUID()
         let handlers = heldHandlers(token)
+        if let standby = standbyCapture, standby.isOpen {
+            standbyCapture = nil
+            standbyToken = nil
+            heldCapture = standby
+            heldToken = token
+            standby.handOver(script: CapturePage.holdBuiltInScript, mayGrantMicrophone: handlers.mayGrantMicrophone,
+                             onMessage: handlers.onMessage)
+            return
+        }
+        releaseStandby()
+        guard let container = hooks.container() else { return }
         let held = WebAudioCapture(page: CapturePage.heldMicrophoneHTML, mayGrantMicrophone: handlers.mayGrantMicrophone,
                                    onMessage: handlers.onMessage)
         heldCapture = held
         heldToken = token
         held.open(in: container)
+    }
+
+    /// Opens or closes the warm standby web view (no microphone open), as `KeyboardMicrophoneHold.shouldWarmStandby`
+    /// judged at this pass. Never while a dictation is running or a Bluetooth hold is open, and never with a harness's
+    /// page.
+    func warmStandby(_ shouldWarm: Bool) {
+        guard shouldWarm, !machine.isRunning, heldCapture == nil, !standbyUnavailable, capturePageOverride == nil else {
+            return releaseStandby()
+        }
+        guard standbyCapture == nil, let container = hooks.container() else { return }
+        let token = UUID()
+        let standby = WebAudioCapture(page: CapturePage.standbyHTML, mayGrantMicrophone: { false }) { [weak self] _ in
+            guard let self, standbyToken == token else { return }
+            standbyUnavailable = true
+            releaseStandby()
+        }
+        standbyCapture = standby
+        standbyToken = token
+        standby.open(in: container)
     }
 
     /// A held capture's grants and messages, under its token.
@@ -151,6 +190,7 @@ final class KeyboardLocalDictation {
         }
         self.capture = nil
         captureTookHold = false
+        captureTookPrewarmed = false
         return true
     }
 
@@ -160,10 +200,18 @@ final class KeyboardLocalDictation {
         heldToken = nil
     }
 
+    private func releaseStandby() {
+        standbyCapture?.close()
+        standbyCapture = nil
+        standbyToken = nil
+    }
+
     /// The keyboard is hiding: the dictation ends, its text goes, and the engine is released once its work has ended.
     func hide() {
         releaseHold()
+        releaseStandby()
         heldCaptureReported = false
+        standbyUnavailable = false
         handle(.hide)
         timer?.invalidate()
         timer = nil
@@ -174,8 +222,11 @@ final class KeyboardLocalDictation {
 
     func hostOwnsMicrophone() { handle(.hostOwnsMicrophone) }
 
-    /// A memory warning is counted while a dictation runs and does not end it; otherwise the engine is released.
+    /// A memory warning always releases any idle standby web view; while a dictation runs it is counted and does not
+    /// end the dictation, otherwise the engine is released too.
     func memoryWarning() {
+        standbyUnavailable = true
+        releaseStandby()
         guard machine.isRunning, var record else { return speech.release() }
         record.memoryWarnings = (record.memoryWarnings ?? 0) + 1
         self.record = record
@@ -236,6 +287,8 @@ final class KeyboardLocalDictation {
             write()
         case .openCapture(let id):
             openCapture(id)
+        case .reopenCapture(let id):
+            reopenCapture(id)
         case .loadModel(let id):
             loadModel(id)
         case .seal(let id):
@@ -266,30 +319,77 @@ final class KeyboardLocalDictation {
         self.pipeline = pipeline
         meter = nil
         inputLevels = KeyboardInputLevels()
-        let mayGrantMicrophone: () -> Bool = { [weak self] in
-            guard let self else { return false }
-            return machine.runningAttemptID == id && machine.isCaptureOpen && !hooks.hostOwnsMicrophone()
-        }
-        let onMessage: (CaptureMessageReader.Message) -> Void = { [weak self] message in self?.received(message, for: id) }
+        let handlers = attemptHandlers(id)
         // The held microphone chose the iPhone's as the built-in page would: the tap's dictation takes it and records
-        // from now on (from when its page has loaded). Otherwise the hold goes first: a new capture needs its microphone.
+        // from now on (from when its page has loaded).
         if let held = heldCapture, held.isOpen, capturePage == CapturePage.builtInMicrophoneHTML {
             heldCapture = nil
             heldToken = nil
-            held.handOver(mayGrantMicrophone: mayGrantMicrophone, onMessage: onMessage)
+            releaseStandby()
+            held.handOver(script: CapturePage.recordScript, mayGrantMicrophone: handlers.mayGrantMicrophone,
+                          onMessage: handlers.onMessage)
             capture = held
             captureTookHold = true
+            captureTookPrewarmed = true
+            return
+        }
+        // Otherwise take the warm standby web view when one is open, skipping web-view creation and load latency.
+        if let standby = standbyCapture, standby.isOpen, capturePageOverride == nil {
+            standbyCapture = nil
+            standbyToken = nil
+            releaseHold()
+            let script = CapturePage.startScript(useBuiltInMicrophone: capturePage == CapturePage.builtInMicrophoneHTML)
+            standby.handOver(script: script, mayGrantMicrophone: handlers.mayGrantMicrophone, onMessage: handlers.onMessage)
+            capture = standby
+            captureTookHold = false
+            captureTookPrewarmed = true
             return
         }
         releaseHold()
+        releaseStandby()
         captureTookHold = false
-        let capture = WebAudioCapture(page: capturePage, mayGrantMicrophone: mayGrantMicrophone, onMessage: onMessage)
-        self.capture = capture
-        guard let container = hooks.container() else {
+        captureTookPrewarmed = false
+        guard openFreshCapture(handlers: handlers) else {
             DispatchQueue.main.async { [weak self] in self?.handle(.captureFailed(attempt: id)) }
             return
         }
+    }
+
+    private func attemptHandlers(_ id: UUID)
+        -> (mayGrantMicrophone: () -> Bool, onMessage: (CaptureMessageReader.Message) -> Void) {
+        ({ [weak self] in
+            guard let self else { return false }
+            return machine.runningAttemptID == id && machine.isCaptureOpen && !hooks.hostOwnsMicrophone()
+        }, { [weak self] message in self?.received(message, for: id) })
+    }
+
+    private func openFreshCapture(
+        handlers: (mayGrantMicrophone: () -> Bool, onMessage: (CaptureMessageReader.Message) -> Void)
+    ) -> Bool {
+        let capture = WebAudioCapture(page: capturePage, mayGrantMicrophone: handlers.mayGrantMicrophone,
+                                      onMessage: handlers.onMessage)
+        self.capture = capture
+        guard let container = hooks.container() else {
+            self.capture = nil
+            return false
+        }
         capture.open(in: container)
+        return true
+    }
+
+    /// A held or standby web view failed or ended before any audio arrived: disable that warm path until the keyboard
+    /// next appears and open one fresh web view for the same attempt.
+    private func reopenCapture(_ id: UUID) {
+        if captureTookHold {
+            heldCaptureReported = true
+        } else {
+            standbyUnavailable = true
+        }
+        closeCapture()
+        guard openFreshCapture(handlers: attemptHandlers(id)) else {
+            DispatchQueue.main.async { [weak self] in self?.handle(.captureFailed(attempt: id)) }
+            return
+        }
     }
 
     private func loadModel(_ id: UUID) {
@@ -319,7 +419,11 @@ final class KeyboardLocalDictation {
             inputLevels.add(samples, rate: rate)
             hooks.level(meter.level)
         case .failed, .ended, .malformed:
-            handle(.captureFailed(attempt: id))
+            if hooks.hostOwnsMicrophone() {
+                handle(.hostOwnsMicrophone)
+                return
+            }
+            handle(.captureFailed(attempt: id, mayRetry: captureTookPrewarmed))
         }
     }
 
@@ -381,6 +485,7 @@ final class KeyboardLocalDictation {
         capture.close()
         self.capture = nil
         captureTookHold = false
+        captureTookPrewarmed = false
         captureClosedAt = Self.now
     }
 

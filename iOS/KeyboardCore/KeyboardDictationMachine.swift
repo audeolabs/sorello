@@ -57,7 +57,9 @@ struct KeyboardDictationMachine: Sendable {
         /// A well-formed chunk was accepted, with its level.
         case audio(attempt: UUID, level: Float)
         /// Capture failed (the web view could not capture, a track ended by itself, a malformed chunk, an overflow).
-        case captureFailed(attempt: UUID)
+        /// `mayRetry`: the failure came from a held or standby web view while the host does not own the microphone;
+        /// the machine allows one fresh-capture retry while still in `starting`.
+        case captureFailed(attempt: UUID, mayRetry: Bool = false)
         case modelLoading(attempt: UUID)
         case modelReady(attempt: UUID)
         case modelFailed(attempt: UUID)
@@ -82,6 +84,8 @@ struct KeyboardDictationMachine: Sendable {
     enum Effect: Equatable, Sendable {
         /// Make the web view and ask for audio.
         case openCapture(UUID)
+        /// A held or standby web view failed in `starting`: close it and open one fresh web view for the same attempt.
+        case reopenCapture(UUID)
         /// Load the engine, or use the loaded one, and stream once it is ready.
         case loadModel(UUID)
         /// Stop: close capture at once and seal the recording, then finish the transcription against it.
@@ -118,6 +122,7 @@ struct KeyboardDictationMachine: Sendable {
         var lastAudioAt: Instant?
         var stoppedAt: Instant?
         var level: Float = 0
+        var retriedCapture = false
     }
 
     private var attempt: Attempt?
@@ -164,10 +169,16 @@ struct KeyboardDictationMachine: Sendable {
             attempt = current
             return effects
 
-        case let .captureFailed(id):
-            guard let current = running(id) else { return [] }
+        case let .captureFailed(id, mayRetry):
+            guard var current = running(id) else { return [] }
             switch current.phase {
-            case .starting: return end(with: .captureUnavailable, at: now)
+            case .starting:
+                if mayRetry, !current.retriedCapture {
+                    current.retriedCapture = true
+                    attempt = current
+                    return [.reopenCapture(id)]
+                }
+                return end(with: .captureUnavailable, at: now)
             case .recording: return end(with: .captureLost, at: now)
             case .idle, .transcribing: return []
             }

@@ -27,14 +27,15 @@ final class WebAudioCapture: NSObject, WKNavigationDelegate, WKUIDelegate {
     private var initialLoadAllowed = false
     private var initialResponseAllowed = false
     private(set) var isOpen = false
-    /// The page has loaded, so its script, `sorelloRecord` included, is defined.
+    /// The page has loaded, so its scripts (`sorelloRecord`, `sorelloBegin`, etc.) are defined.
     private var isLoaded = false
-    /// Handed over before the page loaded: the record script runs once it has.
-    private var recordPending = false
+    /// Handed over before the page loaded: fixed scripts queued to run in order once it has.
+    private var pendingScripts: [String] = []
     /// The hold script has not yet finished: a hand-over waits for it.
     private var holdPending = false
-    /// A dictation's grants and messages, handed over while the hold script had not finished.
-    private var pendingHandOver: (mayGrantMicrophone: () -> Bool, onMessage: (CaptureMessageReader.Message) -> Void)?
+    /// A dictation's script, grants and messages, handed over while the hold script had not finished.
+    private var pendingHandOver: (script: String, mayGrantMicrophone: () -> Bool,
+                                  onMessage: (CaptureMessageReader.Message) -> Void)?
 
     init(page: String = CapturePage.html, mayGrantMicrophone: @escaping () -> Bool,
          onMessage: @escaping (CaptureMessageReader.Message) -> Void) {
@@ -66,26 +67,32 @@ final class WebAudioCapture: NSObject, WKNavigationDelegate, WKUIDelegate {
         webView.loadHTMLString(page, baseURL: CapturePage.baseURL)
     }
 
-    /// The tap's dictation takes a held capture: its grants and messages are the attempt's from now on, read afresh
-    /// (its chunks are numbered from 0), and the page records from now on (`CapturePage.recordScript`), or from when it
-    /// has loaded. Given back by a dictation whose hold script has not finished, it is taken once it has: WebKit
-    /// delivers the page's messages and the script's completion in order, so everything the last dictation's audio
-    /// processing posted goes to the hold, never to this attempt. A record script that fails is `failed`.
-    func handOver(mayGrantMicrophone: @escaping () -> Bool, onMessage: @escaping (CaptureMessageReader.Message) -> Void) {
+    /// Hands a warm or held capture over to its next owner (a dictation, or a standby page promoted to a hold): its
+    /// grants and messages belong to the new owner from now on, read afresh (chunks numbered from 0), and `script` runs
+    /// at once or as soon as the page finishes loading. Given back by a dictation whose hold script has not finished,
+    /// it is taken once it has: WebKit delivers the page's messages and the script's completion in order, so everything
+    /// the last dictation's audio processing posted goes to the hold, never to this attempt. A script that fails is
+    /// `failed`.
+    func handOver(script: String, mayGrantMicrophone: @escaping () -> Bool,
+                  onMessage: @escaping (CaptureMessageReader.Message) -> Void) {
         guard isOpen else { return }
         if holdPending {
-            pendingHandOver = (mayGrantMicrophone, onMessage)
+            pendingHandOver = (script, mayGrantMicrophone, onMessage)
             return
         }
         self.mayGrantMicrophone = mayGrantMicrophone
         self.onMessage = onMessage
         reader = CaptureMessageReader()
-        if isLoaded { runRecordScript() } else { recordPending = true }
+        if isLoaded {
+            runScript(script)
+        } else {
+            pendingScripts.append(script)
+        }
     }
 
-    private func runRecordScript() {
+    private func runScript(_ script: String) {
         guard let webView else { return }
-        webView.evaluateJavaScript(CapturePage.recordScript) { [weak self, weak webView] _, error in
+        webView.evaluateJavaScript(script) { [weak self, weak webView] _, error in
             guard error != nil, let self, let webView else { return }
             failed(webView)
         }
@@ -93,9 +100,9 @@ final class WebAudioCapture: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     /// The dictation that took it stopped recording: the hold takes it back, its grants and messages the hold's from
     /// now on, and the page posts nothing more (`CapturePage.holdScript`). False, changing nothing, if the page has not
-    /// loaded or its record script still waits for it. A hold script that fails is `failed`, to whoever has it then.
+    /// loaded or its hand-over script still waits for it. A hold script that fails is `failed`, to whoever has it then.
     func hold(mayGrantMicrophone: @escaping () -> Bool, onMessage: @escaping (CaptureMessageReader.Message) -> Void) -> Bool {
-        guard isOpen, isLoaded, !recordPending, !holdPending, let webView else { return false }
+        guard isOpen, isLoaded, pendingScripts.isEmpty, !holdPending, let webView else { return false }
         self.mayGrantMicrophone = mayGrantMicrophone
         self.onMessage = onMessage
         holdPending = true
@@ -105,10 +112,13 @@ final class WebAudioCapture: NSObject, WKNavigationDelegate, WKUIDelegate {
             let pending = pendingHandOver
             pendingHandOver = nil
             if error != nil {
-                if let pending { (self.mayGrantMicrophone, self.onMessage) = pending }
+                if let pending {
+                    self.mayGrantMicrophone = pending.mayGrantMicrophone
+                    self.onMessage = pending.onMessage
+                }
                 failed(webView)
             } else if let pending {
-                handOver(mayGrantMicrophone: pending.mayGrantMicrophone, onMessage: pending.onMessage)
+                handOver(script: pending.script, mayGrantMicrophone: pending.mayGrantMicrophone, onMessage: pending.onMessage)
             }
         }
         return true
@@ -169,9 +179,10 @@ final class WebAudioCapture: NSObject, WKNavigationDelegate, WKUIDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === self.webView, isOpen else { return }
         isLoaded = true
-        if recordPending {
-            recordPending = false
-            runRecordScript()
+        if !pendingScripts.isEmpty {
+            let scripts = pendingScripts
+            pendingScripts = []
+            runScript(scripts.joined(separator: " "))
         }
     }
 

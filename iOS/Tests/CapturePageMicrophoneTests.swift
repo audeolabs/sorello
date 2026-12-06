@@ -11,12 +11,12 @@ enum CapturePageMicrophoneTests {
             ("systemPageTakesTheInputIOSChooses", testSystemPageTakesTheInputIOSChooses),
             ("builtInPageSwitchesFromHeadphonesToTheIPhone", testBuiltInPageSwitchesFromHeadphonesToTheIPhone),
             ("builtInPageKeepsTheIPhoneWhenIOSChoseIt", testBuiltInPageKeepsTheIPhoneWhenIOSChoseIt),
-            ("builtInPageWaitsForWebKitToRenameTheTrack", testBuiltInPageWaitsForWebKitToRenameTheTrack),
+            ("builtInPageRecordsAtOnceAndHotSwapsOnLateRename", testBuiltInPageRecordsAtOnceAndHotSwapsOnLateRename),
             ("builtInPageRecordsWhatItHasWithoutOneIPhoneInput", testBuiltInPageRecordsWhatItHasWithoutOneIPhoneInput),
             ("builtInPageAsksAgainWhenTheIPhoneIsRefused", testBuiltInPageAsksAgainWhenTheIPhoneIsRefused),
             ("builtInPageFailsWhenEveryRequestIsRefused", testBuiltInPageFailsWhenEveryRequestIsRefused),
             ("stopWhileChoosingRecordsNothing", testStopWhileChoosingRecordsNothing),
-            ("stopWhileTheNameSettlesRecordsNothing", testStopWhileTheNameSettlesRecordsNothing),
+            ("stopWhileSettlingStopsWithoutSwitching", testStopWhileSettlingStopsWithoutSwitching),
             ("trackEndingWhileTheNameSettlesIsReported", testTrackEndingWhileTheNameSettlesIsReported),
             ("builtInPageReachesNothingOutsideIt", testBuiltInPageReachesNothingOutsideIt),
             ("heldPageSwitchesWithoutPosting", testHeldPageSwitchesWithoutPosting),
@@ -25,7 +25,9 @@ enum CapturePageMicrophoneTests {
             ("heldPageResumesSuspendedAudioAtTheTap", testHeldPageResumesSuspendedAudioAtTheTap),
             ("heldPageReportsALostTrackAsEnded", testHeldPageReportsALostTrackAsEnded),
             ("holdScriptHoldsTheMicrophoneForTheNextTap", testHoldScriptHoldsTheMicrophoneForTheNextTap),
-            ("holdScriptBeforeTheChoiceRecordsNothing", testHoldScriptBeforeTheChoiceRecordsNothing),
+            ("holdScriptWhileSettlingHotSwapsWhileHeld", testHoldScriptWhileSettlingHotSwapsWhileHeld),
+            ("standbyPageStartsNothingUntilScript", testStandbyPageStartsNothingUntilScript),
+            ("heldPageReportsInterruptedOrMutedStateAtRecordScript", testHeldPageReportsInterruptedOrMutedStateAtRecordScript),
         ]
     }
 
@@ -37,8 +39,8 @@ enum CapturePageMicrophoneTests {
     private static func testPageFollowsTheChoice() {
         TestSupport.expectEqual(CapturePage.page(useBuiltInMicrophone: true), CapturePage.builtInMicrophoneHTML)
         TestSupport.expectEqual(CapturePage.page(useBuiltInMicrophone: false), CapturePage.html)
-        let pages = [CapturePage.html, CapturePage.builtInMicrophoneHTML, CapturePage.heldMicrophoneHTML]
-        TestSupport.expectEqual(Set(pages).count, 3)
+        let pages = [CapturePage.html, CapturePage.builtInMicrophoneHTML, CapturePage.heldMicrophoneHTML, CapturePage.standbyHTML]
+        TestSupport.expectEqual(Set(pages).count, 4)
     }
 
     private static func testSystemPageTakesTheInputIOSChooses() {
@@ -82,26 +84,43 @@ enum CapturePageMicrophoneTests {
         TestSupport.expectEqual(alone.requestedDevices, [nil])
         TestSupport.expectEqual(alone.recordingFrom, iPhone.label)
         TestSupport.expectEqual(alone.recordingStartedAt, 0)
-        // Headphones listed too: the name is watched for 1.5 s, and still naming the iPhone, it records that track.
+        // Headphones listed too: recording starts at once (no 1.5 s stall), while the label is still watched.
         let run = Run(page: CapturePage.builtInMicrophoneHTML, devices: [iPhone, headset], systemChoice: iPhone)
         TestSupport.expectEqual(run.requestedDevices, [nil])
         TestSupport.expectEqual(run.recordingFrom, iPhone.label)
-        TestSupport.expect((1500 ... 1600).contains(run.recordingStartedAt ?? -1),
-                           "recording started at \(run.recordingStartedAt.map(String.init) ?? "never") ms, not at the 1.5 s limit")
-        TestSupport.expect(run.audioPosted, "the page posts no audio after the limit")
+        TestSupport.expectEqual(run.recordingStartedAt, 0)
+        TestSupport.expect(run.audioPosted, "the page posts no audio")
+        // Held (not recording yet): still waits out the 1.5 s settle window before making its audio context.
+        let held = Run(page: CapturePage.heldMicrophoneHTML, devices: [iPhone, headset], systemChoice: iPhone)
+        TestSupport.expectEqual(held.requestedDevices, [nil])
+        TestSupport.expect((1500 ... 1600).contains(held.recordingStartedAt ?? -1),
+                           "held context started at \(held.recordingStartedAt.map(String.init) ?? "never") ms, not at the 1.5 s limit")
+        TestSupport.expect(!held.audioPosted, "the held page posted audio before the tap")
     }
 
     /// Seen on an iPhone with Bluetooth headphones: WebKit named the first track "iPhone Microphone" while iOS routed
-    /// the headphones' microphone, and renamed it about 0.3 s after the grant.
-    private static func testBuiltInPageWaitsForWebKitToRenameTheTrack() {
+    /// the headphones' microphone, and renamed it about 0.3 s after the grant. Active recording starts at once and
+    /// hot-swaps onto the iPhone on the same audio context and processor once WebKit renames it, posting nothing while
+    /// the switch itself runs so `audioGap` still bounds a stuck switch.
+    private static func testBuiltInPageRecordsAtOnceAndHotSwapsOnLateRename() {
         for headphones in [airPods, headset] {
             let run = Run(page: CapturePage.builtInMicrophoneHTML, devices: [iPhone, headphones], systemChoice: iPhone,
-                          renamed: (to: headphones.label, atMilliseconds: 300))
+                          renamed: (to: headphones.label, atMilliseconds: 300), switchDelayMilliseconds: 500)
             TestSupport.expectEqual(run.requestedDevices, [nil, iPhone.id])
             TestSupport.expectEqual(run.recordingFrom, iPhone.label)
             TestSupport.expectEqual(run.liveTracks, [iPhone.label])
-            TestSupport.expect((300 ... 400).contains(run.recordingStartedAt ?? -1),
-                               "recording started at \(run.recordingStartedAt.map(String.init) ?? "never") ms, not just after the rename")
+            TestSupport.expectEqual(run.recordingStartedAt, 0)
+            TestSupport.expect((run.firstAudioPostAt ?? .max) < 300,
+                               "recording waited until \(run.firstAudioPostAt.map(String.init) ?? "never") ms instead of starting at once")
+            TestSupport.expectEqual(run.processorsMade, 1)
+            TestSupport.expectEqual(run.endedPosts, 0)
+            // Nothing is posted during the switch (300...790 ms), and chunk sequence numbers stay continuous across it.
+            let duringSwitch = run.audioPosts.filter { $0.at >= 300 && $0.at < 800 }
+            TestSupport.expect(duringSwitch.isEmpty, "the page posted silence during hot-swap at \(duringSwitch.map(\.at)) ms")
+            let afterSwitch = run.audioPosts.filter { $0.at >= 800 }
+            TestSupport.expect(!afterSwitch.isEmpty, "the page posted no audio after hot-swap")
+            TestSupport.expectEqual(run.audioPosts.map(\.seq), Array(0 ..< run.audioPosts.count))
+            TestSupport.expectEqual(run.lastAudioMic, "builtIn")
             TestSupport.expect(!run.postedText.contains(headphones.label), "the page posted a device's label")
         }
         // A rename after the limit is not waited for.
@@ -153,22 +172,33 @@ enum CapturePageMicrophoneTests {
         TestSupport.expect(!listing.failed && !listing.audioPosted, "a stopped page posted")
     }
 
-    private static func testStopWhileTheNameSettlesRecordsNothing() {
-        let run = Run(page: CapturePage.builtInMicrophoneHTML, devices: [iPhone, airPods], systemChoice: iPhone,
-                      renamed: (to: airPods.label, atMilliseconds: 600), stopAtMilliseconds: 300)
-        TestSupport.expectEqual(run.requestedDevices, [nil])
-        TestSupport.expectEqual(run.liveTracks, [])
-        TestSupport.expectEqual(run.recordingFrom, nil)
-        TestSupport.expect(!run.failed && !run.audioPosted, "a stopped page posted")
+    private static func testStopWhileSettlingStopsWithoutSwitching() {
+        // Held: stopping while settling posts nothing and never switches.
+        let held = Run(page: CapturePage.heldMicrophoneHTML, devices: [iPhone, airPods], systemChoice: iPhone,
+                       renamed: (to: airPods.label, atMilliseconds: 600), stopAtMilliseconds: 300)
+        TestSupport.expectEqual(held.requestedDevices, [nil])
+        TestSupport.expectEqual(held.liveTracks, [])
+        TestSupport.expectEqual(held.recordingFrom, nil)
+        TestSupport.expect(!held.failed && !held.audioPosted, "a stopped held page posted")
+        // Built-in: stopping at 300 ms tears down and never switches at 600 ms nor posts after the stop.
+        let active = Run(page: CapturePage.builtInMicrophoneHTML, devices: [iPhone, airPods], systemChoice: iPhone,
+                         renamed: (to: airPods.label, atMilliseconds: 600), stopAtMilliseconds: 300)
+        TestSupport.expectEqual(active.requestedDevices, [nil])
+        TestSupport.expectEqual(active.liveTracks, [])
+        TestSupport.expectEqual(active.recordingFrom, nil)
+        TestSupport.expect(!active.audioPosts.contains { $0.at >= 300 }, "a stopped page posted after stop")
     }
 
     /// The same checks as `CapturePage.html`'s (`KeyboardDictationAudioTests`), and its posts carry only fixed kinds.
     private static func testBuiltInPageReachesNothingOutsideIt() {
-        for page in [CapturePage.builtInMicrophoneHTML, CapturePage.heldMicrophoneHTML] { checkReachesNothingOutside(page) }
-        let held = CapturePage.heldMicrophoneHTML.lowercased()
-        for script in [CapturePage.recordScript, CapturePage.holdScript, CapturePage.stopScript] {
-            TestSupport.expect(held.contains("function " + script.lowercased().replacingOccurrences(of: ";", with: "")
-                .replacingOccurrences(of: "()", with: "(")), "the held page has no function for \(script)")
+        for page in [CapturePage.builtInMicrophoneHTML, CapturePage.heldMicrophoneHTML, CapturePage.standbyHTML] {
+            checkReachesNothingOutside(page)
+        }
+        let standby = CapturePage.standbyHTML.lowercased()
+        for script in [CapturePage.recordScript, CapturePage.holdScript, CapturePage.stopScript,
+                       CapturePage.startBuiltInScript, CapturePage.startSystemScript, CapturePage.holdBuiltInScript] {
+            let name = String(script.lowercased().prefix { $0 != "(" }) + "("
+            TestSupport.expect(standby.contains("function " + name), "the page has no function for \(script)")
         }
     }
 
@@ -200,15 +230,20 @@ enum CapturePageMicrophoneTests {
         }
     }
 
-    /// Headphones disconnecting, or a call taking the microphone, while the page waits: Swift hears `ended`, and
-    /// nothing records an ended track.
+    /// Headphones disconnecting, or a call taking the microphone, while the page waits: Swift hears `ended`, once,
+    /// and never switches afterwards.
     private static func testTrackEndingWhileTheNameSettlesIsReported() {
-        let run = Run(page: CapturePage.builtInMicrophoneHTML, devices: [iPhone, airPods], systemChoice: iPhone,
-                      endedAtMilliseconds: 300)
-        TestSupport.expectEqual(run.requestedDevices, [nil])
-        TestSupport.expectEqual(run.endedPosts, 1)
-        TestSupport.expectEqual(run.recordingFrom, nil)
-        TestSupport.expect(!run.audioPosted, "the page recorded an ended track")
+        let held = Run(page: CapturePage.heldMicrophoneHTML, devices: [iPhone, airPods], systemChoice: iPhone,
+                       endedAtMilliseconds: 300)
+        TestSupport.expectEqual(held.requestedDevices, [nil])
+        TestSupport.expectEqual(held.endedPosts, 1)
+        TestSupport.expectEqual(held.recordingFrom, nil)
+        TestSupport.expect(!held.audioPosted, "the held page recorded an ended track")
+        let active = Run(page: CapturePage.builtInMicrophoneHTML, devices: [iPhone, airPods], systemChoice: iPhone,
+                         endedAtMilliseconds: 300)
+        TestSupport.expectEqual(active.requestedDevices, [nil])
+        TestSupport.expectEqual(active.endedPosts, 1)
+        TestSupport.expectEqual(active.recordingFrom, nil)
     }
 
     /// The held page chooses the iPhone while the keyboard is up, and posts nothing until the tap.
@@ -243,13 +278,24 @@ enum CapturePageMicrophoneTests {
         TestSupport.expectEqual(run.firstAudioSequence, 0)
         // Its audio processing is made at the record script, so no buffer holds samples from before the tap.
         TestSupport.expectEqual(run.processorsMadeAt, [2000])
-        // A record script while the page still chooses: it records once the iPhone is chosen.
+        // A record script while the held page is still settling "iPhone Microphone": starts recording at the tap (100 ms),
+        // then hot-swaps to the iPhone at 300 ms without restarting the processor or breaking chunk sequence.
         let early = Run(page: CapturePage.heldMicrophoneHTML, devices: [iPhone, airPods], systemChoice: iPhone,
                         renamed: (to: airPods.label, atMilliseconds: 300), recordAtMilliseconds: 100)
         TestSupport.expectEqual(early.requestedDevices, [nil, iPhone.id])
         TestSupport.expectEqual(early.recordingFrom, iPhone.label)
-        TestSupport.expectEqual(early.processorsMadeAt, [300])
+        TestSupport.expectEqual(early.processorsMadeAt, [100])
+        TestSupport.expectEqual(early.firstAudioPostAt, 100)
         TestSupport.expectEqual(early.firstAudioSequence, 0)
+        TestSupport.expectEqual(early.audioPosts.map(\.seq), Array(0 ..< early.audioPosts.count))
+        TestSupport.expectEqual(early.endedPosts, 0)
+        // Same when WebKit never renames the track: records at 100 ms instead of stalling until 1500 ms.
+        let earlyStaysIPhone = Run(page: CapturePage.heldMicrophoneHTML, devices: [iPhone, airPods], systemChoice: iPhone,
+                                   recordAtMilliseconds: 100)
+        TestSupport.expectEqual(earlyStaysIPhone.requestedDevices, [nil])
+        TestSupport.expectEqual(earlyStaysIPhone.processorsMadeAt, [100])
+        TestSupport.expectEqual(earlyStaysIPhone.firstAudioPostAt, 100)
+        TestSupport.expectEqual(earlyStaysIPhone.firstAudioSequence, 0)
         // The other pages post from the start.
         let cold = Run(page: CapturePage.builtInMicrophoneHTML, devices: [iPhone, airPods], systemChoice: airPods)
         TestSupport.expect((cold.firstAudioPostAt ?? .max) < 1000, "the built-in page waited for a record script")
@@ -335,16 +381,80 @@ enum CapturePageMicrophoneTests {
         TestSupport.expect(!stopped.audioPosts.contains { $0.at >= 1200 }, "a stopped page posted")
     }
 
-    /// A dictation stopped while the page still chooses its input: the page makes no audio processing once chosen, and
-    /// records only from the next record script.
-    private static func testHoldScriptBeforeTheChoiceRecordsNothing() {
+    /// A dictation started and stopped while the held page still watches its label: stopping disconnects processing,
+    /// the late rename hot-swaps while held without posting, and the next tap records from the iPhone from seq 0.
+    private static func testHoldScriptWhileSettlingHotSwapsWhileHeld() {
         let run = Run(page: CapturePage.heldMicrophoneHTML, devices: [iPhone, airPods], systemChoice: iPhone,
                       renamed: (to: airPods.label, atMilliseconds: 300), recordAtMilliseconds: 100,
                       holdAtMilliseconds: 200, recordAgainAtMilliseconds: 2000)
         TestSupport.expectEqual(run.requestedDevices, [nil, iPhone.id])
-        TestSupport.expectEqual(run.processorsMadeAt, [2000])
-        TestSupport.expectEqual(run.firstAudioPostAt.map { $0 >= 2000 }, true)
-        TestSupport.expectEqual(run.firstAudioSequence, 0)
+        TestSupport.expectEqual(run.processorsMadeAt, [100, 2000])
+        let between = run.audioPosts.filter { $0.at >= 200 && $0.at < 2000 }
+        TestSupport.expect(between.isEmpty, "the page posted while held at \(between.map(\.at)) ms")
+        let second = run.audioPosts.filter { $0.at >= 2000 }
+        TestSupport.expect(!second.isEmpty, "the second dictation posted no audio")
+        TestSupport.expectEqual(second.map(\.seq), Array(0 ..< second.count))
+        TestSupport.expectEqual(run.recordingFrom, iPhone.label)
+    }
+
+    /// Standby loads the page without opening the microphone or creating an audio context, then starts built-in,
+    /// system, or held capture on the fixed script.
+    private static func testStandbyPageStartsNothingUntilScript() {
+        let idle = Run(page: CapturePage.standbyHTML, devices: [iPhone, airPods], systemChoice: airPods)
+        TestSupport.expectEqual(idle.requestedDevices, [])
+        TestSupport.expectEqual(idle.liveTracks, [])
+        TestSupport.expectEqual(idle.recordingStartedAt, nil)
+        TestSupport.expect(!idle.audioPosted && !idle.failed && idle.endedPosts == 0, "standby touched capture while idle")
+
+        let builtIn = Run(page: CapturePage.standbyHTML, devices: [iPhone, airPods], systemChoice: airPods,
+                          scripts: [(CapturePage.startBuiltInScript, 500)])
+        TestSupport.expectEqual(builtIn.requestedDevices, [nil, iPhone.id])
+        TestSupport.expectEqual(builtIn.recordingFrom, iPhone.label)
+        TestSupport.expect((builtIn.firstAudioPostAt ?? -1) >= 500, "standby posted before startBuiltInScript")
+        TestSupport.expectEqual(builtIn.firstAudioSequence, 0)
+
+        let system = Run(page: CapturePage.standbyHTML, devices: [iPhone, airPods], systemChoice: airPods,
+                         scripts: [(CapturePage.startSystemScript, 500)])
+        TestSupport.expectEqual(system.requestedDevices, [nil])
+        TestSupport.expectEqual(system.recordingFrom, airPods.label)
+        TestSupport.expect((system.firstAudioPostAt ?? -1) >= 500, "standby posted before startSystemScript")
+
+        let promoted = Run(page: CapturePage.standbyHTML, devices: [iPhone, airPods], systemChoice: airPods,
+                           scripts: [(CapturePage.holdBuiltInScript, 200), (CapturePage.recordScript, 1500)])
+        TestSupport.expectEqual(promoted.requestedDevices, [nil, iPhone.id])
+        TestSupport.expectEqual(promoted.recordingFrom, iPhone.label)
+        TestSupport.expect((promoted.firstAudioPostAt ?? -1) >= 1500, "promoted hold posted before recordScript")
+        TestSupport.expectEqual(promoted.firstAudioSequence, 0)
+    }
+
+    /// An interrupted context, a muted track (even before `AudioContext` exists), or an interrupted context while
+    /// switching is reported directly as `ended` at `sorelloRecord`, never swallowed or recorded as silence.
+    private static func testHeldPageReportsInterruptedOrMutedStateAtRecordScript() {
+        let interruptedDuringRecording = Run(page: CapturePage.heldMicrophoneHTML, devices: [iPhone, airPods],
+                                             systemChoice: airPods, recordAtMilliseconds: 500,
+                                             contextStateChange: (to: "interrupted", atMilliseconds: 800),
+                                             holdAtMilliseconds: 1000, recordAgainAtMilliseconds: 1500)
+        TestSupport.expect(interruptedDuringRecording.endedPosts >= 1,
+                           "an interrupted context carried into hold was not reported at the next tap")
+        TestSupport.expect(!interruptedDuringRecording.audioPosts.contains { $0.at >= 1500 },
+                           "recording started on an interrupted context")
+
+        // A muted track before AudioContext exists is still reported as ended (so Swift retries fresh).
+        let mutedWhileSettling = Run(page: CapturePage.heldMicrophoneHTML, devices: [iPhone, airPods], systemChoice: iPhone,
+                                     recordAtMilliseconds: 200, muted: (announced: false, atMilliseconds: 100))
+        TestSupport.expect(mutedWhileSettling.endedPosts >= 1, "a muted track while settling was not reported")
+        TestSupport.expect(!mutedWhileSettling.audioPosted, "a muted track while settling recorded silence")
+
+        // Interrupted context while a hot-swap is in flight: a tap must still report `ended`, never hang until timeout.
+        let tappedWhileSwitchingInterrupted = Run(
+            page: CapturePage.heldMicrophoneHTML, devices: [iPhone, airPods], systemChoice: iPhone,
+            renamed: (to: airPods.label, atMilliseconds: 300), recordAtMilliseconds: 100,
+            contextStateChange: (to: "interrupted", atMilliseconds: 400), holdAtMilliseconds: 200,
+            recordAgainAtMilliseconds: 500, switchDelayMilliseconds: 500)
+        TestSupport.expect(tappedWhileSwitchingInterrupted.endedPosts >= 1,
+                           "a tap on an interrupted context while switching was swallowed")
+        TestSupport.expect(!tappedWhileSwitchingInterrupted.audioPosts.contains { $0.at >= 500 },
+                           "recording started after interrupted tap while switching")
     }
 
     // MARK: Running a page
@@ -373,6 +483,10 @@ enum CapturePageMicrophoneTests {
         var processorsMade: Int { processorsMadeAt.count }
         /// The distinct `mic` words of the audio posts.
         var audioMics: [String] = []
+        /// The last `mic` word posted.
+        var lastAudioMic: String?
+        /// Buffer sizes passed to `createScriptProcessor`.
+        var processorSizes: [Int] = []
         /// Milliseconds of the harness's clock at the first `ended` post.
         var firstEndedAt: Int?
         /// Each audio post: the harness's clock then, in milliseconds, and its sequence number.
@@ -386,7 +500,8 @@ enum CapturePageMicrophoneTests {
              endedAtMilliseconds: Int? = nil, recordAtMilliseconds: Int? = nil,
              contextStateChange: (to: String, atMilliseconds: Int)? = nil,
              muted: (announced: Bool, atMilliseconds: Int)? = nil, holdAtMilliseconds: Int? = nil,
-             recordAgainAtMilliseconds: Int? = nil) {
+             recordAgainAtMilliseconds: Int? = nil, scripts: [(String, Int)] = [], sampleRate: Int = 48_000,
+             switchDelayMilliseconds: Int = 0) {
             guard let context = JSContext() else {
                 TestSupport.expect(false, "JavaScriptCore made no context")
                 return
@@ -409,12 +524,18 @@ enum CapturePageMicrophoneTests {
                 "contextStateAt": contextStateChange?.atMilliseconds ?? NSNull(),
                 "muteAnnounced": muted?.announced ?? false,
                 "muteAt": muted?.atMilliseconds ?? NSNull(),
+                "sampleRate": sampleRate,
+                "switchDelay": switchDelayMilliseconds,
             ]
             context.setObject(config, forKeyedSubscript: "harnessConfig" as NSString)
             context.evaluateScript(Self.standIns)
             context.evaluateScript(Self.script(of: page))
             // Promise jobs run as each evaluation ends. Each tick moves the clock 10 ms; 3 s settles every chain.
-            for _ in 0 ..< 300 { context.evaluateScript("harnessTick();") }
+            for step in 1 ... 300 {
+                let now = step * 10
+                for (source, at) in scripts where at == now { context.evaluateScript(source) }
+                context.evaluateScript("harnessTick();")
+            }
             context.evaluateScript("harnessDeliverAudio();")
             if let exception { TestSupport.expect(false, "the page threw: \(exception)") }
             let result = context.evaluateScript("JSON.stringify(harnessResult())")?.toString() ?? "{}"
@@ -435,7 +556,9 @@ enum CapturePageMicrophoneTests {
             firstAudioPostAt = object["firstAudioAt"] as? Int
             firstAudioSequence = object["firstAudioSeq"] as? Int
             processorsMadeAt = object["processorsMadeAt"] as? [Int] ?? []
+            processorSizes = object["processorSizes"] as? [Int] ?? []
             audioMics = object["audioMics"] as? [String] ?? []
+            lastAudioMic = object["lastAudioMic"] as? String
             firstEndedAt = object["firstEndedAt"] as? Int
             audioPosts = (object["audioPosts"] as? [[String: Int]] ?? []).map { (at: $0["at"] ?? -1, seq: $0["seq"] ?? -1) }
         }
@@ -478,6 +601,11 @@ enum CapturePageMicrophoneTests {
               if (harnessConfig.refused.indexOf(exact) >= 0) { return Promise.reject(new Error("refused")); }
               var device = harnessConfig.devices.filter(function (d) { return d.deviceId === exact; })[0];
               if (!device) { return Promise.reject(new Error("no such device")); }
+              if (harnessConfig.switchDelay > 0) {
+                return new Promise(function (resolve) {
+                  setTimeout(function () { resolve(harnessStream(device.label)); }, harnessConfig.switchDelay);
+                });
+              }
               return Promise.resolve(harnessStream(device.label));
             }
             if (harnessConfig.refuseSystemAfterFirst && harnessRequests.length > 1) {
@@ -506,7 +634,7 @@ enum CapturePageMicrophoneTests {
         } } } };
 
         function AudioContext() {
-          this.sampleRate = 48000;
+          this.sampleRate = harnessConfig.sampleRate || 48000;
           this.state = "running";
           this.destination = {};
           this.source = null;
@@ -521,9 +649,11 @@ enum CapturePageMicrophoneTests {
           return this.source;
         };
         var harnessProcessorsMadeAt = [];
+        var harnessProcessorSizes = [];
         // Every processor a context made, connected or not: a disconnected one may still be called once.
-        AudioContext.prototype.createScriptProcessor = function () {
+        AudioContext.prototype.createScriptProcessor = function (size) {
           harnessProcessorsMadeAt.push(harnessNow);
+          harnessProcessorSizes.push(size);
           this.processor = { onaudioprocess: null, connect: function () {}, disconnect: function () {} };
           this.processors = (this.processors || []).concat([this.processor]);
           return this.processor;
@@ -601,11 +731,16 @@ enum CapturePageMicrophoneTests {
             firstAudioAt: harnessFirstAudioAt,
             firstAudioSeq: harnessFirstAudioSeq,
             processorsMadeAt: harnessProcessorsMadeAt,
+            processorSizes: harnessProcessorSizes,
             audioPosts: harnessAudioPosts,
             firstEndedAt: harnessFirstEndedAt,
             audioMics: harnessPosts.filter(function (p) { return p.kind === "audio"; })
               .map(function (p) { return p.mic; })
-              .filter(function (m, i, all) { return all.indexOf(m) === i; })
+              .filter(function (m, i, all) { return all.indexOf(m) === i; }),
+            lastAudioMic: (function () {
+              var all = harnessPosts.filter(function (p) { return p.kind === "audio"; });
+              return all.length > 0 ? all[all.length - 1].mic : null;
+            })()
           };
         }
         """#

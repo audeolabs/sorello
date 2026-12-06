@@ -10,6 +10,7 @@ enum KeyboardMicrophoneHoldTests {
             ("headphonesStayForTheGrace", testHeadphonesStayForTheGrace),
             ("otherAudioKeepsAHoldFromOpeningOnly", testOtherAudioKeepsAHoldFromOpeningOnly),
             ("aClosedCaptureKeepsTheHoldOffForTheDelay", testAClosedCaptureKeepsTheHoldOffForTheDelay),
+            ("warmsStandbyWhenNotHolding", testWarmsStandbyWhenNotHolding),
         ]
     }
 
@@ -94,5 +95,24 @@ enum KeyboardMicrophoneHoldTests {
         _ = watch.observe(true, at: 30)
         watch.reset()
         TestSupport.expect(!watch.observe(false, at: 30.1), "headphones seen before the keyboard hid are present")
+    }
+
+    private static func testWarmsStandbyWhenNotHolding() {
+        let warm = KeyboardMicrophoneHold.StandbyConditions(
+            visible: true, tapDictatesInKeyboard: true, dictationRunning: false, holding: false, standbyUnavailable: false)
+        TestSupport.expect(KeyboardMicrophoneHold.shouldWarmStandby(warm), "the keyboard does not warm standby")
+        let changes: [(String, (inout KeyboardMicrophoneHold.StandbyConditions) -> Void)] = [
+            ("hidden or hiding", { $0.visible = false }),
+            ("a tap that goes to the host", { $0.tapDictatesInKeyboard = false }),
+            ("a dictation running (capturing or transcribing)", { $0.dictationRunning = true }),
+            ("a Bluetooth hold open", { $0.holding = true }),
+            ("standby unavailable", { $0.standbyUnavailable = true }),
+        ]
+        for (name, change) in changes {
+            var conditions = warm
+            change(&conditions)
+            TestSupport.expect(!KeyboardMicrophoneHold.shouldWarmStandby(conditions),
+                               "the keyboard warms standby with \(name)")
+        }
     }
 }
