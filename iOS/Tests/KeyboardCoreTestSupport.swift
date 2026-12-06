@@ -639,17 +639,51 @@ extension TrackpadParameters {
 }
 
 extension KeyboardLayout {
-    /// The letters layer as the reference fixtures (tap and autocorrect vectors) were generated: before the emoji key
-    /// joined the bottom row, the space bar reached from the layer key (and the globe) to return. Every other key is
-    /// today's.
+    /// The letters layer as the reference fixtures (tap and autocorrect vectors) were generated: the pre-Apple-parity
+    /// 390×216 layout (3 pt side margin, 6 pt key gap, 8 pt top / 4 pt bottom padding, 12 pt row gap, 42 pt rows,
+    /// wide keys rounded to 1.32× letter width, return to 2.8×, no emoji key). Keeping this geometry frozen lets the
+    /// fixture-parity tests verify `TapDecoder` and `Autocorrector` against their Python reference vectors while
+    /// `KeyboardLayout` matches Apple's exact iOS 26/27 geometry.
     static func referenceLetterKeys(metrics: KeyboardMetrics, showsGlobe: Bool = false) -> [PlacedKey] {
-        var keys = KeyboardLayout.keys(for: .letters, metrics: metrics, showsGlobe: showsGlobe)
-        guard let emoji = keys.firstIndex(where: { $0.action == .layer(.emoji) }),
-              let space = keys.firstIndex(where: { $0.action == .space }) else { return keys }
-        let left = keys[emoji].frame.x
-        keys[space].frame.width += keys[space].frame.x - left
-        keys[space].frame.x = left
-        keys.remove(at: emoji)
+        let compact = metrics.height < 190
+        let topPadding: Double = compact ? 5 : 8
+        let bottomPadding: Double = compact ? 3 : 4
+        let rowGap: Double = compact ? 7 : 12
+        let keyGap: Double = compact || metrics.width >= 400 ? 7 : 6
+        let sideMargin: Double = compact ? max(3, (metrics.width - 700) / 2) : (metrics.width >= 400 ? 6 : 3)
+        let rowHeight = max((metrics.height - topPadding - bottomPadding - 3 * rowGap) / 4, 1)
+        let letterWidth = max((metrics.width - 2 * sideMargin - 9 * keyGap) / 10, 1)
+        let wideWidth = (letterWidth * 1.32).rounded()
+        let returnWidth = (letterWidth * 2.8).rounded()
+        func rowY(_ row: Int) -> Double { topPadding + Double(row) * (rowHeight + rowGap) }
+        func centeredStart(count: Int) -> Double {
+            (metrics.width - Double(count) * letterWidth - Double(count - 1) * keyGap) / 2
+        }
+        var keys: [PlacedKey] = []
+        func add(_ action: KeyAction, _ label: String, x: Double, row: Int, width: Double) {
+            keys.append(PlacedKey(action: action, frame: KeyRect(x: x, y: rowY(row), width: width, height: rowHeight), label: label))
+        }
+        func addRow(_ characters: String, row: Int, startX: Double) {
+            for (index, character) in characters.enumerated() {
+                add(.character(String(character)), String(character), x: startX + Double(index) * (letterWidth + keyGap),
+                    row: row, width: letterWidth)
+            }
+        }
+        addRow(letterRows[0], row: 0, startX: sideMargin)
+        addRow(letterRows[1], row: 1, startX: centeredStart(count: letterRows[1].count))
+        add(.shift, "", x: sideMargin, row: 2, width: wideWidth)
+        addRow(letterRows[2], row: 2, startX: centeredStart(count: letterRows[2].count))
+        add(.delete, "", x: metrics.width - sideMargin - wideWidth, row: 2, width: wideWidth)
+        var x = sideMargin
+        add(.layer(.numbers), "123", x: x, row: 3, width: wideWidth)
+        x += wideWidth + keyGap
+        if showsGlobe {
+            add(.nextKeyboard, "", x: x, row: 3, width: wideWidth)
+            x += wideWidth + keyGap
+        }
+        let returnX = metrics.width - sideMargin - returnWidth
+        add(.space, "space", x: x, row: 3, width: max(returnX - keyGap - x, 1))
+        add(.returnKey, "", x: returnX, row: 3, width: returnWidth)
         return keys
     }
 }

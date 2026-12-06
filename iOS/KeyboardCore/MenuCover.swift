@@ -18,9 +18,9 @@ enum MenuCover {
     /// the bottom row when it fits there, so the bottom row shows whole below it; otherwise over all four rows, where
     /// content still taller scrolls inside it.
     static func card(metrics m: KeyboardMetrics, contentHeight: Double) -> KeyRect {
-        let x = m.sideMargin - overhang, y = m.topPadding - overhang
+        let x = max(0, m.sideMargin - overhang), y = max(0, m.topPadding - overhang)
         let threeRows = m.rowY(2) + m.rowHeight + overhang - y
-        let fourRows = m.rowY(3) + m.rowHeight + overhang - y
+        let fourRows = min(m.height - y, m.rowY(3) + m.rowHeight + overhang - y)
         return KeyRect(x: x, y: y, width: max(m.width - 2 * x, 0), height: contentHeight <= threeRows ? threeRows : fourRows)
     }
 
