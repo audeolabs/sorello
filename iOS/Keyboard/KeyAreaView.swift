@@ -107,8 +107,13 @@ final class KeyAreaView: UIView {
         didSet { if showsGlobe != oldValue { rebuildKeys() } }
     }
     /// Display geometry and OS version supplied by `KeyboardViewController` so key layout matches Apple's keyboard.
+    /// Defers the rebuild to `layoutSubviews` so rotation and fold transitions never lay out against stale bounds.
     var keyboardEnvironment = KeyboardEnvironment() {
-        didSet { if keyboardEnvironment != oldValue { rebuildKeys() } }
+        didSet {
+            guard keyboardEnvironment != oldValue else { return }
+            builtSize = .zero
+            setNeedsLayout()
+        }
     }
     var returnKeyType = UIReturnKeyType.default {
         didSet { if returnKeyType != oldValue { relabel() } }
@@ -195,9 +200,13 @@ final class KeyAreaView: UIView {
         addSubview(trail)
         addSubview(callout)
         addSubview(alternatesView)
-        // Bold Text and Increase Contrast redraw the keys.
+        // Bold Text and Increase Contrast redraw the keys; a display-scale change re-snaps key frames.
         registerForTraitChanges([UITraitLegibilityWeight.self, UITraitAccessibilityContrast.self]) { (view: KeyAreaView, _: UITraitCollection) in
             view.relabel()
+        }
+        registerForTraitChanges([UITraitDisplayScale.self]) { (view: KeyAreaView, _: UITraitCollection) in
+            view.builtSize = .zero
+            view.setNeedsLayout()
         }
     }
 
@@ -226,7 +235,8 @@ final class KeyAreaView: UIView {
 
     /// Snaps a key's point frame to the display pixel grid so straight edges render crisp without sub-pixel fringe.
     private func pixelAligned(_ rect: KeyRect) -> CGRect {
-        let scale = max(Double(traitCollection.displayScale), 1)
+        let traitScale = Double(traitCollection.displayScale)
+        let scale = max(traitScale > 0 ? traitScale : Double(window?.windowScene?.screen.scale ?? 1), 1)
         let minX = (rect.x * scale).rounded() / scale
         let maxX = (rect.maxX * scale).rounded() / scale
         let minY = (rect.y * scale).rounded() / scale

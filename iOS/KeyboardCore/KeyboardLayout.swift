@@ -80,6 +80,9 @@ struct KeyboardEnvironment: Equatable, Sendable {
     var displayScaleRatio: Double = 1.0
     /// Major iOS version (`ProcessInfo.processInfo.operatingSystemVersion.majorVersion`).
     var osMajorVersion: Int = 27
+    /// Whether the host device uses the phone idiom (`traitCollection.userInterfaceIdiom == .phone`); false on iPad,
+    /// where phone-only Duo, downsampled mini and host-inset heuristics do not apply.
+    var isPhone: Bool = true
 }
 
 /// Key sizes for a key area, matching Apple's iPhone keyboard across portrait and landscape, iOS 26 and iOS 27,
@@ -107,8 +110,8 @@ struct KeyboardMetrics: Equatable, Sendable {
     /// The keys' corner radius, in points (measured against Apple's iOS 26/27 key caps).
     static let keyCornerRadius: Double = 8.0
 
-    /// Default portrait and compact key-area heights (used when no display environment is supplied).
-    static let regularHeight: Double = 216
+    /// Default portrait and compact key-area heights (matching `keyAreaHeight` for regular Face ID on iOS 27).
+    static let regularHeight: Double = 213
     static let compactHeight: Double = 159
 
     /// The dictation bar above the keys, and its controls, centred in it (ARCHITECTURE.md, "Top row").
@@ -144,8 +147,9 @@ struct KeyboardMetrics: Equatable, Sendable {
     }
 
     static func stopReachIntoKeys(compact: Bool) -> Double {
-        let metrics = KeyboardMetrics(width: compact ? 874 : 402, height: compact ? compactHeight : regularHeight,
-                                      environment: KeyboardEnvironment(isCompact: compact))
+        let width: Double = compact ? 874 : 402
+        let env = KeyboardEnvironment(isCompact: compact)
+        let metrics = KeyboardMetrics(width: width, height: keyAreaHeight(width: width, environment: env), environment: env)
         return stopReachIntoKeys(metrics: metrics)
     }
 
@@ -179,8 +183,9 @@ struct KeyboardMetrics: Equatable, Sendable {
     }
 
     static func candidateReachIntoKeys(compact: Bool) -> Double {
-        let metrics = KeyboardMetrics(width: compact ? 874 : 402, height: compact ? compactHeight : regularHeight,
-                                      environment: KeyboardEnvironment(isCompact: compact))
+        let width: Double = compact ? 874 : 402
+        let env = KeyboardEnvironment(isCompact: compact)
+        let metrics = KeyboardMetrics(width: width, height: keyAreaHeight(width: width, environment: env), environment: env)
         return candidateReachIntoKeys(metrics: metrics)
     }
 
@@ -228,44 +233,61 @@ struct KeyboardMetrics: Equatable, Sendable {
         let sw = env.screenWidth
         let sh = env.screenHeight
         let hasScreen = sw > 0 && sh > 0
-        let hostInset = hasScreen ? max(0, (sw - viewWidth) / 2) : 0
+        let shortSide = min(sw, sh)
+        let longSide = max(sw, sh)
 
         // iPhone Duo: distinct outer (466×678) and inner (669×951) display dimensions.
-        if hasScreen {
-            if sw > 445 && sw < 500 && sh > 600 && sh < 760 {
+        if hasScreen, env.isPhone {
+            let duoInset = max(0, (sw - viewWidth) / 2)
+            let appliedInset = duoInset <= 90 ? duoInset : 0
+            if sw >= 458 && sw <= 474 && sh >= 670 && sh <= 686 {
                 return Spec(form: .duoFoldedPortrait, topPadding: 8, bottomPadding: 7, rowHeight: 45, rowGap: 11,
-                            keyGap: 6, sideMargin: max(0, 6.5 - hostInset))
+                            keyGap: 6, sideMargin: max(0, 6.5 - appliedInset))
             }
-            if sh > 445 && sh < 500 && sw > 600 && sw < 760 {
+            if sh >= 458 && sh <= 474 && sw >= 670 && sw <= 686 {
                 return Spec(form: .duoFoldedLandscape, topPadding: 5, bottomPadding: 4, rowHeight: 100.0 / 3, rowGap: 9,
-                            keyGap: 7, sideMargin: max(0, 80 - hostInset))
+                            keyGap: 7, sideMargin: max(0, 80 - appliedInset))
             }
-            if sw > 620 && sw < 740 && sh > 850 && sh < 1050 {
+            if sw >= 661 && sw <= 677 && sh >= 943 && sh <= 959 {
                 return Spec(form: .duoUnfoldedPortrait, topPadding: 8, bottomPadding: 3, rowHeight: 137.0 / 3, rowGap: 14,
-                            keyGap: 9, sideMargin: max(0, 18 - hostInset))
+                            keyGap: 9, sideMargin: max(0, 18 - appliedInset))
             }
-            if sh > 620 && sh < 740 && sw > 850 && sw < 1050 {
+            if sh >= 661 && sh <= 677 && sw >= 943 && sw <= 959 {
                 return Spec(form: .duoUnfoldedLandscape, topPadding: 8, bottomPadding: 4, rowHeight: 116.0 / 3, rowGap: 13,
-                            keyGap: 10, sideMargin: max(0, 85 - hostInset))
+                            keyGap: 10, sideMargin: max(0, 85 - appliedInset))
             }
         }
 
         let compact = env.isCompact || (explicitHeight.map { $0 < 190 } ?? false)
+        if !env.isPhone {
+            // iPad (full-width or floating): keep clean symmetric margins without phone-only host-inset or Duo rules.
+            if compact {
+                return Spec(form: .landscape, topPadding: 5, bottomPadding: 4, rowHeight: 32, rowGap: 8,
+                            keyGap: 6, sideMargin: 6.5)
+            }
+            return Spec(form: .portrait, topPadding: 8, bottomPadding: 4, rowHeight: 42, rowGap: 12,
+                        keyGap: 6, sideMargin: 6.5)
+        }
+
         let isIOS27 = env.osMajorVersion >= 27
-        let isMini = !env.showsGlobe && env.displayScaleRatio < 0.99
+        let isHomeButton = hasScreen ? (shortSide <= 375 && longSide <= 667) : env.showsGlobe
+        let isMini = !isHomeButton && env.displayScaleRatio < 0.99
 
         if compact {
-            if env.showsGlobe {
-                // Home-button landscape (iPhone SE 2/3, 667×375): identical on iOS 26 and iOS 27.
-                let margin = hasScreen ? max(4, 72 - hostInset) : max(4, (viewWidth - 523) / 2)
+            if isHomeButton {
+                // Home-button landscape (iPhone SE 2/3, 667×375): iOS does not inset the view; identical on iOS 26/27.
+                let margin = hasScreen ? 72.0 : max(4, (viewWidth - 523) / 2)
                 return Spec(form: .landscape, topPadding: 5, bottomPadding: 4, rowHeight: 32, rowGap: 8,
                             keyGap: 6, sideMargin: margin)
             }
             let margin: Double
             if hasScreen {
-                let targetMargin: Double = sh >= 414 ? 121 : 79
-                margin = max(4, targetMargin - hostInset)
+                // Use shortSide/longSide so transient mid-rotation screen swaps never misclassify margin or host inset.
+                let targetMargin: Double = shortSide >= 414 ? 121 : 79
+                let inset = max(0, (longSide - viewWidth) / 2)
+                margin = inset <= 130 ? max(4, targetMargin - inset) : 6.5
             } else if viewWidth <= 740 {
+                // Fallback for synthetic/test widths when no UIScreen dimensions are supplied.
                 margin = 4
             } else if viewWidth > 980 {
                 margin = max(121, (viewWidth - 716) / 2)
@@ -281,24 +303,23 @@ struct KeyboardMetrics: Equatable, Sendable {
                         rowHeight: isIOS27 ? 32 : 82.0 / 3, rowGap: 8, keyGap: 6, sideMargin: margin)
         }
 
-        // Portrait (and non-compact non-Duo).
-        let portraitWidth = hasScreen ? sw : viewWidth
-        let margin = hasScreen ? max(0, 6.5 - hostInset) : 6.5
-        if env.showsGlobe {
+        // Standard phone portrait (iOS does not horizontally inset standard portrait keyboard views).
+        let portraitWidth = hasScreen ? shortSide : viewWidth
+        if isHomeButton {
             // Home-button portrait (iPhone SE 2/3, 375×667): identical on iOS 26 and iOS 27.
             return Spec(form: .portrait, topPadding: 8, bottomPadding: 4, rowHeight: 42, rowGap: 12,
-                        keyGap: 6, sideMargin: margin)
+                        keyGap: 6, sideMargin: 6.5)
         }
         if isMini {
             return Spec(form: .portrait, topPadding: 8, bottomPadding: isIOS27 ? 0 : 3, rowHeight: 45.5, rowGap: 10.75,
-                        keyGap: 6, sideMargin: margin)
+                        keyGap: 6, sideMargin: 6.5)
         }
         if portraitWidth >= 414 {
             return Spec(form: .portrait, topPadding: 8, bottomPadding: isIOS27 ? 7 : 5, rowHeight: 45, rowGap: 11,
-                        keyGap: 6, sideMargin: margin)
+                        keyGap: 6, sideMargin: 6.5)
         }
         return Spec(form: .portrait, topPadding: 8, bottomPadding: isIOS27 ? 0 : 3, rowHeight: 43, rowGap: 11,
-                    keyGap: 6, sideMargin: margin)
+                    keyGap: 6, sideMargin: 6.5)
     }
 
     /// Apple-matched key-area height for `width` and `environment`.

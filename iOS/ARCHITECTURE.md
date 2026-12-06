@@ -2027,14 +2027,13 @@ Lock Screen.
     regular height and 40 pt in compact height, with its controls 38 pt and
     32 pt tall, centred in it. The key area's height, margins, row height, row
     gap and bottom padding follow Apple's system keyboard for the current
-    screen, orientation, globe requirement, display scale ratio and iOS major
-    version (`KeyboardMetrics.keyAreaHeight(for:environment:)`, measured on
+    screen, device idiom, orientation, display scale ratio and iOS major
+    version (`KeyboardMetrics.keyAreaHeight(width:environment:)`, measured on
     iOS 26.5 and iOS 27.2 across iPhone SE, mini, standard, Plus/Air/Pro Max
     and iPhone Duo folded and unfolded). The top row's hosting view also
-    reaches `KeyboardMetrics.stopReachIntoKeys(compact:)` (or the active
-    metrics' top-row reach) down behind the key area, for Stop's tap area
-    ([Reach and touch regions](#reach-and-touch-regions)); it draws only the
-    top row.
+    reaches `KeyboardMetrics.stopReachIntoKeys(metrics:)` down behind the key
+    area, for Stop's tap area ([Reach and touch regions](#reach-and-touch-regions));
+    it draws only the top row.
   - **The band above the keyboard.** In most hosts (Messages, Safari,
     Contacts, Reminders, and Sorello itself once the keyboard has been
     restored after an app switch), iOS 26 draws the host's keyboard backdrop
@@ -2640,7 +2639,9 @@ every other point of the bar
   the bar's middle goes (the card says the same), and the system backdrop is
   never tinted (a tint over the keyboard's area shows a seam under the band
   iOS draws above it). The card lies over the keys with none peeking out: it
-  reaches 2 pt past their outer edges, its corners rounded to the keys' own
+  reaches up to 2 pt past their outer edges (clamped to the key area when
+  `sideMargin` or `bottomPadding` is smaller, as on iPhone Duo folded portrait
+  and iOS 27 regular Face ID portrait), its corners rounded to the keys' own
   radius plus that, over the three rows above the bottom row when its
   content fits there, otherwise over all four. Content shorter than the card
   spreads to fill it (`MenuCover.dividerSpace`; otherwise about 45 pt of
@@ -2941,7 +2942,7 @@ the highlighted candidate's text 4.5:1 on its pill.
 - **Chips**: Undo and "Insert last" are capsules in the island's fill,
   edge and ink (Cancel's × becomes Undo, so it looks like the island;
   "Insert last" matches Undo beside it), their symbol a little
-  heavier. "Never correct" is a key-coloured capsule with the keys'
+  heavier. "Never correct" is a key-coloured capsule with a faint
   shadow, its symbol in the label colour. The emoji jump bar's shown category is the label colour, the
   others secondary.
 - **The swipe trace** is the label colour's grey, fading towards its tail
@@ -2999,42 +3000,57 @@ keyboard hides.
     (`a–l`) sit half a pitch in; row 2 letters (`z–m`) sit 1.5 pitches in, and
     the five punctuation keys on `123` / `#+=` share that exact `z–m` span.
     Shift, `#+=` and Delete are `1.25 * pitch - 4` in standard portrait and
-    `1.30 * pitch - keyGap` in standard landscape and on iPhone Duo. Where iOS
-    already insets the extension's view horizontally (Face ID landscape and
+    `1.30 * pitch - keyGap` in standard landscape and on iPhone Duo. Standard
+    phone portrait and iPad (full-width or floating) use `sideMargin = 6.5` pt
+    with no host-inset subtraction; where iOS horizontally insets the
+    extension's view (Face ID landscape targeting 79 pt screen margins for
+    `< 414` pt phones and 121 pt for `>= 414` pt phones with a 4 pt floor, and
     iPhone Duo), `sideMargin` subtracts the host inset so keys land at Apple's
     exact screen X coordinates; `KeyAreaView` snaps key edges to the display
     pixel grid.
-  - **Vertical metrics and OS differences:** standard portrait uses 42 pt keys
-    with 12 pt gaps on Home-button iPhones (SE: 216 pt key area, 4 pt bottom
-    padding); 43 pt keys with 11 pt gaps on regular Face ID iPhones (< 414 pt
-    wide: 216 pt with 3 pt bottom padding on iOS 26, matching Apple's 78 pt
-    from screen bottom; 213 pt with 0 pt bottom padding on iOS 27, the lowest
-    unclipped position above iOS 27's 75 pt custom-keyboard bottom dock, 4 pt
-    above Apple's 71 pt system dock); 45.5 pt keys with 10.75 pt gaps on
+  - **Vertical metrics and OS differences:** iOS 27 rules apply to
+    `osMajorVersion >= 27`. Home-button iPhones (`<= 375 × 667`, detected from
+    screen size rather than `needsInputModeSwitchKey`) use 42 pt keys with
+    12 pt gaps in portrait (216 pt key area, 8 pt top / 4 pt bottom padding)
+    and 32 pt keys with 8 pt gaps and 72 pt screen margins in landscape (161 pt
+    key area, 5 pt top / 4 pt bottom padding) on both iOS 26 and iOS 27.
+    Regular Face ID iPhones (`< 414` pt portrait width) use 43 pt keys with
+    11 pt gaps (8 pt top padding; 216 pt with 3 pt bottom padding on iOS 26,
+    matching Apple's 78 pt from screen bottom; 213 pt with 0 pt bottom padding
+    on iOS 27, the lowest unclipped position above iOS 27's 75 pt
+    custom-keyboard bottom dock, 4 pt above Apple's 71 pt system dock);
     downsampled mini displays (`nativeScale / scale < 0.99`, iPhone 12/13
-    mini); and 45 pt keys with 11 pt gaps on large Face ID iPhones (>= 414 pt
-    wide: 226 pt with 5 pt bottom padding on iOS 26, 228 pt with 7 pt bottom
-    padding on iOS 27). Standard landscape uses 32 pt keys with 8 pt gaps and
-    72 pt screen margins on Home-button iPhones (161 pt key area, both OS
-    versions); on Face ID iPhones, 27.33 pt keys with 8 pt gaps and 4 pt bottom
-    padding on iOS 26 (142.33 pt key area, 25 pt from screen bottom) and 32 pt
-    keys with 8 pt gaps and 2 pt bottom padding on iOS 27 (159 pt key area,
-    22 pt from screen bottom), scaled up on downsampled mini displays (28.8 pt
-    on iOS 26, 33.8 pt on iOS 27). iPhone Duo uses its four measured postures:
-    folded portrait (45 pt keys, 11 pt gaps, 6.5 pt screen margin), folded
-    landscape (33.33 pt keys, 9 pt gaps, 80 pt screen margin), unfolded
-    portrait (45.67 pt keys, 14 pt gaps, 18 pt screen margin) and unfolded
-    landscape (38.67 pt keys, 13 pt gaps, 85 pt screen margin).
-  - **Bottom row:** every bottom-row key follows Apple's pitch-slot widths so
-    Space and Return align with Apple's columns (2.5 / 5.0 / 2.5 pitches in
-    standard portrait; 2.0 / 6.0 / 2.0 in standard landscape; 1.5 / 1.0 / 5.0 /
-    1.0 / 1.5 on iPhone Duo folded; 1.4 / 0.933 / 5.333 / 0.933 / 1.4 on iPhone
-    Duo unfolded). On Face ID iPhones where `showsEmojiKey` is true, `123` and
-    Emoji split Apple's left block equally so Space and Return keep Apple's
-    exact frames; on Home-button iPhones (`showsGlobe`), `123` and Globe split
-    the left block and Emoji takes Apple's dictation-mic slot (1.0 pitch in
-    portrait, 0.8 in landscape), again keeping Space and Return identical to
-    Apple.
+    mini) use 45.5 pt keys with 10.75 pt gaps (8 pt top, 3 / 0 pt bottom);
+    large Face ID iPhones (`>= 414` pt portrait width) use 45 pt keys with
+    11 pt gaps (8 pt top; 226 pt with 5 pt bottom padding on iOS 26, 228 pt
+    with 7 pt bottom padding on iOS 27). Face ID landscape uses 5 pt top
+    padding, 27.33 pt keys with 8 pt gaps and 4 pt bottom padding on iOS 26
+    (142.33 pt key area, 25 pt from screen bottom) and 32 pt keys with 8 pt
+    gaps and 2 pt bottom padding on iOS 27 (159 pt key area, 22 pt from screen
+    bottom), scaled up on downsampled mini displays (28.8 pt keys, 8.0 pt gaps,
+    4.2 pt bottom padding on iOS 26; 33.8 pt keys, 7.8 pt gaps, 2.1 pt bottom
+    padding on iOS 27). iPhone Duo uses its four measured postures (detected
+    only on the phone idiom): folded portrait (45 pt keys, 11 pt gaps, 8 pt
+    top / 7 pt bottom, 6.5 pt screen margin), folded landscape (33.33 pt keys,
+    9 pt gaps, 5 pt top / 4 pt bottom, 80 pt screen margin), unfolded portrait
+    (45.67 pt keys, 14 pt gaps, 8 pt top / 3 pt bottom, 18 pt screen margin)
+    and unfolded landscape (38.67 pt keys, 13 pt gaps, 8 pt top / 4 pt bottom,
+    85 pt screen margin). iPad (`!isPhone`) skips phone-only Duo, mini and
+    host-inset rules and keeps symmetric 6.5 pt margins (42 pt keys / 12 pt
+    gaps in regular height, 32 pt / 8 pt in compact height).
+  - **Bottom row:** every bottom-row key follows Apple's pitch-slot widths
+    (2.5 / 5.0 / 2.5 pitches in standard portrait; 2.0 / 6.0 / 2.0 in standard
+    landscape; 1.5 / 1.0 / 5.0 / 1.0 / 1.5 on iPhone Duo folded; 1.4 / 0.933 /
+    5.333 / 0.933 / 1.4 on iPhone Duo unfolded). On Face ID iPhones where
+    `showsEmojiKey` is true, `123` and Emoji split Apple's left block equally
+    so Space and Return keep Apple's exact frames; on Home-button iPhones
+    (`showsGlobe`), `123` and Globe split the left block and Emoji takes
+    Apple's dictation-mic slot (1.0 pitch in portrait, 0.8 in landscape),
+    keeping Space and Return identical to Apple. On iPhone Duo, Sorello places
+    Emoji left of Space (`123`, Globe, Emoji, Space, Return) rather than in
+    Apple's right-hand dictation-mic slot (`123`, Globe, Space, Mic, Return),
+    so `123`, Globe, Return and Space's width match Apple while Space starts
+    one slot right of Apple's.
 - Three layers: letters (QWERTY with shift and delete), `123` and `#+=`, and
   the emoji panel ([Emoji panel](#emoji-panel)). The bottom row has the layer
   key, the globe (only when `needsInputModeSwitchKey`, which also handles the
@@ -3303,11 +3319,12 @@ The views are touchable ("Touchable backgrounds",
 - **A stricter space bar.** `KeyboardLayout.nearestKey` counts a point outside
   the space bar's frame as `KeyboardLayout.spaceMissPenalty` (8 pt) farther
   from it than it is. Inside its frame the space bar is unchanged, and so is
-  every other key. In portrait the space bar gets 2 pt of the 12 pt gap above
-  it on Home-button iPhones (1.5 pt of the 11 pt gap on Face ID iPhones) and
-  the bottom letter row gets the rest. It gets none of the gap to `123`, the
-  globe or Return, nor of the 8 pt row gap in standard landscape, and still
-  takes the bottom padding.
+  every other key. Across vertical row gaps (`rowGap`), the space bar gets
+  `max(0, (rowGap - 8) / 2)` of the gap above it (2 pt of the 12 pt gap on
+  Home-button iPhones, 1.5 pt of the 11 pt gap on Face ID iPhones, 1.375 pt on
+  mini, 0.5–3 pt on iPhone Duo, and none of the 8 pt gap in standard landscape)
+  and the bottom letter row gets the rest. It gets none of the gap to `123`,
+  the globe or Return, and still takes the bottom padding.
 - **A wider delete key.** For the nearest key, the delete key's frame reaches
   `KeyboardLayout.deleteReachLeft` (8 pt) further left, towards M; it looks
   the same. A point inside M's frame is never within 8 pt of delete, so M
@@ -4078,7 +4095,8 @@ make, swipe, dictation, undo, or hiding and showing (except as below).
   decided it. With autocorrect on, letter taps are soft taps and carry their
   point ([Soft key edges](#soft-key-edges)). When the letters layer's
   geometry changes between the taps and the commit key (a resize, a
-  rotation, the globe key shown or hidden), the record keeps its characters
+  rotation, a display-environment change such as fold posture or OS scale, or
+  the globe key shown or hidden), the record keeps its characters
   and every recorded point becomes none, as do the points a pending revert
   would restore. Points are never rebased.
 - **Deletion.** Delete within the word removes its last characters. Deleting

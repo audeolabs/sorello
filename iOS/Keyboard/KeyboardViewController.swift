@@ -37,7 +37,8 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
             isCompact: traitCollection.verticalSizeClass == .compact,
             showsGlobe: needsInputModeSwitchKey,
             displayScaleRatio: scaleRatio,
-            osMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
+            osMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+            isPhone: traitCollection.userInterfaceIdiom == .phone)
     }
 
     /// Key-area and top-row heights for the current display environment, matching Apple's system keyboard.
@@ -198,6 +199,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        syncKeyboardGeometry()
         // Settings changed in the app while the keyboard was hidden apply from here.
         refreshSharedSettings()
         documentDidChange()
