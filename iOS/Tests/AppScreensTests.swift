@@ -10,6 +10,7 @@ enum AppScreensTests {
             ("swipeCueDemonstratesOnceUnlessReduceMotion", testSwipeCueDemonstratesOnceUnlessReduceMotion),
             ("onboardingProgressIsSpoken", testOnboardingProgressIsSpoken),
             ("microphoneStepNeverAsksToAllow", testMicrophoneStepNeverAsksToAllow),
+            ("microphoneStepDisclosesTheKeyboardHold", testMicrophoneStepDisclosesTheKeyboardHold),
             ("sessionCardWithoutASession", testSessionCardWithoutASession),
             ("sessionCardDuringASession", testSessionCardDuringASession),
             ("sessionCardWordsMatchTheLiveActivity", testSessionCardWordsMatchTheLiveActivity),
@@ -53,6 +54,15 @@ enum AppScreensTests {
             TestSupport.expect(!words.contains { $0.localizedCaseInsensitiveContains("allow") },
                                "\(permission): \(words) asks the user to allow the microphone")
         }
+    }
+
+    private static func testMicrophoneStepDisclosesTheKeyboardHold() {
+        let keyboardCopy = OnboardingMicrophoneStep.explanation(keyboardDictationAvailable: true)
+        TestSupport.expect(keyboardCopy.contains("Bluetooth headphones"), "the consent screen omits the Bluetooth condition")
+        TestSupport.expect(keyboardCopy.contains("turn on the microphone early") && keyboardCopy.contains("only when you tap Start"),
+                           "the consent screen does not say that the keyboard may ready the mic before Start")
+        let standardCopy = OnboardingMicrophoneStep.explanation(keyboardDictationAvailable: false)
+        TestSupport.expect(!standardCopy.contains("Bluetooth headphones"), "the standard build describes a hold it does not have")
     }
 
     private static func card(_ session: HostStatus.Session, permission: CapturePermission = .granted,
