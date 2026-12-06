@@ -43,10 +43,6 @@ final class KeyCapView: UIView {
         isAccessibilityElement = false
         layer.cornerRadius = KeyPalette.cornerRadius
         layer.cornerCurve = .continuous
-        layer.shadowColor = KeyPalette.shadow
-        layer.shadowOpacity = 0.28
-        layer.shadowRadius = 0
-        layer.shadowOffset = CGSize(width: 0, height: 1)
         label.textAlignment = .center
         label.adjustsFontSizeToFitWidth = true
         label.minimumScaleFactor = 0.5
@@ -107,8 +103,6 @@ final class KeyCapView: UIView {
         super.layoutSubviews()
         label.frame = bounds.insetBy(dx: 3, dy: 0)
         icon.frame = bounds
-        // An explicit path keeps the shadow off the offscreen-rendering path.
-        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: KeyPalette.cornerRadius).cgPath
     }
 
     private func updateFill() {

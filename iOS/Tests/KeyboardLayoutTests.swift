@@ -23,6 +23,14 @@ enum KeyboardLayoutTests {
             ("urlFieldsHaveDomainKeysInPlaceOfTheSpaceBar", testURLFieldsHaveDomainKeysInPlaceOfTheSpaceBar),
             ("theEmojiKeyIsBesideTheSpaceBarWhereItBelongs", testTheEmojiKeyIsBesideTheSpaceBarWhereItBelongs),
             ("theEmojiLayerHasItsBottomKeysAndPanel", testTheEmojiLayerHasItsBottomKeysAndPanel),
+            ("appleExactPortraitAcrossDevicesAndOS", testAppleExactPortraitAcrossDevicesAndOS),
+            ("appleExactLandscapeAcrossDevicesAndOS", testAppleExactLandscapeAcrossDevicesAndOS),
+            ("appleExactDuoFoldedAndUnfolded", testAppleExactDuoFoldedAndUnfolded),
+            ("appleExactRow2NumbersAlignWithZToM", testAppleExactRow2NumbersAlignWithZToM),
+            ("appleExactHomeButtonFieldRows", testAppleExactHomeButtonFieldRows),
+            ("iPadAndFaceIDGlobeAndRotationTransients", testIPadAndFaceIDGlobeAndRotationTransients),
+            ("reachIntoKeysMatchesActiveMetricsAcrossForms", testReachIntoKeysMatchesActiveMetricsAcrossForms),
+            ("allFormsFieldsAndLayersStayInBoundsAndContiguous", testAllFormsFieldsAndLayersStayInBoundsAndContiguous),
         ]
     }
 
@@ -41,12 +49,22 @@ enum KeyboardLayoutTests {
     }
 
     private static func testPortraitMetricsMatchApple() {
-        // iPhone 17 Pro (402 points) and SE (375 points), measured from the system keyboard.
-        let pro = KeyboardMetrics(width: 402, height: KeyboardMetrics.regularHeight)
-        TestSupport.expectEqual(pro.rowHeight, 42)
-        TestSupport.expect(abs(pro.letterWidth - 32.7) < 0.01, "pro letter width \(pro.letterWidth)")
-        let se = KeyboardMetrics(width: 375, height: KeyboardMetrics.regularHeight)
-        TestSupport.expect(abs(se.letterWidth - 31.5) < 0.01, "SE letter width \(se.letterWidth)")
+        // iPhone 17 Pro (402 pt, Face ID) and SE (375 pt, Home button), measured on iOS 26.5 and 27.2.
+        TestSupport.expectEqual(KeyboardMetrics.keyCornerRadius, 8.0)
+        let pro26Env = KeyboardEnvironment(screenWidth: 402, screenHeight: 874, osMajorVersion: 26)
+        let pro26 = KeyboardMetrics(width: 402, height: KeyboardMetrics.keyAreaHeight(width: 402, environment: pro26Env),
+                                    environment: pro26Env)
+        TestSupport.expectEqual(pro26.rowHeight, 43)
+        TestSupport.expectEqual(pro26.rowGap, 11)
+        TestSupport.expectEqual(pro26.sideMargin, 6.5)
+        TestSupport.expectEqual(pro26.keyGap, 6)
+        TestSupport.expect(abs(pro26.letterWidth - 33.5) < 0.01, "pro letter width \(pro26.letterWidth)")
+        let seEnv = KeyboardEnvironment(screenWidth: 375, screenHeight: 667, showsGlobe: true, osMajorVersion: 27)
+        let se = KeyboardMetrics(width: 375, height: KeyboardMetrics.keyAreaHeight(width: 375, environment: seEnv),
+                                 environment: seEnv)
+        TestSupport.expectEqual(se.rowHeight, 42)
+        TestSupport.expectEqual(se.rowGap, 12)
+        TestSupport.expect(abs(se.letterWidth - 30.8) < 0.01, "SE letter width \(se.letterWidth)")
         TestSupport.expectEqual(se.rowY(0), 8)
         TestSupport.expectEqual(se.rowY(3), 8 + 3 * 54)
     }
@@ -63,7 +81,7 @@ enum KeyboardLayoutTests {
         // The middle row is centered under the top row.
         let a = key(.character("a"), in: letters), l = key(.character("l"), in: letters)
         TestSupport.expect(abs((a.frame.x + l.frame.maxX) / 2 - 201) < 0.01, "middle row centered")
-        TestSupport.expectEqual(key(.character("q"), in: letters).frame.x, 6)
+        TestSupport.expectEqual(key(.character("q"), in: letters).frame.x, 6.5)
         TestSupport.expectEqual(key(.space, in: letters).label, "space")
     }
 
@@ -138,10 +156,11 @@ enum KeyboardLayoutTests {
 
     private static func testLandscapeKeepsACenteredBand() {
         let metrics = KeyboardMetrics(width: 874, height: KeyboardMetrics.compactHeight)
-        TestSupport.expectEqual(metrics.sideMargin, 87)
-        TestSupport.expect(metrics.rowHeight > 30 && metrics.rowHeight < 36, "landscape row height \(metrics.rowHeight)")
+        TestSupport.expectEqual(metrics.sideMargin, 79)
+        TestSupport.expectEqual(metrics.rowGap, 8)
+        TestSupport.expect(metrics.rowHeight >= 31 && metrics.rowHeight <= 33, "landscape row height \(metrics.rowHeight)")
         let placed = keys(.letters, width: 874, height: KeyboardMetrics.compactHeight)
-        TestSupport.expectEqual(key(.character("q"), in: placed).frame.x, 87)
+        TestSupport.expectEqual(key(.character("q"), in: placed).frame.x, 79)
     }
 
     private static func testReachAboveTheKeysIsTheBarBelowItsControls() {
@@ -178,10 +197,10 @@ enum KeyboardLayoutTests {
             }
             let space = key(.space, in: letters).frame, n = key(.character("n"), in: letters).frame
             TestSupport.expect(n.midX > space.x && n.midX < space.maxX, "n is not above the space bar")
-            // The 12 pt gap above it: 10 pt for the letter, 2 pt for the space bar.
+            // Portrait row gap (11 pt on Face ID): 9.5 pt for the letter, 1.5 pt for the space bar.
             TestSupport.expectEqual(hit(n.midX, n.maxY + 6), .character("n"))
-            TestSupport.expectEqual(hit(n.midX, space.y - 2.5), .character("n"))
-            TestSupport.expectEqual(hit(n.midX, space.y - 1.5), .space)
+            TestSupport.expectEqual(hit(n.midX, space.y - 2.0), .character("n"))
+            TestSupport.expectEqual(hit(n.midX, space.y - 1.0), .space)
             // Inside its frame, and below it, the space bar as before.
             TestSupport.expectEqual(hit(n.midX, space.y + 0.5), .space)
             TestSupport.expectEqual(hit(space.midX, space.maxY + 3), .space)
@@ -432,19 +451,20 @@ extension KeyboardLayoutTests {
         }
     }
 
-    /// Apple's email keyboard: "@" and "." between a narrower space bar and return, letter-key wide. They type
-    /// themselves, and the return key keeps its width.
+    /// Apple's email keyboard: "@" and "." (1.25 pitches wide in portrait) between a narrower space bar and return.
+    /// They type themselves, and the return key keeps its width.
     private static func testEmailFieldsHaveAtAndPeriodBesideTheSpaceBar() {
         for globe in [false, true] {
             let row = bottomRow(keys(.letters, width: 375, globe: globe, field: .email))
             let expected: [KeyAction] = [.layer(.numbers)] + (globe ? [.nextKeyboard] : []) + [.space, .character("@"), .character("."), .returnKey]
             TestSupport.expectEqual(row.map(\.action), expected)
             let metrics = KeyboardMetrics(width: 375, height: KeyboardMetrics.regularHeight)
+            let expectedFieldWidth = 1.25 * metrics.pitch - metrics.keyGap
             for key in row where key.action == .character("@") || key.action == .character(".") {
-                TestSupport.expectEqual(key.frame.width, metrics.letterWidth)
+                TestSupport.expect(abs(key.frame.width - expectedFieldWidth) < 1e-9, "email key width \(key.frame.width)")
                 TestSupport.expectEqual(key.label, key.action == .character("@") ? "@" : ".")
             }
-            TestSupport.expectEqual(row.last!.frame.width, metrics.returnWidth)
+            TestSupport.expect(abs(row.last!.frame.width - metrics.returnWidth) < 1e-9, "return width \(row.last!.frame.width)")
             TestSupport.expect(row.first { $0.action == .space }!.frame.width
                                < bottomRow(keys(.letters, width: 375, globe: globe)).first { $0.action == .space }!.frame.width,
                                "email space bar is not narrower")
@@ -463,13 +483,16 @@ extension KeyboardLayoutTests {
             TestSupport.expect(domain.allSatisfy { abs($0.frame.width - domain[0].frame.width) < 1e-9 }, "unequal domain keys")
             TestSupport.expect(domain[0].frame.width > KeyboardMetrics(width: 375, height: 216).letterWidth * 1.5, "domain keys too narrow")
         }
-        // Web search fields (a browser's address bar) keep the space bar, with "." beside it.
-        let search = bottomRow(keys(.letters, field: .webSearch)).map(\.action)
-        TestSupport.expectEqual(search, [.layer(.numbers), .layer(.emoji), .space, .character("."), .returnKey])
+        // Web search fields (a browser's address bar) keep the space bar, with "." beside a narrower Go/Search Return.
+        let search = bottomRow(keys(.letters, field: .webSearch))
+        TestSupport.expectEqual(search.map(\.action), [.layer(.numbers), .layer(.emoji), .space, .character("."), .returnKey])
+        let standard = bottomRow(keys(.letters, field: .standard))
+        TestSupport.expect(search.last!.frame.width < standard.last!.frame.width, "webSearch return matches Apple's narrower Go key")
     }
 
-    /// The emoji key sits between the layer key (and the globe, when shown) and the space bar, on every layer, as wide
-    /// as the layer key; email and URL fields have none.
+    /// The emoji key sits between the layer key (and the globe, when shown) and the space bar, on every layer;
+    /// without a globe it splits Apple's left block with the layer key, and with a globe it sits in Apple's mic slot,
+    /// keeping Space and Return aligned with Apple; email and URL fields have none.
     private static func testTheEmojiKeyIsBesideTheSpaceBarWhereItBelongs() {
         TestSupport.expect(KeyboardField.standard.showsEmojiKey && KeyboardField.webSearch.showsEmojiKey, "emoji key missing")
         TestSupport.expect(!KeyboardField.email.showsEmojiKey && !KeyboardField.url.showsEmojiKey, "emoji key in email or URL")
@@ -479,7 +502,12 @@ extension KeyboardLayoutTests {
                 let index = row.firstIndex { $0.action == .layer(.emoji) }!
                 TestSupport.expectEqual(index, globe ? 2 : 1)
                 TestSupport.expectEqual(row[index + 1].action, .space)
-                TestSupport.expectEqual(row[index].frame.width, row[0].frame.width)
+                if !globe {
+                    TestSupport.expect(abs(row[index].frame.width - row[0].frame.width) < 1e-9, "123 and emoji split left block")
+                } else {
+                    let metrics = KeyboardMetrics(width: 375, height: KeyboardMetrics.regularHeight)
+                    TestSupport.expect(abs(row[index].frame.width - metrics.letterWidth) < 1e-9, "SE emoji takes 1-pitch mic slot")
+                }
                 for field in [KeyboardField.email, .url] {
                     TestSupport.expect(!keys(layer, globe: globe, field: field).contains { $0.action == .layer(.emoji) },
                                        "emoji key in \(field)")
@@ -511,6 +539,324 @@ extension KeyboardLayoutTests {
                 TestSupport.expectEqual(jump.maxY, height)
                 TestSupport.expect(jump.x > emoji[globe ? 1 : 0].frame.maxX && jump.maxX < emoji.last!.frame.x, "jump bar overlaps a key")
                 TestSupport.expect(jump.width > 120, "jump bar too narrow at \(width)")
+            }
+        }
+    }
+
+    /// Measured Apple portrait keyboard frames across Home-button, mini, standard Face ID and large-format Face ID
+    /// iPhones on both iOS 26 and iOS 27 (within 0.35 pt of simulator captures).
+    private static func testAppleExactPortraitAcrossDevicesAndOS() {
+        struct Case {
+            var name: String
+            var sw: Double, sh: Double
+            var globe: Bool
+            var scaleRatio: Double
+            var os: Int
+            var rowH: Double, rowGap: Double, bottomPad: Double
+            var letW: Double, shiftW: Double, spaceW: Double, retW: Double
+        }
+        let cases: [Case] = [
+            Case(name: "SE3-26",      sw: 375, sh: 667, globe: true,  scaleRatio: 1.0,  os: 26, rowH: 42.0, rowGap: 12.0,  bottomPad: 4.0, letW: 30.8, shiftW: 42.00, spaceW: 141.20, retW: 86.00),
+            Case(name: "SE3-27",      sw: 375, sh: 667, globe: true,  scaleRatio: 1.0,  os: 27, rowH: 42.0, rowGap: 12.0,  bottomPad: 4.0, letW: 30.8, shiftW: 42.00, spaceW: 141.20, retW: 86.00),
+            Case(name: "11Pro-26",    sw: 375, sh: 812, globe: false, scaleRatio: 1.0,  os: 26, rowH: 43.0, rowGap: 11.0,  bottomPad: 3.0, letW: 30.8, shiftW: 42.00, spaceW: 178.00, retW: 86.00),
+            Case(name: "11Pro-27",    sw: 375, sh: 812, globe: false, scaleRatio: 1.0,  os: 27, rowH: 43.0, rowGap: 11.0,  bottomPad: 0.0, letW: 30.8, shiftW: 42.00, spaceW: 178.00, retW: 86.00),
+            Case(name: "13mini-26",   sw: 375, sh: 812, globe: false, scaleRatio: 0.96, os: 26, rowH: 45.5, rowGap: 10.75, bottomPad: 3.0, letW: 30.8, shiftW: 42.00, spaceW: 178.00, retW: 86.00),
+            Case(name: "13mini-27",   sw: 375, sh: 812, globe: false, scaleRatio: 0.96, os: 27, rowH: 45.5, rowGap: 10.75, bottomPad: 0.0, letW: 30.8, shiftW: 42.00, spaceW: 178.00, retW: 86.00),
+            Case(name: "17e-26",      sw: 390, sh: 844, globe: false, scaleRatio: 1.0,  os: 26, rowH: 43.0, rowGap: 11.0,  bottomPad: 3.0, letW: 32.3, shiftW: 43.88, spaceW: 185.50, retW: 89.75),
+            Case(name: "17e-27",      sw: 390, sh: 844, globe: false, scaleRatio: 1.0,  os: 27, rowH: 43.0, rowGap: 11.0,  bottomPad: 0.0, letW: 32.3, shiftW: 43.88, spaceW: 185.50, retW: 89.75),
+            Case(name: "16-26",       sw: 393, sh: 852, globe: false, scaleRatio: 1.0,  os: 26, rowH: 43.0, rowGap: 11.0,  bottomPad: 3.0, letW: 32.6, shiftW: 44.25, spaceW: 187.00, retW: 90.50),
+            Case(name: "17Pro-26",    sw: 402, sh: 874, globe: false, scaleRatio: 1.0,  os: 26, rowH: 43.0, rowGap: 11.0,  bottomPad: 3.0, letW: 33.5, shiftW: 45.38, spaceW: 191.50, retW: 92.75),
+            Case(name: "17Pro-27",    sw: 402, sh: 874, globe: false, scaleRatio: 1.0,  os: 27, rowH: 43.0, rowGap: 11.0,  bottomPad: 0.0, letW: 33.5, shiftW: 45.38, spaceW: 191.50, retW: 92.75),
+            Case(name: "11-26",       sw: 414, sh: 896, globe: false, scaleRatio: 1.0,  os: 26, rowH: 45.0, rowGap: 11.0,  bottomPad: 5.0, letW: 34.7, shiftW: 46.88, spaceW: 197.50, retW: 95.75),
+            Case(name: "11-27",       sw: 414, sh: 896, globe: false, scaleRatio: 1.0,  os: 27, rowH: 45.0, rowGap: 11.0,  bottomPad: 7.0, letW: 34.7, shiftW: 46.88, spaceW: 197.50, retW: 95.75),
+            Case(name: "Air-26",      sw: 420, sh: 912, globe: false, scaleRatio: 1.0,  os: 26, rowH: 45.0, rowGap: 11.0,  bottomPad: 5.0, letW: 35.3, shiftW: 47.62, spaceW: 200.50, retW: 97.25),
+            Case(name: "Air-27",      sw: 420, sh: 912, globe: false, scaleRatio: 1.0,  os: 27, rowH: 45.0, rowGap: 11.0,  bottomPad: 7.0, letW: 35.3, shiftW: 47.62, spaceW: 200.50, retW: 97.25),
+            Case(name: "17ProMax-26", sw: 440, sh: 956, globe: false, scaleRatio: 1.0,  os: 26, rowH: 45.0, rowGap: 11.0,  bottomPad: 5.0, letW: 37.3, shiftW: 50.12, spaceW: 210.50, retW: 102.25),
+            Case(name: "17ProMax-27", sw: 440, sh: 956, globe: false, scaleRatio: 1.0,  os: 27, rowH: 45.0, rowGap: 11.0,  bottomPad: 7.0, letW: 37.3, shiftW: 50.12, spaceW: 210.50, retW: 102.25),
+        ]
+        for c in cases {
+            let env = KeyboardEnvironment(screenWidth: c.sw, screenHeight: c.sh, isCompact: false,
+                                          showsGlobe: c.globe, displayScaleRatio: c.scaleRatio, osMajorVersion: c.os)
+            let h = KeyboardMetrics.keyAreaHeight(width: c.sw, environment: env)
+            let m = KeyboardMetrics(width: c.sw, height: h, environment: env)
+            let placed = KeyboardLayout.keys(for: .letters, metrics: m, showsGlobe: c.globe)
+            TestSupport.expect(abs(m.rowHeight - c.rowH) < 0.05, "\(c.name) rowH \(m.rowHeight)")
+            TestSupport.expect(abs(m.rowGap - c.rowGap) < 0.05, "\(c.name) rowGap \(m.rowGap)")
+            TestSupport.expect(abs(m.bottomPadding - c.bottomPad) < 0.05, "\(c.name) bottomPad \(m.bottomPadding)")
+            TestSupport.expect(abs(m.letterWidth - c.letW) < 0.05, "\(c.name) letW \(m.letterWidth)")
+            TestSupport.expect(abs(key(.shift, in: placed).frame.width - c.shiftW) < 0.05, "\(c.name) shiftW")
+            TestSupport.expect(abs(key(.space, in: placed).frame.width - c.spaceW) < 0.05, "\(c.name) spaceW")
+            TestSupport.expect(abs(key(.returnKey, in: placed).frame.width - c.retW) < 0.05, "\(c.name) retW")
+            // z..m align identically with s..k.
+            let s = key(.character("s"), in: placed), k = key(.character("k"), in: placed)
+            let z = key(.character("z"), in: placed), mm = key(.character("m"), in: placed)
+            TestSupport.expect(abs(z.frame.x - s.frame.x) < 1e-9, "\(c.name) z aligns with s")
+            TestSupport.expect(abs(mm.frame.maxX - k.frame.maxX) < 1e-9, "\(c.name) m aligns with k")
+        }
+    }
+
+    /// Measured Apple landscape keyboard frames across Home-button, mini, standard and large-format Face ID iPhones
+    /// on both iOS 26 (27.33 pt keys) and iOS 27 (32 pt keys), using iOS's actual inset extension container width.
+    private static func testAppleExactLandscapeAcrossDevicesAndOS() {
+        struct Case {
+            var name: String
+            var viewW: Double, sw: Double, sh: Double
+            var globe: Bool
+            var scaleRatio: Double
+            var os: Int
+            var sideMargin: Double, rowH: Double, rowGap: Double, bottomPad: Double
+            var letW: Double, shiftW: Double, spaceW: Double, retW: Double
+        }
+        let cases: [Case] = [
+            Case(name: "SE3-26",      viewW: 667, sw: 667, sh: 375, globe: true,  scaleRatio: 1.0,  os: 26, sideMargin: 72, rowH: 32.0,     rowGap: 8.0, bottomPad: 4.0, letW: 46.9, shiftW: 62.77, spaceW: 269.08, retW: 99.80),
+            Case(name: "SE3-27",      viewW: 667, sw: 667, sh: 375, globe: true,  scaleRatio: 1.0,  os: 27, sideMargin: 72, rowH: 32.0,     rowGap: 8.0, bottomPad: 4.0, letW: 46.9, shiftW: 62.77, spaceW: 269.08, retW: 99.80),
+            Case(name: "13mini-26",   viewW: 662, sw: 812, sh: 375, globe: false, scaleRatio: 0.96, os: 26, sideMargin: 4,  rowH: 28.8,     rowGap: 8.0, bottomPad: 4.2, letW: 60.0, shiftW: 79.80, spaceW: 390.00, retW: 126.00),
+            Case(name: "13mini-27",   viewW: 662, sw: 812, sh: 375, globe: false, scaleRatio: 0.96, os: 27, sideMargin: 4,  rowH: 33.8,     rowGap: 7.8, bottomPad: 2.1, letW: 60.0, shiftW: 79.80, spaceW: 390.00, retW: 126.00),
+            Case(name: "17e-26",      viewW: 694, sw: 844, sh: 390, globe: false, scaleRatio: 1.0,  os: 26, sideMargin: 4,  rowH: 82.0 / 3, rowGap: 8.0, bottomPad: 4.0, letW: 63.2, shiftW: 83.96, spaceW: 409.20, retW: 132.40),
+            Case(name: "17e-27",      viewW: 694, sw: 844, sh: 390, globe: false, scaleRatio: 1.0,  os: 27, sideMargin: 4,  rowH: 32.0,     rowGap: 8.0, bottomPad: 2.0, letW: 63.2, shiftW: 83.96, spaceW: 409.20, retW: 132.40),
+            Case(name: "17Pro-26",    viewW: 724, sw: 874, sh: 402, globe: false, scaleRatio: 1.0,  os: 26, sideMargin: 4,  rowH: 82.0 / 3, rowGap: 8.0, bottomPad: 4.0, letW: 66.2, shiftW: 87.86, spaceW: 427.20, retW: 138.40),
+            Case(name: "17Pro-27",    viewW: 724, sw: 874, sh: 402, globe: false, scaleRatio: 1.0,  os: 27, sideMargin: 4,  rowH: 32.0,     rowGap: 8.0, bottomPad: 2.0, letW: 66.2, shiftW: 87.86, spaceW: 427.20, retW: 138.40),
+            Case(name: "Air-26",      viewW: 678, sw: 912, sh: 420, globe: false, scaleRatio: 1.0,  os: 26, sideMargin: 4,  rowH: 82.0 / 3, rowGap: 8.0, bottomPad: 4.0, letW: 61.6, shiftW: 81.88, spaceW: 399.60, retW: 129.20),
+            Case(name: "Air-27",      viewW: 678, sw: 912, sh: 420, globe: false, scaleRatio: 1.0,  os: 27, sideMargin: 4,  rowH: 32.0,     rowGap: 8.0, bottomPad: 2.0, letW: 61.6, shiftW: 81.88, spaceW: 399.60, retW: 129.20),
+            Case(name: "17ProMax-26", viewW: 722, sw: 956, sh: 440, globe: false, scaleRatio: 1.0,  os: 26, sideMargin: 4,  rowH: 82.0 / 3, rowGap: 8.0, bottomPad: 4.0, letW: 66.0, shiftW: 87.60, spaceW: 426.00, retW: 138.00),
+            Case(name: "17ProMax-27", viewW: 722, sw: 956, sh: 440, globe: false, scaleRatio: 1.0,  os: 27, sideMargin: 4,  rowH: 32.0,     rowGap: 8.0, bottomPad: 2.0, letW: 66.0, shiftW: 87.60, spaceW: 426.00, retW: 138.00),
+        ]
+        for c in cases {
+            let env = KeyboardEnvironment(screenWidth: c.sw, screenHeight: c.sh, isCompact: true,
+                                          showsGlobe: c.globe, displayScaleRatio: c.scaleRatio, osMajorVersion: c.os)
+            let h = KeyboardMetrics.keyAreaHeight(width: c.viewW, environment: env)
+            let m = KeyboardMetrics(width: c.viewW, height: h, environment: env)
+            let placed = KeyboardLayout.keys(for: .letters, metrics: m, showsGlobe: c.globe)
+            TestSupport.expect(abs(m.sideMargin - c.sideMargin) < 0.05, "\(c.name) sideMargin \(m.sideMargin)")
+            TestSupport.expect(abs(m.rowHeight - c.rowH) < 0.05, "\(c.name) rowH \(m.rowHeight)")
+            TestSupport.expect(abs(m.rowGap - c.rowGap) < 0.05, "\(c.name) rowGap \(m.rowGap)")
+            TestSupport.expect(abs(m.bottomPadding - c.bottomPad) < 0.05, "\(c.name) bottomPad \(m.bottomPadding)")
+            TestSupport.expect(abs(m.letterWidth - c.letW) < 0.05, "\(c.name) letW \(m.letterWidth)")
+            TestSupport.expect(abs(key(.shift, in: placed).frame.width - c.shiftW) < 0.05, "\(c.name) shiftW")
+            TestSupport.expect(abs(key(.space, in: placed).frame.width - c.spaceW) < 0.05, "\(c.name) spaceW")
+            TestSupport.expect(abs(key(.returnKey, in: placed).frame.width - c.retW) < 0.05, "\(c.name) retW")
+        }
+    }
+
+    /// Measured Apple iPhone Duo layouts across all four postures (folded portrait/landscape, unfolded
+    /// portrait/landscape), including iOS's host horizontal inset and Duo's own key gaps and row-3 proportions.
+    private static func testAppleExactDuoFoldedAndUnfolded() {
+        struct Case {
+            var name: String
+            var viewW: Double, sw: Double, sh: Double, compact: Bool
+            var sideMargin: Double, keyGap: Double, rowH: Double, rowGap: Double, bottomPad: Double
+            var letW: Double, shiftW: Double, retW: Double
+        }
+        let cases: [Case] = [
+            Case(name: "Duo-folded-port",   viewW: 453, sw: 466, sh: 678, compact: false, sideMargin: 0.0,  keyGap: 6,  rowH: 45.0,       rowGap: 11, bottomPad: 7, letW: 39.9, shiftW: 53.67, retW: 62.85),
+            Case(name: "Duo-folded-land",   viewW: 528, sw: 678, sh: 466, compact: true,  sideMargin: 5.0,  keyGap: 7,  rowH: 100.0 / 3,  rowGap: 9,  bottomPad: 4, letW: 45.5, shiftW: 61.25, retW: 71.75),
+            Case(name: "Duo-unfolded-port", viewW: 656, sw: 669, sh: 951, compact: false, sideMargin: 11.5, keyGap: 9,  rowH: 137.0 / 3,  rowGap: 14, bottomPad: 3, letW: 55.2, shiftW: 74.46, retW: 80.88),
+            Case(name: "Duo-unfolded-land", viewW: 801, sw: 951, sh: 669, compact: false, sideMargin: 10.0, keyGap: 10, rowH: 116.0 / 3,  rowGap: 13, bottomPad: 4, letW: 69.1, shiftW: 92.83, retW: 100.74),
+        ]
+        for c in cases {
+            let env = KeyboardEnvironment(screenWidth: c.sw, screenHeight: c.sh, isCompact: c.compact,
+                                          showsGlobe: true, displayScaleRatio: 1.0, osMajorVersion: 27)
+            let h = KeyboardMetrics.keyAreaHeight(width: c.viewW, environment: env)
+            let m = KeyboardMetrics(width: c.viewW, height: h, environment: env)
+            let placed = KeyboardLayout.keys(for: .letters, metrics: m, showsGlobe: true)
+            TestSupport.expect(abs(m.sideMargin - c.sideMargin) < 0.05, "\(c.name) sideMargin \(m.sideMargin)")
+            TestSupport.expectEqual(m.keyGap, c.keyGap)
+            TestSupport.expect(abs(m.rowHeight - c.rowH) < 0.05, "\(c.name) rowH \(m.rowHeight)")
+            TestSupport.expectEqual(m.rowGap, c.rowGap)
+            TestSupport.expectEqual(m.bottomPadding, c.bottomPad)
+            TestSupport.expect(abs(m.letterWidth - c.letW) < 0.05, "\(c.name) letW \(m.letterWidth)")
+            TestSupport.expect(abs(key(.shift, in: placed).frame.width - c.shiftW) < 0.05, "\(c.name) shiftW")
+            TestSupport.expect(abs(key(.returnKey, in: placed).frame.width - c.retW) < 0.05, "\(c.name) retW")
+        }
+        // Duo unfolded landscape must stay `.duoUnfoldedLandscape` even if `isCompact` is true.
+        let compactUnfolded = KeyboardEnvironment(screenWidth: 951, screenHeight: 669, isCompact: true,
+                                                  showsGlobe: true, displayScaleRatio: 1.0, osMajorVersion: 27)
+        let cuH = KeyboardMetrics.keyAreaHeight(width: 801, environment: compactUnfolded)
+        let cuM = KeyboardMetrics(width: 801, height: cuH, environment: compactUnfolded)
+        TestSupport.expectEqual(cuM.form, .duoUnfoldedLandscape)
+        TestSupport.expect(abs(cuM.rowHeight - 116.0 / 3) < 0.05, "compact unfolded rowH \(cuM.rowHeight)")
+    }
+
+    /// On the numbers and symbols layers, the five punctuation keys `.,?!'` span the exact `z..m` interval on
+    /// portrait, landscape and iPhone Duo, just as on Apple's keyboard.
+    private static func testAppleExactRow2NumbersAlignWithZToM() {
+        let envs: [(Double, KeyboardEnvironment)] = [
+            (402, KeyboardEnvironment(screenWidth: 402, screenHeight: 874, osMajorVersion: 27)),
+            (724, KeyboardEnvironment(screenWidth: 874, screenHeight: 402, isCompact: true, osMajorVersion: 27)),
+            (453, KeyboardEnvironment(screenWidth: 466, screenHeight: 678, showsGlobe: true, osMajorVersion: 27)),
+            (801, KeyboardEnvironment(screenWidth: 951, screenHeight: 669, showsGlobe: true, osMajorVersion: 27)),
+        ]
+        for (w, env) in envs {
+            let h = KeyboardMetrics.keyAreaHeight(width: w, environment: env)
+            let m = KeyboardMetrics(width: w, height: h, environment: env)
+            let letters = KeyboardLayout.keys(for: .letters, metrics: m, showsGlobe: env.showsGlobe)
+            let numbers = KeyboardLayout.keys(for: .numbers, metrics: m, showsGlobe: env.showsGlobe)
+            let z = key(.character("z"), in: letters), mm = key(.character("m"), in: letters)
+            let dot = key(.character("."), in: numbers), apos = key(.character("'"), in: numbers)
+            TestSupport.expect(abs(dot.frame.x - z.frame.x) < 1e-9, "dot x matches z at \(w)")
+            TestSupport.expect(abs(apos.frame.maxX - mm.frame.maxX) < 1e-9, "apostrophe maxX matches m at \(w)")
+        }
+    }
+
+    /// Measured Apple Home-button (SE 3) email, URL and web-search bottom rows in portrait and landscape, checking
+    /// exact x positions and widths of Space, field keys and Return.
+    private static func testAppleExactHomeButtonFieldRows() {
+        let portEnv = KeyboardEnvironment(screenWidth: 375, screenHeight: 667, isCompact: false, showsGlobe: true, osMajorVersion: 27)
+        let pm = KeyboardMetrics(width: 375, height: KeyboardMetrics.keyAreaHeight(width: 375, environment: portEnv), environment: portEnv)
+        let pEmail = KeyboardLayout.keys(for: .letters, metrics: pm, showsGlobe: true, field: .email)
+        TestSupport.expect(abs(key(.space, in: pEmail).frame.x - 98.5) < 0.05 && abs(key(.space, in: pEmail).frame.width - 86.0) < 0.05, "SE port email space")
+        TestSupport.expect(abs(key(.character("@"), in: pEmail).frame.x - 190.5) < 0.05 && abs(key(.character("@"), in: pEmail).frame.width - 40.0) < 0.05, "SE port email @")
+        TestSupport.expect(abs(key(.returnKey, in: pEmail).frame.x - 282.5) < 0.05 && abs(key(.returnKey, in: pEmail).frame.width - 86.0) < 0.05, "SE port email ret")
+        let pWeb = KeyboardLayout.keys(for: .letters, metrics: pm, showsGlobe: true, field: .webSearch)
+        TestSupport.expect(abs(key(.space, in: pWeb).frame.x - 135.3) < 0.25 && abs(key(.space, in: pWeb).frame.width - 132.0) < 0.25, "SE port web space")
+        TestSupport.expect(abs(key(.returnKey, in: pWeb).frame.x - 310.1) < 0.25 && abs(key(.returnKey, in: pWeb).frame.width - 58.4) < 0.25, "SE port web ret")
+
+        let landEnv = KeyboardEnvironment(screenWidth: 667, screenHeight: 375, isCompact: true, showsGlobe: true, osMajorVersion: 27)
+        let lm = KeyboardMetrics(width: 667, height: KeyboardMetrics.keyAreaHeight(width: 667, environment: landEnv), environment: landEnv)
+        let lEmail = KeyboardLayout.keys(for: .letters, metrics: lm, showsGlobe: true, field: .email)
+        TestSupport.expect(abs(key(.space, in: lEmail).frame.x - 177.8) < 0.25 && abs(key(.space, in: lEmail).frame.width - 205.6) < 0.25, "SE land email space")
+        TestSupport.expect(abs(key(.returnKey, in: lEmail).frame.x - 495.2) < 0.25 && abs(key(.returnKey, in: lEmail).frame.width - 99.8) < 0.25, "SE land email ret")
+        let lWeb = KeyboardLayout.keys(for: .letters, metrics: lm, showsGlobe: true, field: .webSearch)
+        TestSupport.expect(abs(key(.space, in: lWeb).frame.x - 220.1) < 0.25 && abs(key(.space, in: lWeb).frame.width - 258.6) < 0.25, "SE land web space")
+        TestSupport.expect(abs(key(.returnKey, in: lWeb).frame.x - 526.9) < 0.25 && abs(key(.returnKey, in: lWeb).frame.width - 68.1) < 0.25, "SE land web ret")
+    }
+
+    /// iPad (full-width and floating) never matches iPhone Duo or drops sideMargin to 0; a Face ID iPhone with
+    /// `showsGlobe == true` keeps Face ID metrics instead of SE metrics; mid-rotation swapped `screenWidth`/`screenHeight`
+    /// never misclassifies margins or large-phone height.
+    private static func testIPadAndFaceIDGlobeAndRotationTransients() {
+        let ipadCases: [(String, Double, Double, Double)] = [
+            ("iPad-mini-port", 744, 744, 1133),
+            ("iPad-mini-land", 1133, 1133, 744),
+            ("iPad-10-port", 820, 820, 1180),
+            ("iPad-floating", 320, 820, 1180),
+        ]
+        for (name, viewW, sw, sh) in ipadCases {
+            let env = KeyboardEnvironment(screenWidth: sw, screenHeight: sh, isCompact: false,
+                                          showsGlobe: true, osMajorVersion: 27, isPhone: false)
+            let h = KeyboardMetrics.keyAreaHeight(width: viewW, environment: env)
+            let m = KeyboardMetrics(width: viewW, height: h, environment: env)
+            TestSupport.expectEqual(m.form, .portrait)
+            TestSupport.expectEqual(m.sideMargin, 6.5)
+            TestSupport.expect(m.letterWidth > 1, "\(name) positive letterWidth")
+        }
+
+        // Face ID iPhone (402×874) with showsGlobe == true keeps Face ID portrait metrics (43 pt rows, not SE 42 pt).
+        let faceIDGlobe = KeyboardEnvironment(screenWidth: 402, screenHeight: 874, isCompact: false,
+                                              showsGlobe: true, osMajorVersion: 27, isPhone: true)
+        let fgH = KeyboardMetrics.keyAreaHeight(width: 402, environment: faceIDGlobe)
+        let fgM = KeyboardMetrics(width: 402, height: fgH, environment: faceIDGlobe)
+        TestSupport.expect(abs(fgM.rowHeight - 43.0) < 0.05, "Face ID + globe keeps 43 pt rows, got \(fgM.rowHeight)")
+        TestSupport.expectEqual(fgM.sideMargin, 6.5)
+
+        // Mid-rotation transient: screen already landscape (874×402) while view is still portrait (402, isCompact false).
+        let rotToLand = KeyboardEnvironment(screenWidth: 874, screenHeight: 402, isCompact: false,
+                                            showsGlobe: false, osMajorVersion: 27, isPhone: true)
+        let r1H = KeyboardMetrics.keyAreaHeight(width: 402, environment: rotToLand)
+        let r1M = KeyboardMetrics(width: 402, height: r1H, environment: rotToLand)
+        TestSupport.expectEqual(r1M.sideMargin, 6.5)
+        TestSupport.expect(abs(r1M.rowHeight - 43.0) < 0.05, "transient portrait keeps regular Face ID height \(r1M.rowHeight)")
+
+        // Reverse transient: screen still portrait (402×874) while compact landscape view is 724.
+        let rotToPort = KeyboardEnvironment(screenWidth: 402, screenHeight: 874, isCompact: true,
+                                            showsGlobe: false, osMajorVersion: 27, isPhone: true)
+        let r2H = KeyboardMetrics.keyAreaHeight(width: 724, environment: rotToPort)
+        let r2M = KeyboardMetrics(width: 724, height: r2H, environment: rotToPort)
+        TestSupport.expect(abs(r2M.sideMargin - 4.0) < 0.05, "transient landscape keeps 4 pt margin, got \(r2M.sideMargin)")
+    }
+
+    /// `stopReachIntoKeys(metrics:)`, `startTapArea(metrics:)` and `candidateTapArea(metrics:)` track each form's
+    /// actual top padding, row height and row gap, and the `compact:` overloads agree with default `keyAreaHeight`.
+    private static func testReachIntoKeysMatchesActiveMetricsAcrossForms() {
+        for compact in [false, true] {
+            let w: Double = compact ? 874 : 402
+            let env = KeyboardEnvironment(isCompact: compact)
+            let m = KeyboardMetrics(width: w, height: KeyboardMetrics.keyAreaHeight(width: w, environment: env), environment: env)
+            TestSupport.expectEqual(KeyboardMetrics.stopReachIntoKeys(compact: compact),
+                                    KeyboardMetrics.stopReachIntoKeys(metrics: m))
+            TestSupport.expectEqual(KeyboardMetrics.candidateReachIntoKeys(compact: compact),
+                                    KeyboardMetrics.candidateReachIntoKeys(metrics: m))
+        }
+
+        let configs: [(String, Double, KeyboardEnvironment)] = [
+            ("17Pro-port", 402, KeyboardEnvironment(screenWidth: 402, screenHeight: 874, osMajorVersion: 27)),
+            ("17ProMax-port", 440, KeyboardEnvironment(screenWidth: 440, screenHeight: 956, osMajorVersion: 27)),
+            ("17Pro-land-26", 724, KeyboardEnvironment(screenWidth: 874, screenHeight: 402, isCompact: true, osMajorVersion: 26)),
+            ("17Pro-land-27", 724, KeyboardEnvironment(screenWidth: 874, screenHeight: 402, isCompact: true, osMajorVersion: 27)),
+            ("Duo-folded-land", 528, KeyboardEnvironment(screenWidth: 678, screenHeight: 466, isCompact: true, showsGlobe: true, osMajorVersion: 27)),
+            ("Duo-unfolded-port", 656, KeyboardEnvironment(screenWidth: 669, screenHeight: 951, isCompact: false, showsGlobe: true, osMajorVersion: 27)),
+            ("Duo-unfolded-land", 801, KeyboardEnvironment(screenWidth: 951, screenHeight: 669, isCompact: false, showsGlobe: true, osMajorVersion: 27)),
+        ]
+        for (name, w, env) in configs {
+            let h = KeyboardMetrics.keyAreaHeight(width: w, environment: env)
+            let m = KeyboardMetrics(width: w, height: h, environment: env)
+            let bar = env.isCompact ? KeyboardMetrics.compactBarHeight : KeyboardMetrics.barHeight
+            let expectedStop = m.rowY(0) + m.rowHeight + m.rowGap / 2
+            let stopReach = KeyboardMetrics.stopReachIntoKeys(metrics: m)
+            TestSupport.expect(abs(stopReach - expectedStop) < 1e-9, "\(name) stopReach \(stopReach) != \(expectedStop)")
+            let capsule = KeyRect(x: w - 100, y: 4, width: 92, height: 32)
+            let startArea = KeyboardMetrics.startTapArea(capsule: capsule, barHeight: bar, compact: env.isCompact,
+                                                         capturing: true, metrics: m)
+            TestSupport.expect(abs(startArea.maxY - (bar + stopReach)) < 1e-9, "\(name) startArea maxY")
+            let strip = KeyRect(x: 54, y: 4, width: 200, height: 30)
+            let candArea = KeyboardMetrics.candidateTapArea(strip: strip, barHeight: bar, compact: env.isCompact, metrics: m)
+            TestSupport.expect(abs(candArea.maxY - (bar + m.rowY(0))) < 1e-9, "\(name) candArea stops at rowY(0)")
+        }
+    }
+
+    /// Property sweep across every supported form factor, OS version (26 and 27), field type and layer: every key
+    /// stays inside bounds, no two keys overlap, and non-emoji bottom rows run contiguously from `sideMargin` to
+    /// `width - sideMargin` separated by `keyGap`.
+    private static func testAllFormsFieldsAndLayersStayInBoundsAndContiguous() {
+        let envs: [(String, Double, KeyboardEnvironment)] = [
+            ("SE3-p", 375, KeyboardEnvironment(screenWidth: 375, screenHeight: 667, showsGlobe: true)),
+            ("SE3-l", 667, KeyboardEnvironment(screenWidth: 667, screenHeight: 375, isCompact: true, showsGlobe: true)),
+            ("13mini-p", 375, KeyboardEnvironment(screenWidth: 375, screenHeight: 812, displayScaleRatio: 0.96)),
+            ("13mini-l", 662, KeyboardEnvironment(screenWidth: 812, screenHeight: 375, isCompact: true, displayScaleRatio: 0.96)),
+            ("17Pro-p", 402, KeyboardEnvironment(screenWidth: 402, screenHeight: 874)),
+            ("17Pro-l", 724, KeyboardEnvironment(screenWidth: 874, screenHeight: 402, isCompact: true)),
+            ("17ProMax-p", 440, KeyboardEnvironment(screenWidth: 440, screenHeight: 956)),
+            ("17ProMax-l", 722, KeyboardEnvironment(screenWidth: 956, screenHeight: 440, isCompact: true)),
+            ("Duo-fp", 453, KeyboardEnvironment(screenWidth: 466, screenHeight: 678, showsGlobe: true)),
+            ("Duo-fl", 528, KeyboardEnvironment(screenWidth: 678, screenHeight: 466, isCompact: true, showsGlobe: true)),
+            ("Duo-up", 656, KeyboardEnvironment(screenWidth: 669, screenHeight: 951, showsGlobe: true)),
+            ("Duo-ul", 801, KeyboardEnvironment(screenWidth: 951, screenHeight: 669, showsGlobe: true)),
+            ("iPad-p", 820, KeyboardEnvironment(screenWidth: 820, screenHeight: 1180, showsGlobe: true, isPhone: false)),
+            ("iPad-float", 320, KeyboardEnvironment(screenWidth: 820, screenHeight: 1180, showsGlobe: true, isPhone: false)),
+        ]
+        for os in [26, 27] {
+            for (name, w, base) in envs {
+                var env = base
+                env.osMajorVersion = os
+                let h = KeyboardMetrics.keyAreaHeight(width: w, environment: env)
+                let m = KeyboardMetrics(width: w, height: h, environment: env)
+                for field in [KeyboardField.standard, .email, .url, .webSearch] {
+                    for layer in [KeyboardLayer.letters, .numbers, .symbols, .emoji] {
+                        let placed = KeyboardLayout.keys(for: layer, metrics: m, showsGlobe: env.showsGlobe, field: field)
+                        for i in placed.indices {
+                            let a = placed[i].frame
+                            TestSupport.expect(a.width >= 1 && a.height >= 1, "\(name)-\(os) \(layer) \(field) tiny key")
+                            TestSupport.expect(a.x >= -1e-9 && a.maxX <= w + 1e-9, "\(name)-\(os) \(layer) \(field) x bounds")
+                            TestSupport.expect(a.y >= -1e-9 && a.maxY <= h + 1e-9, "\(name)-\(os) \(layer) \(field) y bounds")
+                            for j in (i + 1) ..< placed.count {
+                                let b = placed[j].frame
+                                let overlaps = a.x < b.maxX - 1e-9 && b.x < a.maxX - 1e-9
+                                    && a.y < b.maxY - 1e-9 && b.y < a.maxY - 1e-9
+                                TestSupport.expect(!overlaps, "\(name)-\(os) \(layer) \(field) overlap \(placed[i].label)/\(placed[j].label)")
+                            }
+                        }
+                        if layer != .emoji {
+                            let row3 = placed.filter { abs($0.frame.y - m.rowY(3)) < 1e-9 }.sorted { $0.frame.x < $1.frame.x }
+                            TestSupport.expect(!row3.isEmpty, "\(name)-\(os) \(layer) \(field) empty row3")
+                            TestSupport.expect(abs(row3.first!.frame.x - m.sideMargin) < 1e-6, "\(name)-\(os) \(layer) \(field) row3 left")
+                            TestSupport.expect(abs(row3.last!.frame.maxX - (w - m.sideMargin)) < 1e-6, "\(name)-\(os) \(layer) \(field) row3 right")
+                            for i in 0 ..< (row3.count - 1) {
+                                let gap = row3[i + 1].frame.x - row3[i].frame.maxX
+                                TestSupport.expect(abs(gap - m.keyGap) < 1e-6, "\(name)-\(os) \(layer) \(field) row3 gap \(gap)")
+                            }
+                        }
+                    }
+                }
             }
         }
     }

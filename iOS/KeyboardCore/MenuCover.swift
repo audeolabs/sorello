@@ -4,7 +4,8 @@ import Foundation
 /// controls other than the menu button fade alike to `dimmedAlpha` over the system's backdrop, which is never tinted
 /// (a tint over the keyboard's area would show a seam under the band iOS draws above it, "Keyboard extension",
 /// Touchable backgrounds), and the card lies over the keys so that none peeks out at its edges or corners: it reaches
-/// `overhang` past the keys' outer edges, its corners rounded to match theirs. Pure.
+/// up to `overhang` past the keys' outer edges (clamped to the key area when `sideMargin` or `bottomPadding` is
+/// smaller), its corners rounded to match theirs. Pure.
 enum MenuCover {
     /// The keys' and the bar controls' opacity while the menu is open.
     static let dimmedAlpha = 0.35
@@ -18,9 +19,9 @@ enum MenuCover {
     /// the bottom row when it fits there, so the bottom row shows whole below it; otherwise over all four rows, where
     /// content still taller scrolls inside it.
     static func card(metrics m: KeyboardMetrics, contentHeight: Double) -> KeyRect {
-        let x = m.sideMargin - overhang, y = m.topPadding - overhang
+        let x = max(0, m.sideMargin - overhang), y = max(0, m.topPadding - overhang)
         let threeRows = m.rowY(2) + m.rowHeight + overhang - y
-        let fourRows = m.rowY(3) + m.rowHeight + overhang - y
+        let fourRows = min(m.height - y, m.rowY(3) + m.rowHeight + overhang - y)
         return KeyRect(x: x, y: y, width: max(m.width - 2 * x, 0), height: contentHeight <= threeRows ? threeRows : fourRows)
     }
 

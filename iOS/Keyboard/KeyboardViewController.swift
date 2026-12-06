@@ -24,15 +24,47 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
     private var keyAreaTop: NSLayoutConstraint?
     private var totalHeight: NSLayoutConstraint?
     private var trackpadHaptics: UIImpactFeedbackGenerator?
+    private var appliedGeometry: (width: Double, environment: KeyboardEnvironment)?
 
-    /// Apple's portrait keys are 216 points tall without the predictive bar; the top row takes the
-    /// predictive bar's place, a little taller for the Start capsule, as on Wispr Flow's keyboard. The bar's
-    /// hosting view also reaches `stopReach` down behind the top row, for Stop's tap area and the candidate strip's.
-    private var heights: (bar: CGFloat, keys: CGFloat, stopReach: CGFloat) {
-        let compact = traitCollection.verticalSizeClass == .compact
-        return (CGFloat(compact ? KeyboardMetrics.compactBarHeight : KeyboardMetrics.barHeight),
-                CGFloat(compact ? KeyboardMetrics.compactHeight : KeyboardMetrics.regularHeight),
-                CGFloat(KeyboardMetrics.stopReachIntoKeys(compact: compact)))
+    /// Current display environment for Apple-matched keyboard geometry (`KeyboardMetrics`).
+    private var currentEnvironment: KeyboardEnvironment {
+        let screen = viewIfLoaded?.window?.windowScene?.screen
+        let screenSize = screen?.bounds.size ?? .zero
+        let scaleRatio: Double = if let screen, screen.scale > 0 { Double(screen.nativeScale / screen.scale) } else { 1.0 }
+        return KeyboardEnvironment(
+            screenWidth: Double(screenSize.width),
+            screenHeight: Double(screenSize.height),
+            isCompact: traitCollection.verticalSizeClass == .compact,
+            showsGlobe: needsInputModeSwitchKey,
+            displayScaleRatio: scaleRatio,
+            osMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+            isPhone: traitCollection.userInterfaceIdiom == .phone)
+    }
+
+    /// Key-area and top-row heights for the current display environment, matching Apple's system keyboard.
+    /// The bar's hosting view also reaches `stopReach` down behind the top row, for Stop's tap area and the
+    /// candidate strip's.
+    private func heights(for width: Double, environment env: KeyboardEnvironment) -> (bar: CGFloat, keys: CGFloat, stopReach: CGFloat) {
+        let effectiveWidth = width > 0 ? width : (env.screenWidth > 0 ? env.screenWidth : (env.isCompact ? 874 : 402))
+        let keyH = KeyboardMetrics.keyAreaHeight(width: effectiveWidth, environment: env)
+        let metrics = KeyboardMetrics(width: effectiveWidth, height: keyH, environment: env)
+        let bar = env.isCompact ? KeyboardMetrics.compactBarHeight : KeyboardMetrics.barHeight
+        return (CGFloat(bar), CGFloat(keyH), CGFloat(KeyboardMetrics.stopReachIntoKeys(metrics: metrics)))
+    }
+
+    /// Synchronizes the key area, bar and height constraints with the live display environment and view width.
+    private func syncKeyboardGeometry() {
+        let env = currentEnvironment
+        let width = Double(view.bounds.width)
+        keyArea.showsGlobe = env.showsGlobe
+        if appliedGeometry?.width == width, appliedGeometry?.environment == env { return }
+        appliedGeometry = (width, env)
+        keyArea.keyboardEnvironment = env
+        if chrome.keyboardEnvironment != env { chrome.keyboardEnvironment = env }
+        let h = heights(for: width, environment: env)
+        barHeight?.constant = h.bar + h.stopReach
+        keyAreaTop?.constant = h.bar
+        totalHeight?.constant = h.bar + h.keys
     }
 
     /// Whether a touch above the key area (in its coordinates) goes to the keys: one in the bar away from its
@@ -132,7 +164,8 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
         keyArea.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(keyArea)
 
-        let heights = self.heights
+        let initialEnv = currentEnvironment
+        let heights = self.heights(for: Double(view.bounds.width), environment: initialEnv)
         let barHeight = bar.view.heightAnchor.constraint(equalToConstant: heights.bar + heights.stopReach)
         let keyAreaTop = keyArea.topAnchor.constraint(equalTo: view.topAnchor, constant: heights.bar)
         // Just below required, so the system's own height wins while it animates a rotation.
@@ -154,21 +187,19 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
         self.totalHeight = totalHeight
         keyArea.takesTouchAbove = { [weak self] point in self?.keysTakeTouch(above: point) ?? false }
         keyArea.yieldsTouch = { [weak self] point in self?.barTakesTouch(in: point) ?? false }
-        registerForTraitChanges([UITraitVerticalSizeClass.self]) { (controller: KeyboardViewController, _: UITraitCollection) in
-            let heights = controller.heights
-            controller.barHeight?.constant = heights.bar + heights.stopReach
-            controller.keyAreaTop?.constant = heights.bar
-            controller.totalHeight?.constant = heights.bar + heights.keys
+        registerForTraitChanges([UITraitVerticalSizeClass.self, UITraitHorizontalSizeClass.self]) { (controller: KeyboardViewController, _: UITraitCollection) in
+            controller.syncKeyboardGeometry()
         }
     }
 
     override func viewWillLayoutSubviews() {
-        keyArea.showsGlobe = needsInputModeSwitchKey
+        syncKeyboardGeometry()
         super.viewWillLayoutSubviews()
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        syncKeyboardGeometry()
         // Settings changed in the app while the keyboard was hidden apply from here.
         refreshSharedSettings()
         documentDidChange()

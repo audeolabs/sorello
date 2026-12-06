@@ -10,6 +10,9 @@ final class KeyboardChrome: ObservableObject {
     /// Left-handed (`SorelloSettings.leftHanded`): the dictation controls mirrored to the bar's left. Read when the
     /// keyboard appears.
     @Published var leftHanded = false
+    /// Active display geometry and OS context from `KeyboardViewController`, so `MenuCover` and `StartTapShape`
+    /// match `KeyAreaView` across every iPhone form factor and OS version.
+    @Published var keyboardEnvironment = KeyboardEnvironment()
 }
 
 /// The candidate strip after a swipe (ARCHITECTURE.md, "Swipe typing", Candidate strip), published
@@ -210,6 +213,11 @@ struct DictationBarView: View {
                 .barControl("menu", in: controls)
                 .position(x: CGFloat(layout.menu.x) + height / 2, y: centreY)
 
+                let keyAreaWidth = Double(geometry.size.width)
+                let keyMetrics = KeyboardMetrics(
+                    width: keyAreaWidth,
+                    height: KeyboardMetrics.keyAreaHeight(width: keyAreaWidth, environment: chrome.keyboardEnvironment),
+                    environment: chrome.keyboardEnvironment)
                 Group {
                     if middle == .neverCorrect, let offer = neverCorrect.offer {
                         NeverCorrectChip(word: offer.typed, height: height - 8) {
@@ -224,12 +232,14 @@ struct DictationBarView: View {
                         }
                         .barControl("addToDictionary", in: controls)
                     } else if middle == .candidates, let strip = swipe.strip {
-                        CandidateStrip(strip: strip, height: height - 8, barHeight: barHeight, compact: compact) { index in
+                        CandidateStrip(strip: strip, height: height - 8, barHeight: barHeight, compact: compact,
+                                       keyMetrics: keyMetrics) { index in
                             onAction()
                             onCandidate(index)
                         }
                         .barControl("strip", in: controls) {
-                            KeyboardMetrics.candidateTapArea(strip: $0, barHeight: barHeight, compact: compact)
+                            KeyboardMetrics.candidateTapArea(strip: $0, barHeight: barHeight, compact: compact,
+                                                             metrics: keyMetrics)
                         }
                     } else {
                         // While a dictation runs this is plain text: a notice, or "Open Sorello to start a session".
@@ -272,14 +282,16 @@ struct DictationBarView: View {
                 }
 
                 DictationIsland(client: client, state: state, height: height, compact: compact, leftHanded: chrome.leftHanded,
-                                startWidth: widths[0], recordingWidth: widths[1], menuOpen: menuOpen, onAction: onAction,
+                                startWidth: widths[0], recordingWidth: widths[1], menuOpen: menuOpen,
+                                keyMetrics: keyMetrics, onAction: onAction,
                                 onStop: controls.captureEnded, onUnavailable: onMenu)
                     .frame(width: CGFloat(layout.island.width), height: height)
                     // With Reduce Motion the island never resizes in view: each form is its own island, cross-faded.
                     .id(reduceMotion ? AnyHashable(form) : AnyHashable(0))
                     .transition(.opacity.animation(.easeOut(duration: 0.15)))
                     .barControl("start", in: controls) {
-                        KeyboardMetrics.startTapArea(capsule: $0, barHeight: barHeight, compact: compact, capturing: capturing)
+                        KeyboardMetrics.startTapArea(capsule: $0, barHeight: barHeight, compact: compact,
+                                                     capturing: capturing, metrics: keyMetrics)
                     }
                     .opacity(menuOpen ? MenuCover.dimmedAlpha : 1)
                     .position(x: CGFloat(layout.island.x + layout.island.width / 2), y: centreY)
@@ -476,6 +488,7 @@ private struct CandidateStrip: View {
     /// of keys (`KeyboardMetrics.candidateTapArea`).
     let barHeight: Double
     let compact: Bool
+    let keyMetrics: KeyboardMetrics
     let onCandidate: (Int) -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -512,7 +525,7 @@ private struct CandidateStrip: View {
                         .foregroundStyle(.primary)
                         .padding(.horizontal, CGFloat(CandidateStripLayout.padding))
                         .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
-                        .contentShape(CandidateTapShape(barHeight: barHeight, compact: compact))
+                        .contentShape(CandidateTapShape(barHeight: barHeight, compact: compact, metrics: keyMetrics))
                 }
                 .buttonStyle(PressableStyle())
                 .accessibilityLabel(quoted ? "Keep \(word)" : word)
@@ -735,6 +748,8 @@ private struct DictationIsland: View {
     let recordingWidth: CGFloat
     /// The menu covers the bar: Start's dot holds still behind it (`SessionDot.look`).
     let menuOpen: Bool
+    /// Active key-area metrics so Stop's reach into the top row matches the rendered keys.
+    let keyMetrics: KeyboardMetrics
     let onAction: () -> Void
     /// Stop was tapped, ending the recording: its former area takes no tap for a moment (`BarControlFrames.captureEnded`).
     let onStop: () -> Void
@@ -791,7 +806,7 @@ private struct DictationIsland: View {
             content(palette)
                 .foregroundStyle(Color(island.ink))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(StartTapShape(compact: compact, capturing: state.mode.isActiveCapture))
+                .contentShape(StartTapShape(compact: compact, capturing: state.mode.isActiveCapture, metrics: keyMetrics))
         }
         .buttonStyle(IslandPressStyle(pressed: $pressed))
         // The recording's dots, from the ring's opening to the live wave, in one view the width of the recording island
@@ -1196,12 +1211,14 @@ private struct IslandPressStyle: ButtonStyle {
 private struct StartTapShape: Shape {
     let compact: Bool
     let capturing: Bool
+    let metrics: KeyboardMetrics
 
     func path(in rect: CGRect) -> Path {
         let top = KeyboardMetrics.reachAboveKeys(compact: compact)
         let area = KeyboardMetrics.startTapArea(
             capsule: KeyRect(x: Double(rect.minX), y: Double(rect.minY) + top, width: Double(rect.width), height: Double(rect.height)),
-            barHeight: compact ? KeyboardMetrics.compactBarHeight : KeyboardMetrics.barHeight, compact: compact, capturing: capturing)
+            barHeight: compact ? KeyboardMetrics.compactBarHeight : KeyboardMetrics.barHeight, compact: compact,
+            capturing: capturing, metrics: metrics)
         return Path(CGRect(x: area.x, y: area.y - top, width: area.width, height: area.height))
     }
 }
@@ -1211,12 +1228,13 @@ private struct StartTapShape: Shape {
 private struct CandidateTapShape: Shape {
     let barHeight: Double
     let compact: Bool
+    let metrics: KeyboardMetrics
 
     func path(in rect: CGRect) -> Path {
         let top = (barHeight - Double(rect.height)) / 2
         let area = KeyboardMetrics.candidateTapArea(
             strip: KeyRect(x: Double(rect.minX), y: Double(rect.minY) + top, width: Double(rect.width), height: Double(rect.height)),
-            barHeight: barHeight, compact: compact)
+            barHeight: barHeight, compact: compact, metrics: metrics)
         return Path(CGRect(x: area.x, y: area.y - top, width: area.width, height: area.height))
     }
 }
@@ -1271,8 +1289,10 @@ struct MenuPanelView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let frame = MenuCover.card(metrics: KeyboardMetrics(width: Double(geometry.size.width), height: Double(geometry.size.height)),
-                                       contentHeight: contentHeight)
+            let frame = MenuCover.card(
+                metrics: KeyboardMetrics(width: Double(geometry.size.width), height: Double(geometry.size.height),
+                                         environment: chrome.keyboardEnvironment),
+                contentHeight: contentHeight)
             ZStack(alignment: .topLeading) {
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())

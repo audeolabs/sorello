@@ -106,6 +106,15 @@ final class KeyAreaView: UIView {
     var showsGlobe = false {
         didSet { if showsGlobe != oldValue { rebuildKeys() } }
     }
+    /// Display geometry and OS version supplied by `KeyboardViewController` so key layout matches Apple's keyboard.
+    /// Defers the rebuild to `layoutSubviews` so rotation and fold transitions never lay out against stale bounds.
+    var keyboardEnvironment = KeyboardEnvironment() {
+        didSet {
+            guard keyboardEnvironment != oldValue else { return }
+            builtSize = .zero
+            setNeedsLayout()
+        }
+    }
     var returnKeyType = UIReturnKeyType.default {
         didSet { if returnKeyType != oldValue { relabel() } }
     }
@@ -121,9 +130,9 @@ final class KeyAreaView: UIView {
     private var model = KeyTouchModel()
     private var keyViews: [KeyCapView] = []
     private var builtSize = CGSize.zero
-    /// The size and globe the letters layer was last laid out for (any layer's rebuild lays out the same
-    /// letters for them), to tell the delegate when that geometry changes.
-    private var letterGeometry: (size: CGSize, showsGlobe: Bool)?
+    /// The size, globe and display environment the letters layer was last laid out for (any layer's rebuild lays out
+    /// the same letters for them), to tell the delegate when that geometry changes.
+    private var letterGeometry: (size: CGSize, showsGlobe: Bool, environment: KeyboardEnvironment)?
     private let globeButton = GlobeButton(type: .system)
     private let callout = KeyCalloutView()
     private var keyHaptics: UIImpactFeedbackGenerator?
@@ -191,9 +200,13 @@ final class KeyAreaView: UIView {
         addSubview(trail)
         addSubview(callout)
         addSubview(alternatesView)
-        // Bold Text and Increase Contrast redraw the keys.
+        // Bold Text and Increase Contrast redraw the keys; a display-scale change re-snaps key frames.
         registerForTraitChanges([UITraitLegibilityWeight.self, UITraitAccessibilityContrast.self]) { (view: KeyAreaView, _: UITraitCollection) in
             view.relabel()
+        }
+        registerForTraitChanges([UITraitDisplayScale.self]) { (view: KeyAreaView, _: UITraitCollection) in
+            view.builtSize = .zero
+            view.setNeedsLayout()
         }
     }
 
@@ -214,9 +227,22 @@ final class KeyAreaView: UIView {
         }
     }
 
-    private var isCompact: Bool { bounds.height < 190 }
+    private var isCompact: Bool { keyboardEnvironment.isCompact || bounds.height < 190 }
 
-    private var metrics: KeyboardMetrics { KeyboardMetrics(width: Double(bounds.width), height: Double(bounds.height)) }
+    private var metrics: KeyboardMetrics {
+        KeyboardMetrics(width: Double(bounds.width), height: Double(bounds.height), environment: keyboardEnvironment)
+    }
+
+    /// Snaps a key's point frame to the display pixel grid so straight edges render crisp without sub-pixel fringe.
+    private func pixelAligned(_ rect: KeyRect) -> CGRect {
+        let traitScale = Double(traitCollection.displayScale)
+        let scale = max(traitScale > 0 ? traitScale : Double(window?.windowScene?.screen.scale ?? 1), 1)
+        let minX = (rect.x * scale).rounded() / scale
+        let maxX = (rect.maxX * scale).rounded() / scale
+        let minY = (rect.y * scale).rounded() / scale
+        let maxY = (rect.maxY * scale).rounded() / scale
+        return CGRect(x: minX, y: minY, width: max(maxX - minX, 0), height: max(maxY - minY, 0))
+    }
 
     /// The letters layer at the current size, whichever layer shows: the keys soft taps, autocorrect and swipes are
     /// decided against. Built afresh each time (a few dozen keys), so it always matches the current bounds.
@@ -232,10 +258,11 @@ final class KeyAreaView: UIView {
         builtSize = bounds.size
         guard bounds.width > 0, bounds.height > 0 else { return }
         let keys = KeyboardLayout.keys(for: keyLayer, metrics: metrics, showsGlobe: showsGlobe, field: field)
-        if let previous = letterGeometry, previous.size != bounds.size || previous.showsGlobe != showsGlobe {
+        let environmentChanged = letterGeometry?.environment != keyboardEnvironment
+        if let previous = letterGeometry, previous.size != bounds.size || previous.showsGlobe != showsGlobe || environmentChanged {
             delegate?.keyAreaChangedLetterGeometry(self)
         }
-        letterGeometry = (bounds.size, showsGlobe)
+        letterGeometry = (bounds.size, showsGlobe, keyboardEnvironment)
         // Held fingers follow the new keys before anything is drawn or typed from them.
         let effects = model.keysChanged(keys, layer: keyLayer, field: field)
         while keyViews.count < keys.count {
@@ -245,7 +272,7 @@ final class KeyAreaView: UIView {
         }
         while keyViews.count > keys.count { keyViews.removeLast().removeFromSuperview() }
         for (view, key) in zip(keyViews, keys) {
-            view.frame = CGRect(x: key.frame.x, y: key.frame.y, width: key.frame.width, height: key.frame.height)
+            view.frame = pixelAligned(key.frame)
             view.isBlank = isBlank
             view.isPressed = false
         }

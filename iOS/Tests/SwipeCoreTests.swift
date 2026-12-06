@@ -330,9 +330,9 @@ enum SwipeCoreTests {
         near(c["z"]!.x, 0.20, "z x", 1e-3)
 
         // The top row's center sits half a row pitch below y = 0, and the rows are one pitch apart,
-        // in units of the frame width (54-point pitch, 397-point frame width on this layout).
+        // in units of the frame width (54-point pitch, 395-point frame width on Apple's 402-point layout).
         let pitch = metrics.rowHeight + metrics.rowGap
-        let width = 397.0
+        let width = 395.0
         near(c["q"]!.y, 0.5 * pitch / width, "top row y")
         near(c["a"]!.y, 1.5 * pitch / width, "middle row y")
         near(c["z"]!.y, 2.5 * pitch / width, "bottom row y")
@@ -340,10 +340,10 @@ enum SwipeCoreTests {
         near(c["m"]!.y / c["p"]!.y, 5, "bottom row / top row")
 
         // normalize is the same map: the frame origin and the top row's centers.
-        let origin = frame.normalize(x: 2.5, y: 2)
+        let origin = frame.normalize(x: 3.5, y: 2.5)
         near(origin.x, 0, "origin x")
         near(origin.y, 0, "origin y")
-        let right = frame.normalize(x: 399.5, y: 2 + 397)
+        let right = frame.normalize(x: 398.5, y: 2.5 + 395)
         near(right.x, 1, "frame right edge")
         near(right.y, 1, "one frame width down")
         guard let q = keys.first(where: { $0.action == .character("q") }) else { return }

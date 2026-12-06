@@ -61,9 +61,19 @@ enum MenuPaletteTests {
             }
             return true
         }
-        for (width, height) in [(402.0, KeyboardMetrics.regularHeight), (375, KeyboardMetrics.regularHeight),
-                                (874, KeyboardMetrics.compactHeight), (667, KeyboardMetrics.compactHeight)] {
-            let metrics = KeyboardMetrics(width: width, height: height)
+        let cases: [(Double, Double, KeyboardEnvironment)] = [
+            (402.0, KeyboardMetrics.regularHeight, KeyboardEnvironment()),
+            (375.0, KeyboardMetrics.regularHeight, KeyboardEnvironment()),
+            (874.0, KeyboardMetrics.compactHeight, KeyboardEnvironment(isCompact: true)),
+            (667.0, KeyboardMetrics.compactHeight, KeyboardEnvironment(isCompact: true)),
+            // Clamped edges: Duo folded portrait (`sideMargin == 0`) and iOS 27 regular Face ID (`bottomPadding == 0`).
+            (453.0, KeyboardMetrics.keyAreaHeight(width: 453, environment: KeyboardEnvironment(screenWidth: 466, screenHeight: 678, showsGlobe: true, osMajorVersion: 27)),
+             KeyboardEnvironment(screenWidth: 466, screenHeight: 678, showsGlobe: true, osMajorVersion: 27)),
+            (402.0, KeyboardMetrics.keyAreaHeight(width: 402, environment: KeyboardEnvironment(screenWidth: 402, screenHeight: 874, osMajorVersion: 27)),
+             KeyboardEnvironment(screenWidth: 402, screenHeight: 874, osMajorVersion: 27)),
+        ]
+        for (width, height, environment) in cases {
+            let metrics = KeyboardMetrics(width: width, height: height, environment: environment)
             let small = MenuCover.card(metrics: metrics, contentHeight: 100)
             let tall = MenuCover.card(metrics: metrics, contentHeight: 1_000)
             TestSupport.expect(small.x >= 0 && small.maxX <= width && small.y >= 0, "card outside the key area at \(width)")
