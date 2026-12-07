@@ -9,7 +9,7 @@ import SorelloUI
 // `ScreenNotePlatform.system()` gives the real adapters.
 
 /// Screen Recording, read without asking; `request` asks.
-protocol ScreenPermissionChecking: Sendable {
+nonisolated protocol ScreenPermissionChecking: Sendable {
     var isGranted: Bool { get }
     @discardableResult func request() -> Bool
     @MainActor func openSettings()
@@ -18,20 +18,20 @@ protocol ScreenPermissionChecking: Sendable {
 extension ScreenRecordingPermission: ScreenPermissionChecking {}
 
 /// Starts a note's recording.
-protocol NoteRecorderStarting: Sendable {
+nonisolated protocol NoteRecorderStarting: Sendable {
     func startRecording(display: NoteDisplay, file: URL, narrate: Bool, microphone: String?)
         async throws(ScreenRecordingFailure) -> any NoteRecordingSession
 }
 
 extension ScreenNoteRecorder: NoteRecorderStarting {
-    func startRecording(display: NoteDisplay, file: URL, narrate: Bool, microphone: String?)
+    nonisolated func startRecording(display: NoteDisplay, file: URL, narrate: Bool, microphone: String?)
         async throws(ScreenRecordingFailure) -> any NoteRecordingSession {
         try await start(display: display, file: file, narrate: narrate, microphone: microphone)
     }
 }
 
 /// A note's recording in progress.
-protocol NoteRecordingSession: AnyObject, Sendable {
+nonisolated protocol NoteRecordingSession: AnyObject, Sendable {
     /// The note's zero on the session clock's timeline.
     var startedAt: TimeInterval? { get }
     func onInterrupted(_ handler: @escaping @Sendable () -> Void)
@@ -61,8 +61,8 @@ protocol InkPresenting: AnyObject {
 
 extension InkOverlayController: InkPresenting {}
 
-/// Reads a note's movie and makes its images.
-protocol NoteRendering: Sendable {
+/// Reads a note's movie and makes its images off `@MainActor`.
+nonisolated protocol NoteRendering: Sendable {
     func inspect(_ movie: URL) async throws(NoteRenderingFailure) -> NoteMovie
     func render(_ note: ScreenNote, movie: URL, folder: URL) async throws(NoteRenderingFailure)
 }
@@ -80,7 +80,7 @@ struct ScreenNotePlatform {
     var ink: (_ clock: @escaping @MainActor () -> TimeInterval) -> any InkPresenting
     var renderer: any NoteRendering
     /// Puts the summary, as text, and the contact sheet, as a PNG, on the clipboard as one item.
-    var copy: @MainActor (_ summary: String, _ contactSheet: URL) -> Void
+    var copy: @MainActor @Sendable (_ summary: String, _ contactSheet: URL) -> Void
     /// Shows a folder in the Finder.
     var reveal: @MainActor (URL) -> Void
 

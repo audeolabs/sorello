@@ -39,14 +39,80 @@ public struct ClipboardTransaction: Sendable {
         self.ownChangeCount = ownChangeCount
     }
 
-    /// Writes `text` to `pasteboard`. With `restoring`, the current contents are copied first and the text is marked
-    /// transient, unless the copy could not be taken in full, passed the size limit, or the pasteboard changed while
-    /// it was read; then nothing will be put back and the text is written plainly.
+    /// A pasteboard snapshot taken ahead of `write`, stamped with the change count it was read at. If the pasteboard's
+    /// change count still matches when `write` runs, it avoids a second blocking read.
+    public struct PreparedSnapshot: Sendable {
+        let changeCount: Int
+        /// Nil when the clipboard was unreadable or over `snapshotByteLimit` at `changeCount`.
+        let items: [PasteboardItemData]?
+    }
+
+    /// Captures the pasteboard's current contents so `write` can reuse them if the change count is unchanged.
+    /// Returns nil only when the pasteboard changed while it was being read.
+    public static func snapshot(of pasteboard: any PasteboardAccess) -> PreparedSnapshot? {
+        let before = pasteboard.changeCount
+        let read = pasteboard.readItems(byteLimit: snapshotByteLimit)
+        guard pasteboard.changeCount == before else { return nil }
+        guard case .items(let items) = read,
+              items.reduce(0, { $0 + $1.byteCount }) <= snapshotByteLimit else {
+            return PreparedSnapshot(changeCount: before, items: nil)
+        }
+        return PreparedSnapshot(changeCount: before, items: items)
+    }
+
+    /// Result of writing text to the pasteboard, reporting whether `restoring` had to snapshot synchronously.
+    struct WriteResult {
+        let transaction: ClipboardTransaction
+        /// True when `restoring` could not reuse a prepared snapshot (it was nil or the pasteboard's change count
+        /// moved) and had to take a synchronous fallback snapshot.
+        let snapshottedSynchronously: Bool
+    }
+
+    /// Writes `text` to `pasteboard`. With `restoring`, the current contents are copied first (reusing
+    /// `preparedSnapshot` when the pasteboard's change count still matches) and the text is marked transient, unless
+    /// the copy could not be taken in full, passed the size limit, or the pasteboard changed while it was read; then
+    /// nothing will be put back and the text is written plainly.
+    ///
+    /// With `onRead`, when the transaction will restore (`willRestore == true`), the text is offered on demand so the
+    /// caller learns when the destination app reads it. When nothing will be restored, the text is written eagerly so
+    /// it stays available after Sorello quits.
     ///
     /// Returns nil when the system refused the write. Anything this cleared is put back first, under the same
     /// guards as `restore()`.
-    public static func write(_ text: String, to pasteboard: any PasteboardAccess, restoring: Bool) -> ClipboardTransaction? {
-        write(textContent(text), to: pasteboard, restoring: restoring)
+    public static func write(_ text: String, to pasteboard: any PasteboardAccess, restoring: Bool,
+                             preparedSnapshot: PreparedSnapshot? = nil,
+                             onRead: (@Sendable () -> Void)? = nil) -> ClipboardTransaction? {
+        writeWithSnapshotInfo(text, to: pasteboard, restoring: restoring, preparedSnapshot: preparedSnapshot,
+                              onRead: onRead)?.transaction
+    }
+
+    /// Same as `write(_:to:restoring:preparedSnapshot:onRead:)`, also reporting whether a synchronous fallback
+    /// snapshot was taken so the caller can decide staleness once and re-confirm focus if needed.
+    static func writeWithSnapshotInfo(_ text: String, to pasteboard: any PasteboardAccess, restoring: Bool,
+                                      preparedSnapshot: PreparedSnapshot? = nil,
+                                      onRead: (@Sendable () -> Void)? = nil) -> WriteResult? {
+        let snapshot: [PasteboardItemData]?
+        let snapshottedSynchronously: Bool
+        if !restoring {
+            snapshot = nil
+            snapshottedSynchronously = false
+        } else if let preparedSnapshot, pasteboard.changeCount == preparedSnapshot.changeCount {
+            snapshot = preparedSnapshot.items
+            snapshottedSynchronously = false
+        } else {
+            snapshot = takeSnapshot(of: pasteboard)
+            snapshottedSynchronously = true
+        }
+        let content = textContent(text)
+        let ownChangeCount = pasteboard.clear()
+        let transaction = ClipboardTransaction(pasteboard: pasteboard, content: content, snapshot: snapshot,
+                                               ownChangeCount: ownChangeCount)
+        let demandCallback = snapshot != nil ? onRead : nil
+        guard put(items(for: content, transient: snapshot != nil), on: pasteboard, onRead: demandCallback) else {
+            transaction.restore()
+            return nil
+        }
+        return WriteResult(transaction: transaction, snapshottedSynchronously: snapshottedSynchronously)
     }
 
     /// `write(_:to:restoring:)` for one item of any types: a piece of a pasted sequence. With `onRead`, the data is

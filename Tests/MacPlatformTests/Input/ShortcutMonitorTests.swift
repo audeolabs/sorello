@@ -375,6 +375,80 @@ struct ShortcutMonitorTests {
         monitor.stop()
         #expect(monitor.status == .stopped)
     }
+
+    @Test("Idle monitor runs no timer so App Nap can engage; polls only during hold, pause, or visible status UI")
+    func pollsOnlyWhenNeeded() async {
+        let rig = Rig()
+        rig.monitor.start()
+        for _ in 0..<50 { await Task.yield() }
+        #expect(rig.clock.sleeperCount == 0, "no timer while running and idle")
+
+        // Holding starts polling; releasing stops it.
+        rig.tap.send(Rig.fnDown)
+        await rig.clock.waitForSleepers()
+        #expect(rig.clock.sleeperCount == 1)
+        rig.tap.send(Rig.fnUp)
+        await waitUntil { rig.clock.sleeperCount == 0 }
+        #expect(rig.clock.sleeperCount == 0)
+
+        // Visible menu/settings polls while shown, checks immediately, and stops when hidden.
+        rig.monitor.pollsSecureInputWhenIdle = true
+        await rig.clock.waitForSleepers()
+        #expect(rig.clock.sleeperCount == 1)
+        rig.monitor.pollsSecureInputWhenIdle = false
+        await waitUntil { rig.clock.sleeperCount == 0 }
+        #expect(rig.clock.sleeperCount == 0)
+
+        // Paused by secure input polls until secure input turns off, then stops.
+        rig.secure.on = true
+        rig.monitor.start() // simulates app becoming active while tap is already installed
+        #expect(rig.monitor.status == .pausedBySecureInput)
+        await rig.clock.waitForSleepers()
+        rig.secure.on = false
+        rig.clock.advance(by: ShortcutMonitor.idlePollInterval)
+        await waitUntil { rig.monitor.status == .running && rig.clock.sleeperCount == 0 }
+        #expect(rig.monitor.status == .running)
+        #expect(rig.clock.sleeperCount == 0)
+
+        // tapDisabled re-checks secure input.
+        rig.secure.on = true
+        rig.tap.send(.disabled)
+        #expect(rig.monitor.status == .pausedBySecureInput)
+        rig.monitor.stop()
+    }
+
+    @Test("A key-up swallowed by secure input still interrupts via polling so Hold to Talk recovers")
+    func swallowedKeyUpUnderSecureInputRecoversHoldToTalk() async {
+        let rig = Rig()
+        rig.monitor.start()
+        for _ in 0..<50 { await Task.yield() }
+        #expect(rig.clock.sleeperCount == 0, "idle monitor starts with no timer")
+
+        // User presses Tab (e.g. into a password field); secure input turns on and swallows Tab's key-up.
+        rig.tap.send(Rig.raw(.keyDown, kVK_Tab))
+        rig.secure.on = true
+        await rig.clock.waitForSleepers()
+        #expect(rig.clock.sleeperCount == 1, "active keyDown keeps secure-input polling armed")
+
+        // Next poll observes secure input, pauses shortcuts, and calls interrupt() to clear stranded keysDown.
+        rig.clock.advance(by: ShortcutMonitor.idlePollInterval)
+        await waitUntil { rig.monitor.status == .pausedBySecureInput }
+        #expect(rig.monitor.status == .pausedBySecureInput)
+
+        // Secure input turns off; shortcuts resume, idle timer stops, and Fn Hold to Talk works immediately.
+        rig.secure.on = false
+        await rig.clock.waitForSleepers()
+        rig.clock.advance(by: ShortcutMonitor.idlePollInterval)
+        await waitUntil { rig.monitor.status == .running && rig.clock.sleeperCount == 0 }
+        #expect(rig.monitor.status == .running)
+        #expect(rig.clock.sleeperCount == 0)
+
+        rig.tap.send(Rig.fnDown)
+        #expect(rig.handler.take() == [.holdPressed])
+        rig.tap.send(Rig.fnUp)
+        #expect(rig.handler.take() == [.holdReleased(.keyUp)])
+        rig.monitor.stop()
+    }
 }
 
 /// Yields until `condition` holds, for state another task sets.

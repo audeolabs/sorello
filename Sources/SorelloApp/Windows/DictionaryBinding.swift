@@ -10,7 +10,7 @@ extension WindowModels {
     /// correction coordinator hears of it. A word's id on screen is its identity key.
     func connectDictionary() {
         let model = main.dictionary, library = app.dictionary
-        follow {
+        follow(for: .main) {
             let scoped = library.dictionary
             model.words = scoped.dictionary.entries.map { entry in
                 DictionaryWord(id: entry.key.text, text: entry.text, strength: Double(entry.strength),
@@ -103,7 +103,7 @@ extension WindowModels {
     /// Macros: kept by `MacroStore`, in the order the matcher tries them. A macro's id on screen is its UUID.
     func connectMacros() {
         let model = main.macros, store = app.macros
-        follow {
+        follow(for: .main) {
             model.macros = store.macros.map { MacroItem(id: $0.id.uuidString, phrase: $0.command, text: $0.text) }
         }
         model.actions = MacrosActions(

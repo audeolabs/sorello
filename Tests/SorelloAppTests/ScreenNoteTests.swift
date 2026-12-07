@@ -823,6 +823,63 @@ struct ScreenNoteTests {
         let harness = Harness(directory: directory, defaults: suite.defaults, screenNotes: NoteFakes(clock: clock).platform,
                               clock: clock)
         harness.app.start()
+        await eventually { !FileManager.default.fileExists(atPath: unfinished.path) }
         #expect(!FileManager.default.fileExists(atPath: unfinished.path))
+    }
+
+    @Test func plainMouseMovementAndNonShiftClicksDoNotRebuildInkScene() async throws {
+        let fixture = try Fixture()
+        await fixture.startNote()
+        let pointer = fixture.notes.pointer
+        // Plain pointer movement with Shift up and ordinary clicks do not draw ink, so showInk() is gated off.
+        for step in 0..<20 {
+            pointer.send(.moved(CGPoint(x: Double(step * 20), y: 120), time: Double(step) * 0.016, shift: false))
+        }
+        pointer.send(.buttonDown(CGPoint(x: 200, y: 120), time: 0.5, shift: false))
+        pointer.send(.buttonUp(CGPoint(x: 200, y: 120), time: 0.6))
+        #expect(fixture.notes.ink.scenes.isEmpty, "plain mouse moves and clicks must not trigger ink scene updates")
+
+        // Drawing with Shift down DOES update the ink scene once ink starts.
+        pointer.send(.moved(CGPoint(x: 100, y: 100), time: 1.0, shift: true))
+        pointer.send(.moved(CGPoint(x: 200, y: 100), time: 1.1, shift: true))
+        #expect(fixture.notes.ink.scenes.count == 1)
+    }
+
+    @Test func buildingNoteRunsOffMainActor() async throws {
+        let renderedOnMain = Mutex<Bool?>(nil)
+        final class ThreadCheckingRenderer: NoteRendering {
+            let inner: FakeRenderer
+            let onRender: @Sendable (Bool) -> Void
+            init(_ inner: FakeRenderer, onRender: @escaping @Sendable (Bool) -> Void) {
+                self.inner = inner
+                self.onRender = onRender
+            }
+            private static func currentThreadIsMain() -> Bool { Thread.isMainThread }
+            func inspect(_ movie: URL) async throws(NoteRenderingFailure) -> NoteMovie {
+                try await inner.inspect(movie)
+            }
+            func render(_ note: ScreenNote, movie: URL, folder: URL) async throws(NoteRenderingFailure) {
+                onRender(Self.currentThreadIsMain())
+                try await inner.render(note, movie: movie, folder: folder)
+            }
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("notes-bg-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suite = try TemporaryDefaults()
+        let clock = ManualClock()
+        let fakes = NoteFakes(clock: clock)
+        var platform = fakes.platform
+        platform.renderer = ThreadCheckingRenderer(fakes.renderer) { isMain in
+            renderedOnMain.withLock { $0 = isMain }
+        }
+        let harness = Harness(directory: directory, defaults: suite.defaults, screenNotes: platform, clock: clock)
+        harness.app.settings.screenNotes = true
+        harness.app.start()
+        _ = harness.app.relay.handle(.screenNotePressed, at: clock.now)
+        await eventually { harness.app.notes?.phase == .recording }
+        clock.advance(by: 1)
+        _ = harness.app.relay.handle(.screenNotePressed, at: clock.now)
+        await eventually { harness.app.notes?.phase == .idle }
+        #expect(renderedOnMain.withLock { $0 } == false, "NoteRenderer.render must execute off @MainActor")
     }
 }

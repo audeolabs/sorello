@@ -195,6 +195,7 @@ final class FakeTrust: AccessibilityTrust {
     private let trusted: Mutex<Bool>
     init(_ trusted: Bool) { self.trusted = Mutex(trusted) }
     var isTrusted: Bool { trusted.withLock { $0 } }
+    func set(_ value: Bool) { trusted.withLock { $0 = value } }
     func changes() -> AsyncStream<Bool> {
         let value = isTrusted
         return AsyncStream { $0.yield(value) }
@@ -206,6 +207,7 @@ final class FakeTrust: AccessibilityTrust {
 final class FakeShortcuts: ShortcutService {
     var status: ShortcutMonitor.Status = .stopped
     @ObservationIgnored weak var handler: (any TriggerHandling)?
+    @ObservationIgnored var pollsSecureInputWhenIdle = false
     @ObservationIgnored var bindings: [[ShortcutAction: ShortcutBinding]] = []
     @ObservationIgnored var starts = 0
     @ObservationIgnored var stops = 0
@@ -317,6 +319,7 @@ final class Harness {
     let shortcuts = FakeShortcuts()
     let login = FakeLoginItem()
     let pill = FakePill()
+    let trust: FakeTrust
     let clock: ManualClock
     let system = SystemLog()
     let app: AppComposition
@@ -335,8 +338,11 @@ final class Harness {
          compute: SpeechCompute = .neuralEngine, download: FakeDownload? = nil, readiness: EngineReadiness = .ready,
          microphone: any MicrophoneAuthorizing = GrantedMicrophone(), updater: FakeUpdater? = nil,
          microphones: any MicrophoneListing = FakeMicrophones(), screenNotes: ScreenNotePlatform? = nil,
-         clock: ManualClock = ManualClock()) {
+         clock: ManualClock = ManualClock(),
+         keyboard: @escaping @MainActor () -> ShortcutFormatter = { ShortcutFormatter(layout: NoKeys()) }) {
         self.clock = clock
+        let trust = FakeTrust(trusted)
+        self.trust = trust
         speech = FakeSpeech(compute: compute, readiness: readiness)
         let info = AppInfo(name: "Sorello Test", version: "0.0.1", build: "1", modelDirectory: model,
                            modelName: model.flatMap(AppInfo.modelName(in:)), thirdPartyNotices: thirdPartyNotices,
@@ -344,8 +350,8 @@ final class Harness {
         let system = self.system
         let platform = AppPlatform(
             capture: capture, microphone: microphone, frontmostApp: frontmost, inserter: inserter,
-            fieldReader: FakeReader(), accessibility: FakeTrust(trusted), shortcuts: shortcuts, loginItem: login,
-            microphones: microphones, keyboard: { ShortcutFormatter(layout: NoKeys()) }, clock: clock,
+            fieldReader: FakeReader(), accessibility: trust, shortcuts: shortcuts, loginItem: login,
+            microphones: microphones, keyboard: keyboard, clock: clock,
             system: SystemActions(open: { system.opened.append($0) }, copy: { system.copied.append($0) },
                                   chooseApp: { nil }, grantAccessibility: { _ in system.grants += 1 },
                                   openMicrophoneSettings: {}))

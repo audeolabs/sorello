@@ -1,5 +1,6 @@
 import DictationCore
 import DictionaryKit
+import Dispatch
 import Foundation
 import Synchronization
 
@@ -42,8 +43,10 @@ public final class PasteboardInserter: TextInserting {
     public static let modifierPollInterval: TimeInterval = 0.01
     /// Step 6: how long after the paste Return is posted, so the app has taken the paste first.
     public static let returnDelay: TimeInterval = 0.08
-    /// Step 7: how long after the paste the previous clipboard is put back, so the app has read the paste first.
+    /// Step 7: how long after the paste the previous clipboard is put back if nothing reads it.
     public static let restoreDelay: TimeInterval = 1
+    /// Step 7: how long after the destination app reads the paste the previous clipboard is put back.
+    public static let postReadRestoreDelay: TimeInterval = 0.15
     /// In a sequence, how long after a piece's paste the next waits for something to read it, at most
     /// (ARCHITECTURE.md, section 14, "Pasting a note").
     public static let pieceReadLimit: TimeInterval = 1
@@ -62,6 +65,7 @@ public final class PasteboardInserter: TextInserting {
     private let pasteKey: @MainActor @Sendable () -> UInt16
     private let clock: any SessionClock
     private let line = TransactionLine()
+    private let snapshotQueue = DispatchQueue(label: "sorello.clipboard-snapshot", qos: .userInitiated)
 
     /// - Parameters:
     ///   - probe: reads the context around the cursor and checks the field again before keys are posted.
@@ -70,7 +74,7 @@ public final class PasteboardInserter: TextInserting {
     ///   - clock: every wait in a transaction sleeps on it.
     public init(pasteboard: any PasteboardAccess, keys: any KeyPoster, probe: InsertionContextProbe,
                 session: any UserSessionReading, frontmost: any FrontmostProcessReading,
-                pasteKey: @escaping @MainActor @Sendable () -> UInt16 = { PasteKey.current() },
+                pasteKey: @escaping @MainActor @Sendable () -> UInt16 = PasteKey.cachedLookup(),
                 clock: any SessionClock = SystemSessionClock()) {
         self.pasteboard = pasteboard
         self.keys = keys
@@ -237,7 +241,7 @@ public final class PasteboardInserter: TextInserting {
 
         for piece in pieces {
             if Task.isCancelled { return ending(.stopped(pasted: pasted, why: .cancelled)) }
-            let read = PieceRead()
+            let read = ReadSignal(clock: clock)
             let content = switch piece {
             case .text(let text): [PasteboardRepresentation(type: ClipboardTransaction.textType, data: Data(text.utf8))]
             case .png(let data): [PasteboardRepresentation(type: ClipboardTransaction.pngType, data: data)]
@@ -272,11 +276,10 @@ public final class PasteboardInserter: TextInserting {
             }
             guard pasted < pieces.count else { break }
             let limit = at(lastPaste) + Self.pieceReadLimit
-            while !read.isRead, clock.now < limit {
-                do { try await clock.sleep(for: min(Self.modifierPollInterval, limit - clock.now)) } catch { break }
-            }
+            let readAt = await read.wait(until: limit, honourCancellation: true)
+            if Task.isCancelled { return ending(.stopped(pasted: pasted, why: .cancelled)) }
             let image: Double = if case .png = piece { 1 } else { 0 }
-            Diagnostics.record(read.isRead ? "insertion.piece.read" : "insertion.piece.unread",
+            Diagnostics.record(readAt != nil ? "insertion.piece.read" : "insertion.piece.unread",
                                ["ms": ((clock.now - at(lastPaste)) * 1000).rounded(), "image": image])
             if case .png = piece {
                 await sleep(until: clock.now + Self.imagePieceDelay)
@@ -287,28 +290,127 @@ public final class PasteboardInserter: TextInserting {
         return ending(.pasted)
     }
 
-    /// Whether a piece of a sequence has been read since its paste was posted. A read before then, such as a
-    /// clipboard manager's as the piece is written, does not count.
-    private final class PieceRead: Sendable {
-        private let state = Mutex((armed: false, read: false))
+    /// Event-driven signal for when an on-demand pasteboard write is first read after its paste is posted. A read
+    /// before `arm()`, such as a clipboard manager's as the item is written, does not count.
+    private final class ReadSignal: Sendable {
+        private struct State {
+            var armed = false
+            var readAt: TimeInterval?
+            var timedOut = false
+            var waiter: CheckedContinuation<Void, Never>?
+        }
 
-        var isRead: Bool { state.withLock { $0.read } }
+        private let clock: any SessionClock
+        private let state = Mutex(State())
+
+        init(clock: any SessionClock) {
+            self.clock = clock
+        }
 
         @Sendable func arm() { state.withLock { $0.armed = true } }
 
-        @Sendable func mark() { state.withLock { if $0.armed { $0.read = true } } }
+        @Sendable func mark() {
+            let now = clock.now
+            let waiter = state.withLock { state -> CheckedContinuation<Void, Never>? in
+                guard state.armed, state.readAt == nil else { return nil }
+                state.readAt = now
+                defer { state.waiter = nil }
+                return state.waiter
+            }
+            waiter?.resume()
+        }
+
+        /// Suspends until `mark()` fires after `arm()`, `deadline` passes on `clock`, or (when `honourCancellation`
+        /// is true) the calling task is cancelled. Returns the timestamp of the read, or nil if unread.
+        func wait(until deadline: TimeInterval, honourCancellation: Bool = false) async -> TimeInterval? {
+            if let at = state.withLock({ $0.readAt }) { return at }
+            let remaining = deadline - clock.now
+            guard remaining > 0 else { return state.withLock { $0.readAt } }
+
+            let timer = Task { [weak self, clock] in
+                do {
+                    try await clock.sleep(for: remaining)
+                } catch {
+                    return
+                }
+                self?.finishWait()
+            }
+            defer { timer.cancel() }
+
+            let run: () async -> Void = {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    let resumeNow = self.state.withLock { state -> Bool in
+                        if state.readAt != nil || state.timedOut || (honourCancellation && Task.isCancelled) {
+                            return true
+                        }
+                        state.waiter = continuation
+                        return false
+                    }
+                    if resumeNow { continuation.resume() }
+                }
+            }
+
+            if honourCancellation {
+                await withTaskCancellationHandler {
+                    await run()
+                } onCancel: {
+                    timer.cancel()
+                    self.finishWait()
+                }
+            } else {
+                await run()
+            }
+            return state.withLock { $0.readAt }
+        }
+
+        private func finishWait() {
+            let waiter = state.withLock { state -> CheckedContinuation<Void, Never>? in
+                state.timedOut = true
+                defer { state.waiter = nil }
+                return state.waiter
+            }
+            waiter?.resume()
+        }
     }
 
     private func at(_ time: TimeInterval?) -> TimeInterval { time ?? clock.now }
 
-    /// Steps 4 to 7 for text: write it, check again, post Command-V, then hand back the guarded Return and restore.
+    /// Snapshots the pasteboard off the cooperative thread pool so lazy pasteboard promises can resolve in parallel
+    /// with Accessibility confirmation.
+    private func snapshotPasteboard() async -> ClipboardTransaction.PreparedSnapshot? {
+        let pasteboard = self.pasteboard
+        return await withCheckedContinuation { continuation in
+            snapshotQueue.async {
+                continuation.resume(returning: ClipboardTransaction.snapshot(of: pasteboard))
+            }
+        }
+    }
+
+    /// Steps 4 to 7 for text: snapshot in parallel with field confirmation, write on demand when restoring, post
+    /// Command-V, then hand back the guarded Return and event-driven restore.
     private func paste(_ composed: ComposedInsertion, app: Int32?, field: PreparedField?, restoring: Bool)
     async -> (InsertionOutcome, AfterPaste?) {
-        guard let clipboard = ClipboardTransaction.write(composed.text, to: pasteboard, restoring: restoring) else {
+        async let fieldUnchanged = confirm(field, sameSelection: true)
+        let preparedSnapshot: ClipboardTransaction.PreparedSnapshot? = restoring ? await snapshotPasteboard() : nil
+        var confirmed = await fieldUnchanged
+        guard !Task.isCancelled else { return (.failed(.cancelled), nil) }
+
+        let read = restoring ? ReadSignal(clock: clock) : nil
+        guard let written = ClipboardTransaction.writeWithSnapshotInfo(
+            composed.text, to: pasteboard, restoring: restoring, preparedSnapshot: preparedSnapshot,
+            onRead: read?.mark) else {
             return (.failed(.pasteboardUnavailable), nil)
         }
-        let fieldUnchanged = await confirm(field, sameSelection: true)
-        switch await post(.paste, app: app, fieldConfirmed: fieldUnchanged) {
+        let clipboard = written.transaction
+        if written.snapshottedSynchronously {
+            // Re-confirm after a synchronous fallback snapshot so step 4 still happens immediately before posting.
+            confirmed = await confirm(field, sameSelection: true)
+            guard !Task.isCancelled else {
+                clipboard.restore()
+                return (.failed(.cancelled), nil)
+            }
+        }
+        switch await post(.paste, app: app, fieldConfirmed: confirmed, beforePosting: read?.arm) {
         case .cancelled:
             clipboard.restore()
             return (.failed(.cancelled), nil)
@@ -322,14 +424,15 @@ public final class PasteboardInserter: TextInserting {
         case .posted(let pastedAt):
             let pressEnter = composed.pressEnter
             return (.inserted, { [self] in
-                await finish(pastedAt: pastedAt, app: app, field: field, pressEnter: pressEnter, clipboard: clipboard)
+                await finish(pastedAt: pastedAt, app: app, field: field, pressEnter: pressEnter,
+                             clipboard: clipboard, read: read)
             })
         }
     }
 
     /// Steps 6 and 7 after a posted paste. Nothing here posts the paste again, and nothing is retried.
     private func finish(pastedAt: TimeInterval, app: Int32?, field: PreparedField?, pressEnter: Bool,
-                        clipboard: ClipboardTransaction) async {
+                        clipboard: ClipboardTransaction, read: ReadSignal?) async {
         if pressEnter {
             await sleep(until: pastedAt + Self.returnDelay)
             // The paste moved the selection, so only the field's focus is checked.
@@ -341,7 +444,14 @@ public final class PasteboardInserter: TextInserting {
             }
         }
         if clipboard.willRestore {
-            await sleep(until: pastedAt + Self.restoreDelay)
+            let fallbackDeadline = pastedAt + Self.restoreDelay
+            if let read {
+                if let readAt = await read.wait(until: fallbackDeadline) {
+                    await sleep(until: min(readAt + Self.postReadRestoreDelay, fallbackDeadline))
+                }
+            } else {
+                await sleep(until: fallbackDeadline)
+            }
             if clipboard.restore() {
                 Diagnostics.record("insertion.clipboard.restored")
             } else {

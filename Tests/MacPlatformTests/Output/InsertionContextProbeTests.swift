@@ -1,8 +1,10 @@
+import ApplicationServices
 import DictationCore
 import DictionaryKit
 import Dispatch
 import Foundation
-import MacPlatform
+@testable import MacPlatform
+import Synchronization
 import Testing
 
 /// Reading the text around the insertion point of the focused field, ported from the reference probe's tests, plus
@@ -226,6 +228,85 @@ import Testing
         }
         #expect(await probe.confirm(prepared, sameSelection: false) == false)
     }
+
+    @Test func skipsRedundantCheckImmediatelyAfterCapture() async {
+        let field = FakeTextField("Some words")
+        field.update { $0.caret = 4 }
+        #expect(await read(field) == InsertionContext(before: "Some", after: " words"))
+        let calls = field.state.withLock { $0.calls }
+        #expect(Array(calls.prefix(3)) == ["isTrusted", "capture", "selectedRange"])
+    }
+
+    @Test func batchesSelectionAndCharacterCountWhenSupported() async {
+        let field = FakeBatchTextField("Some words")
+        field.update { $0.caret = 4 }
+        let context = await InsertionContextProbe(reader: field, clock: ManualClock()).read()?.context
+        #expect(context == InsertionContext(before: "Some", after: " words"))
+        let calls = field.calls.withLock { $0 }
+        #expect(Array(calls.prefix(3)) == ["isTrusted", "capture", "selectionAndCharacterCount"])
+        #expect(!calls.contains("selectedRange") && !calls.contains("characterCount"))
+
+        // Still rejects before any range read if the field turns secure during the batched read.
+        let securing = FakeBatchTextField("Private words")
+        securing.update { $0.caret = 7 }
+        securing.onBatchRead.withLock {
+            $0 = { [securing] in securing.update { $0.secure = true } }
+        }
+        #expect(await InsertionContextProbe(reader: securing, clock: ManualClock()).read() == nil)
+        #expect(securing.inner.state.withLock { $0.rangeReads }.isEmpty)
+    }
+}
+
+/// A fake `BatchTextFieldReading` to exercise the batched selection + character-count path in `InsertionContextProbe`.
+private final class FakeBatchTextField: BatchTextFieldReading {
+    let inner: FakeTextField
+    let calls = Mutex<[String]>([])
+    let onBatchRead = Mutex<(@Sendable () -> Void)?>(nil)
+
+    init(_ text: String) { inner = FakeTextField(text) }
+
+    func update(_ change: (inout FakeTextField.State) -> Void) { inner.update(change) }
+
+    func isTrusted() -> Bool {
+        calls.withLock { $0.append("isTrusted") }
+        return inner.isTrusted()
+    }
+
+    func captureFocusedTextField() -> TextFieldTarget? {
+        calls.withLock { $0.append("capture") }
+        return inner.captureFocusedTextField()
+    }
+
+    func check(_ target: TextFieldTarget) -> TextFieldCheck {
+        calls.withLock { $0.append("check") }
+        return inner.check(target)
+    }
+
+    func characterCount(_ target: TextFieldTarget) -> Int? {
+        calls.withLock { $0.append("characterCount") }
+        return inner.characterCount(target)
+    }
+
+    func selectedRange(_ target: TextFieldTarget) -> TextFieldRange? {
+        calls.withLock { $0.append("selectedRange") }
+        return inner.selectedRange(target)
+    }
+
+    func selectionAndCharacterCount(_ target: TextFieldTarget) -> (selection: TextFieldRange, count: Int)? {
+        calls.withLock { $0.append("selectionAndCharacterCount") }
+        let hook = onBatchRead.withLock { $0 }
+        hook?()
+        return inner.state.withLock { state -> (TextFieldRange, Int)? in
+            guard !state.failReads else { return nil }
+            state.checkedSinceRead = false
+            return (TextFieldRange(location: state.caret, length: state.selectionLength), state.units.count)
+        }
+    }
+
+    func string(_ target: TextFieldTarget, range: TextFieldRange) -> String? {
+        calls.withLock { $0.append("string") }
+        return inner.string(target, range: range)
+    }
 }
 
 /// Waits for a semaphore without blocking the cooperative pool.
@@ -247,6 +328,54 @@ private func waitForSignal(_ semaphore: DispatchSemaphore) async {
         #expect(reader.check(target) == .failed)
         #expect(reader.characterCount(target) == nil)
         #expect(reader.selectedRange(target) == nil)
+        #expect(reader.selectionAndCharacterCount(target) == nil)
         #expect(reader.string(target, range: TextFieldRange(location: 0, length: 4)) == nil)
+    }
+
+    @Test func decodesBatchedValuesAndErrorsInOnePass() throws {
+        let str = "AXTextField" as CFString
+        if case .value(let raw) = AccessibilityTextFieldReader.decodeBatchedValue(str) {
+            #expect((raw as? String) == "AXTextField")
+        } else {
+            Issue.record("Expected .value for CFString")
+        }
+
+        var range = CFRange(location: 3, length: 2)
+        let rangeValue = try #require(AXValueCreate(.cfRange, &range))
+        if case .value = AccessibilityTextFieldReader.decodeBatchedValue(rangeValue) {} else {
+            Issue.record("Expected .value for CFRange AXValue")
+        }
+
+        for absentError in [AXError.noValue, .attributeUnsupported] {
+            var err = absentError
+            let errValue = try #require(AXValueCreate(.axError, &err))
+            if case .absent = AccessibilityTextFieldReader.decodeBatchedValue(errValue) {} else {
+                Issue.record("Expected .absent for \(absentError)")
+            }
+        }
+
+        for fatalError in [AXError.cannotComplete, .invalidUIElement, .failure, .apiDisabled] {
+            var err = fatalError
+            let errValue = try #require(AXValueCreate(.axError, &err))
+            if case .error = AccessibilityTextFieldReader.decodeBatchedValue(errValue) {} else {
+                Issue.record("Expected .error for \(fatalError)")
+            }
+        }
+    }
+
+    @Test func systemWideBatchIsRejectedByMacOSAndPerAppBatchReadsOwnProcess() {
+        // Document macOS behavior: AXUIElementCopyMultipleAttributeValues rejects the pid-0 system-wide element with
+        // `.invalidUIElement`, which is why `focusedElement()` uses single-attribute reads on `systemWide`.
+        let systemWide = AXUIElementCreateSystemWide()
+        let attrs = [kAXFocusedApplicationAttribute as CFString, kAXFocusedUIElementAttribute as CFString] as CFArray
+        var values: CFArray?
+        let sysError = AXUIElementCopyMultipleAttributeValues(systemWide, attrs, [], &values)
+        #expect(sysError == .invalidUIElement)
+
+        // Per-element batching (pid >= 1) returns one decoded entry per requested attribute.
+        let reader = AccessibilityTextFieldReader()
+        let appElement = AXUIElementCreateApplication(getpid())
+        let results = reader.copyMultipleAttributes(appElement, [kAXRoleAttribute, kAXSubroleAttribute])
+        #expect(results.count == 2)
     }
 }

@@ -109,7 +109,8 @@ struct AccessibilityPermissionTests {
     func changes() async {
         let clock = TestClock()
         let trust = Trust()
-        let permission = AccessibilityPermission(clock: clock, isTrusted: { trust.read() })
+        let permission = AccessibilityPermission(clock: clock, isTrusted: { trust.read() },
+                                                 observeWakeups: { _ in {} })
         #expect(permission.isTrusted == false)
         var iterator: AsyncStream<Bool>.Iterator? = permission.changes().makeAsyncIterator()
         #expect(await iterator?.next() == false)
@@ -119,9 +120,116 @@ struct AccessibilityPermissionTests {
         trust.value.withLock { $0 = true }
         clock.advance(by: AccessibilityPermission.pollInterval)
         #expect(await iterator?.next() == true)
+        // Once granted, polling stops completely so App Nap can engage even while the stream stays open.
+        for _ in 0..<1_000 where clock.sleeperCount > 0 { try? await Task.sleep(for: .milliseconds(1)) }
+        #expect(clock.sleeperCount == 0, "polling stops once Accessibility is granted")
         iterator = nil
         for _ in 0..<1_000 where clock.sleeperCount > 0 { try? await Task.sleep(for: .milliseconds(1)) }
         #expect(clock.sleeperCount == 0, "polling stops when nobody listens")
+    }
+
+    @Test("Trusted at launch schedules no timer, and notification wakes detect revocation and resume polling")
+    func stopsPollingWhenTrustedAndWakesOnNotifications() async {
+        let clock = TestClock()
+        let trust = Trust()
+        trust.value.withLock { $0 = true }
+        let notifier = Mutex<(@Sendable (AccessibilityPermission.WakeReason) -> Void)?>(nil)
+        let stopped = Mutex(0)
+        let permission = AccessibilityPermission(clock: clock, isTrusted: { trust.read() }, observeWakeups: { notify in
+            notifier.withLock { $0 = notify }
+            return { stopped.withLock { $0 += 1 } }
+        })
+        var iterator: AsyncStream<Bool>.Iterator? = permission.changes().makeAsyncIterator()
+        #expect(await iterator?.next() == true)
+        for _ in 0..<50 { await Task.yield() }
+        #expect(clock.sleeperCount == 0, "no periodic timer when already trusted")
+
+        // Distributed notification arrives slightly before AXIsProcessTrusted() flips to false.
+        let notify = notifier.withLock { $0 }
+        notify?(.distributed)
+        await clock.waitForSleepers()
+        trust.value.withLock { $0 = false }
+        clock.advance(by: AccessibilityPermission.notificationSettleDelay)
+        #expect(await iterator?.next() == false)
+        // Back to untrusted: polling resumes until granted again.
+        await clock.waitForSleepers()
+        #expect(clock.sleeperCount == 1)
+
+        // App activation wakes immediately while untrusted.
+        trust.value.withLock { $0 = true }
+        notify?(.active)
+        #expect(await iterator?.next() == true)
+        for _ in 0..<1_000 where clock.sleeperCount > 0 { try? await Task.sleep(for: .milliseconds(1)) }
+        #expect(clock.sleeperCount == 0)
+
+        iterator = nil
+        for _ in 0..<1_000 where stopped.withLock({ $0 }) == 0 { try? await Task.sleep(for: .milliseconds(1)) }
+        #expect(stopped.withLock { $0 } >= 1)
+    }
+
+    @Test("Real distributed notification delivery wakes changes() with deliverImmediately")
+    func realDistributedNotificationWakesChanges() async {
+        let clock = TestClock()
+        let trust = Trust()
+        trust.value.withLock { $0 = true }
+        let name = Notification.Name("com.audeolabs.sorello.test.accessibility.\(UUID().uuidString)")
+        let permission = AccessibilityPermission(
+            clock: clock,
+            isTrusted: { trust.read() },
+            observeWakeups: AccessibilityPermission.systemWakeups(notificationName: name))
+        let stream = permission.changes()
+        let received = Mutex<[Bool]>([])
+        let consumer = Task {
+            for await value in stream {
+                let count = received.withLock { list -> Int in
+                    list.append(value)
+                    return list.count
+                }
+                if count >= 2 { break }
+            }
+        }
+        defer { consumer.cancel() }
+
+        for _ in 0..<2_000 where received.withLock({ $0.count }) < 1 {
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+        #expect(received.withLock { $0 } == [true])
+        for _ in 0..<50 { await Task.yield() }
+        #expect(clock.sleeperCount == 0)
+
+        trust.value.withLock { $0 = false }
+        DistributedNotificationCenter.default().postNotificationName(name, object: nil, userInfo: nil,
+                                                                     deliverImmediately: true)
+        for _ in 0..<2_000 where received.withLock({ $0.count }) < 2 {
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+        #expect(received.withLock { $0 } == [true, false])
+    }
+
+    @Test("recheck() wakes a trusted stream so a missed revocation resumes untrusted polling")
+    func recheckWakesTrustedStreamAndResumesPolling() async {
+        let clock = TestClock()
+        let trust = Trust()
+        trust.value.withLock { $0 = true }
+        let permission = AccessibilityPermission(clock: clock, isTrusted: { trust.read() },
+                                                 observeWakeups: { _ in {} })
+        var iterator: AsyncStream<Bool>.Iterator? = permission.changes().makeAsyncIterator()
+        #expect(await iterator?.next() == true)
+        for _ in 0..<50 { await Task.yield() }
+        #expect(clock.sleeperCount == 0)
+
+        // Trust revoked without a notification; on-demand recheck() wakes the stream and resumes polling.
+        trust.value.withLock { $0 = false }
+        permission.recheck()
+        #expect(await iterator?.next() == false)
+        await clock.waitForSleepers()
+        #expect(clock.sleeperCount == 1)
+
+        // Subsequent grant is then picked up by the resumed poll.
+        trust.value.withLock { $0 = true }
+        clock.advance(by: AccessibilityPermission.pollInterval)
+        #expect(await iterator?.next() == true)
+        iterator = nil
     }
 
     @Test("Reading the real trust never prompts")

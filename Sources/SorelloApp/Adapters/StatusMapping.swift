@@ -66,12 +66,19 @@ extension MicrophoneStatus {
 extension AppStatus {
     /// The status line's inputs: the engine and microphone as the session holds them, the model's download, its size,
     /// Accessibility as last read, and whether secure input has paused the shortcuts.
-    init(session: SessionState, download: ModelDownloadState? = nil, modelSize: Int64 = 0, accessibilityTrusted: Bool,
-         shortcuts: ShortcutMonitor.Status) {
-        self.init(model: ModelStatus(session.engine, download: download, size: modelSize),
-                  microphone: MicrophoneStatus(session.microphone),
+    init(engine: EngineReadiness, microphone: MicrophoneAccess, download: ModelDownloadState? = nil,
+         modelSize: Int64 = 0, accessibilityTrusted: Bool, shortcuts: ShortcutMonitor.Status) {
+        self.init(model: ModelStatus(engine, download: download, size: modelSize),
+                  microphone: MicrophoneStatus(microphone),
                   accessibility: accessibilityTrusted ? .granted : .missing,
                   shortcutsPaused: shortcuts == .pausedBySecureInput)
+    }
+
+    /// Convenience for callers holding a `SessionState` snapshot.
+    init(session: SessionState, download: ModelDownloadState? = nil, modelSize: Int64 = 0, accessibilityTrusted: Bool,
+         shortcuts: ShortcutMonitor.Status) {
+        self.init(engine: session.engine, microphone: session.microphone, download: download, modelSize: modelSize,
+                  accessibilityTrusted: accessibilityTrusted, shortcuts: shortcuts)
     }
 }
 

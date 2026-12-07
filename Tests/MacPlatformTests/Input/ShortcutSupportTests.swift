@@ -1,7 +1,7 @@
 import Carbon.HIToolbox
 import CoreGraphics
 import DictationCore
-import MacPlatform
+@testable import MacPlatform
 import Testing
 
 @Suite("Shortcut validation")
@@ -114,6 +114,36 @@ struct ShortcutFormatterTests {
         #expect(ShortcutFormatter(layout: german).keyName(UInt16(kVK_ANSI_Y)) == "Z")
         #expect(ShortcutFormatter(layout: german).keyName(UInt16(kVK_ANSI_Semicolon)) == "Ö")
         #expect(KeyboardLayoutSnapshot(inputSourceID: "com.example.no-such-layout") == nil)
+    }
+
+    @Test("KeyboardLayoutSnapshot.Cache caches by input source ID and invalidates on layout switch")
+    @MainActor
+    func currentLayoutCache() {
+        let lookup = KeyboardLayoutSnapshot.cachedLookup()
+        let first = lookup()
+        let second = lookup()
+        #expect(first.characters(forKeyCode: UInt16(kVK_ANSI_A)) == second.characters(forKeyCode: UInt16(kVK_ANSI_A)))
+
+        @MainActor final class State {
+            var key: KeyboardLayoutSnapshot.Cache.Key? = .init(layoutID: "com.apple.keylayout.US",
+                                                               asciiLayoutID: "com.apple.keylayout.US",
+                                                               keyboardType: 40)
+            var resolves = 0
+        }
+        let state = State()
+        let cache = KeyboardLayoutSnapshot.Cache(readKey: { state.key }, resolve: {
+            state.resolves += 1
+            return first
+        })
+        _ = cache.current()
+        _ = cache.current()
+        #expect(state.resolves == 1)
+
+        state.key = .init(layoutID: "com.apple.keylayout.Dvorak", asciiLayoutID: "com.apple.keylayout.US",
+                          keyboardType: 40)
+        _ = cache.current()
+        _ = cache.current()
+        #expect(state.resolves == 2)
     }
 }
 

@@ -9,7 +9,7 @@ extension WindowModels {
     /// also makes the session forget the last dictation and the engine let go of audio kept for a suggestion.
     func connectRunLog() {
         let model = main.runLog, app = self.app
-        follow {
+        follow(for: .main) {
             model.items = app.history.entries.map(RunLogItem.init)
             model.playingID = app.live.playingID
             model.retryingIDs = app.live.retryingIDs

@@ -51,6 +51,12 @@ public struct ShortcutMatcher: Sendable {
     public var isHolding: Bool { hold != nil }
     /// Whether the next binding is being recorded.
     public var isRecording: Bool { recorder != nil }
+    /// Whether the matcher currently believes any key or modifier is down. Used by `ShortcutMonitor` to keep
+    /// secure-input polling running while keys are held so a key-up swallowed by secure input still triggers
+    /// `interrupt()` instead of stranding `keysDown`.
+    public var hasKeysDown: Bool {
+        hold != nil || !keysDown.isEmpty || !modifiers.isEmpty || !consumedKeys.isEmpty || !consumedModifiers.isEmpty
+    }
 
     private struct Hold {
         enum Source { case key(UInt16), modifiers(Set<ModifierKey>) }

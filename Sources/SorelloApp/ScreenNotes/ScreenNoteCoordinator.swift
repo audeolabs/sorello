@@ -63,6 +63,29 @@ final class ScreenNoteCoordinator {
     @ObservationIgnored private var expiry: Task<Void, Never>?
     /// Stopping and deleting a cancelled note, which quitting waits for.
     @ObservationIgnored private var cleanup: Task<Void, Never>?
+    /// Launch cleanup of unfinished note folders, running off `@MainActor`.
+    @ObservationIgnored private var startupCleanup: Task<Void, Never>?
+
+    private struct InkSignature: Equatable {
+        var strokes: Int
+        var lastStrokePoints: Int
+        var currentPoints: Int?
+        var pins: Int
+
+        init(_ tracker: InkTracker) {
+            strokes = tracker.strokes.count
+            lastStrokePoints = tracker.strokes.last?.points.count ?? 0
+            currentPoints = tracker.current?.count
+            pins = tracker.pins.count
+        }
+    }
+
+    private nonisolated struct BuildInputs: Sendable {
+        let folder: URL
+        let startedAt: Date
+        let displaySize: CGSize
+        let narrate: Bool
+    }
 
     private final class Current {
         /// Made by the starting task, off the event tap; there once the note records.
@@ -105,9 +128,12 @@ final class ScreenNoteCoordinator {
         self.microphone = microphone
     }
 
-    /// At launch: a note that never finished is deleted.
+    /// At launch: unfinished notes are deleted off `@MainActor`.
     func start() {
-        store.removeUnfinished()
+        let store = self.store
+        startupCleanup = Task.detached(priority: .utility) {
+            store.removeUnfinished()
+        }
     }
 
     /// Whether `id` is one of this coordinator's notices.
@@ -152,8 +178,7 @@ final class ScreenNoteCoordinator {
     /// ⌘Z: undoes the last mark while a note records. Returns true while one records, so ⌘Z goes nowhere else then.
     func undo() -> Bool {
         guard phase == .recording, let current else { return false }
-        current.tracker.undo()
-        showInk()
+        if current.tracker.undo() { showInk() }
         return true
     }
 
@@ -178,7 +203,7 @@ final class ScreenNoteCoordinator {
             // A recording still starting stops itself, and deletes what it wrote, before this deletes the folder.
             await starting?.value
             await recording?.cancel()
-            if let folder = current.folder { store.delete(folder) }
+            if let folder = current.folder { await Task.detached { store.delete(folder) }.value }
         }
         self.current = nil
         phase = .idle
@@ -192,6 +217,7 @@ final class ScreenNoteCoordinator {
     func quitting() async {
         cancel()
         pasteWhenMade = false
+        await startupCleanup?.value
         await cleanup?.value
         await building?.value
         pasting?.cancel()
@@ -225,9 +251,12 @@ final class ScreenNoteCoordinator {
         let current = Current(display: display, startedAt: started, pressedAt: time, narrate: mic.narrate)
         self.current = current
         phase = .starting
-        let recorder = platform.recorder, store = self.store
+        let recorder = platform.recorder, store = self.store, startupCleanup = self.startupCleanup
         // Everything that touches the disk or the screen happens here, after the key's event has been handled.
         current.starting = Task {
+            // Let launch cleanup finish before creating a new unfinished folder so it cannot delete this recording.
+            await startupCleanup?.value
+            guard !current.cancelled else { return }
             let folder: URL
             do {
                 folder = try await Task.detached { try store.makeFolder(startedAt: started) }.value
@@ -247,7 +276,8 @@ final class ScreenNoteCoordinator {
                     narrate: mic.narrate, microphone: mic.deviceID)
             } catch {
                 guard !current.cancelled else { return }
-                store.delete(folder)
+                await Task.detached { store.delete(folder) }.value
+                guard !current.cancelled, self.current === current else { return }
                 self.current = nil
                 phase = .idle
                 failed(String(localized: "Couldn’t record the screen"))
@@ -256,7 +286,7 @@ final class ScreenNoteCoordinator {
             guard !current.cancelled else {
                 // Cancelled while it started: the recording that arrived late is stopped, and what it wrote goes.
                 await recording.cancel()
-                store.delete(folder)
+                await Task.detached { store.delete(folder) }.value
                 return
             }
             recorded(recording, for: current)
@@ -273,12 +303,13 @@ final class ScreenNoteCoordinator {
         current.ink = ink
         platform.pointer.start(display: current.display, startedAt: zero) { [weak self, weak current] event in
             guard let self, let current, self.current === current else { return }
+            let before = InkSignature(current.tracker)
             switch event {
             case .moved(let point, let time, let shift): current.tracker.pointer(at: point, time: time, shift: shift)
             case .buttonDown(let point, let time, let shift): current.tracker.buttonDown(at: point, time: time, shift: shift)
             case .buttonUp(let point, let time): current.tracker.buttonUp(at: point, time: time)
             }
-            self.showInk()
+            if InkSignature(current.tracker) != before { self.showInk() }
         }
         let token = ObjectIdentifier(current)
         recording.onInterrupted { [weak self] in
@@ -302,12 +333,13 @@ final class ScreenNoteCoordinator {
     private func fingers(for current: Current) -> @MainActor (InkTouch) -> Void {
         { [weak self, weak current] touch in
             guard let self, let current, self.current === current else { return }
+            let before = InkSignature(current.tracker)
             switch touch {
             case .began(let point, let time): current.tracker.touchBegan(at: point, time: time)
             case .moved(let point, let time): current.tracker.touchMoved(at: point, time: time)
             case .ended(let point, let time): current.tracker.touchEnded(at: point, time: time)
             }
-            self.showInk()
+            if InkSignature(current.tracker) != before { self.showInk() }
         }
     }
 
@@ -327,20 +359,24 @@ final class ScreenNoteCoordinator {
     // MARK: - Building
 
     private func finish() {
-        guard phase == .recording, let current, let recording = current.recording else { return }
+        guard phase == .recording, let current, let recording = current.recording, let folder = current.folder else {
+            return
+        }
         current.limit?.cancel()
         platform.pointer.stop()
         current.ink?.hide()
         let marks = current.tracker.finish()
         phase = .building
         show(text: String(localized: "Making screen note…"), symbol: "rectangle.stack", tone: .information, actions: [])
-        let platform = self.platform, store = self.store, words = self.words, clipboard = self.clipboard
+        let renderer = platform.renderer, copy = platform.copy, store = self.store, words = self.words
+        let clipboard = self.clipboard
+        let inputs = BuildInputs(folder: folder, startedAt: current.startedAt, displaySize: current.display.frame.size,
+                                 narrate: current.narrate)
         building = Task {
             defer { building = nil }
             do {
-                let folder = try await Self.build(current, recording: recording, marks: marks, platform: platform,
-                                                  words: words, clipboard: clipboard)
-                store.prune()
+                let folder = try await Self.build(inputs, recording: recording, marks: marks, renderer: renderer,
+                                                  copy: copy, store: store, words: words, clipboard: clipboard)
                 lastNote = folder
                 self.current = nil
                 phase = .idle
@@ -352,8 +388,8 @@ final class ScreenNoteCoordinator {
                     pasteLatest()
                 }
             } catch {
+                await Task.detached { store.delete(folder) }.value
                 pasteWhenMade = false
-                if let folder = current.folder { store.delete(folder) }
                 self.current = nil
                 phase = .idle
                 failed()
@@ -436,12 +472,15 @@ final class ScreenNoteCoordinator {
         return pieces
     }
 
-    /// Finishes the movie and makes the note in its folder: the narration, the keyframes, the images, the summary and
-    /// the manifest, then the clipboard (ARCHITECTURE.md, section 14, "The note").
-    private static func build(_ current: Current, recording: any NoteRecordingSession, marks: NoteMarks,
-                              platform: ScreenNotePlatform,
-                              words: @Sendable (URL) async throws(FileSpeechFailure) -> [TimedWord],
-                              clipboard: any ClipboardTurns) async throws -> URL {
+    /// Finishes the movie and makes the note in its folder off `@MainActor`: the narration, the keyframes, the
+    /// images, the summary, the manifest and store pruning, then hops to `@MainActor` only for the clipboard copy
+    /// (ARCHITECTURE.md, section 14, "The note").
+    @concurrent
+    nonisolated private static func build(_ inputs: BuildInputs, recording: any NoteRecordingSession, marks: NoteMarks,
+                                          renderer: any NoteRendering,
+                                          copy: @MainActor @Sendable (String, URL) -> Void, store: ScreenNoteStore,
+                                          words: @Sendable (URL) async throws(FileSpeechFailure) -> [TimedWord],
+                                          clipboard: any ClipboardTurns) async throws -> URL {
         do {
             try await recording.finish()
         } catch {
@@ -449,12 +488,12 @@ final class ScreenNoteCoordinator {
             // can be read: whether it can is the movie's to say.
             Diagnostics.record("screenNote.finishedUncleanly")
         }
-        guard let folder = current.folder else { throw ScreenRecordingFailure.failed }
+        let folder = inputs.folder
         let movieFile = folder.appendingPathComponent(ScreenNote.Files.recording)
-        let movie = try await platform.renderer.inspect(movieFile)
+        let movie = try await renderer.inspect(movieFile)
         var heard: [NoteWord] = []
         let narration: Narration
-        if !current.narrate {
+        if !inputs.narrate {
             narration = .noMicrophone
         } else if !movie.hasAudio {
             narration = .notTranscribed(String(localized: "no sound was recorded"))
@@ -466,24 +505,25 @@ final class ScreenNoteCoordinator {
                 narration = .notTranscribed(reason(error))
             }
         }
-        let note = ScreenNote(startedAt: current.startedAt, duration: movie.duration, display: current.display.frame.size,
+        let note = ScreenNote(startedAt: inputs.startedAt, duration: movie.duration, display: inputs.displaySize,
                               frameSize: movie.size, marks: marks, words: heard, narration: narration)
-        try await platform.renderer.render(note, movie: movieFile, folder: folder)
-        let date = DateFormatter.localizedString(from: current.startedAt, dateStyle: .medium, timeStyle: .short)
+        try await renderer.render(note, movie: movieFile, folder: folder)
+        let date = DateFormatter.localizedString(from: inputs.startedAt, dateStyle: .medium, timeStyle: .short)
         let summary = note.summary(folder: folder.path, date: date)
         try Data(summary.utf8).write(to: folder.appendingPathComponent(ScreenNote.Files.summary), options: .atomic)
         // Written last: a folder with a manifest is a finished note.
         try note.manifest().write(to: folder.appendingPathComponent(ScreenNote.Files.manifest), options: .atomic)
+        store.prune()
         // Between insertions: a dictation's text on the clipboard is pasted, and put back, before this replaces it.
         if await clipboard.beginClipboardWrite() {
-            platform.copy(summary, folder.appendingPathComponent(ScreenNote.Files.contactSheet))
+            await copy(summary, folder.appendingPathComponent(ScreenNote.Files.contactSheet))
             await clipboard.endClipboardWrite()
         }
         return folder
     }
 
     /// Why the narration was not transcribed, in the summary's words.
-    private static func reason(_ failure: FileSpeechFailure) -> String {
+    nonisolated private static func reason(_ failure: FileSpeechFailure) -> String {
         switch failure {
         case .engineUnavailable(.modelMissing): String(localized: "the speech model is not downloaded")
         case .engineUnavailable: String(localized: "the speech model could not be loaded")

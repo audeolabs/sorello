@@ -63,18 +63,31 @@ public final class InsertionContextProbe: Sendable {
         } ?? false
     }
 
-    /// The reads themselves. As in the correction watch, the field is checked before every read and after the last
-    /// one: a field that loses focus or turns secure meanwhile yields nothing, and so does work past its deadline.
+    /// The reads themselves. `captureFocusedTextField()` has just verified focus and a non-secure subrole before the
+    /// first selection/count read; every subsequent read and the final result re-check eligibility with `stillEligible()`.
+    /// A field that loses focus or turns secure meanwhile yields nothing, and so does work past its deadline.
     /// The budget is looked at again after each check, because a check is itself a call that can block past the
     /// deadline, and a read must never follow it then.
     private static func read(using reader: any TextFieldReading, budget: ReadBudget) -> ProbedField? {
-        guard budget.isLive, reader.isTrusted(), let target = reader.captureFocusedTextField() else { return nil }
+        guard budget.isLive, reader.isTrusted(), let target = reader.captureFocusedTextField(), budget.isLive else {
+            return nil
+        }
         func stillEligible() -> Bool {
             budget.isLive && reader.isTrusted() && reader.check(target) == .ok && budget.isLive
         }
-        guard stillEligible(), let selection = reader.selectedRange(target),
-              stillEligible(), let count = reader.characterCount(target),
-              selection.location <= count - selection.length else { return nil }
+        let selection: TextFieldRange
+        let count: Int
+        if let batch = reader as? any BatchTextFieldReading {
+            guard let pair = batch.selectionAndCharacterCount(target) else { return nil }
+            selection = pair.selection
+            count = pair.count
+        } else {
+            guard let readSelection = reader.selectedRange(target),
+                  stillEligible(), let readCount = reader.characterCount(target) else { return nil }
+            selection = readSelection
+            count = readCount
+        }
+        guard selection.location <= count - selection.length else { return nil }
         let start = max(0, selection.location - span)
         let end = selection.location + selection.length
         var before: String? = ""

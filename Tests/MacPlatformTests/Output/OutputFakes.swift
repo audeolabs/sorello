@@ -76,6 +76,9 @@ final class FakePasteboard: PasteboardAccess {
         var writeCount = 0
         /// Runs during the snapshot read, as if another app wrote meanwhile.
         var onRead: (@Sendable () -> Void)?
+        /// Runs after each `changeCount` read, with the 1-based count of reads so far.
+        var onChangeCountRead: (@Sendable (Int) -> Void)?
+        var changeCountReads = 0
         /// Runs after each successful write, once the items are on the pasteboard.
         var onWrite: (@Sendable () -> Void)?
         /// What the last write on demand runs when its data is first read.
@@ -100,7 +103,14 @@ final class FakePasteboard: PasteboardAccess {
         log.append(.userCopy)
     }
 
-    var changeCount: Int { state.withLock { $0.changeCount } }
+    var changeCount: Int {
+        let (count, readNumber, hook) = state.withLock { state -> (Int, Int, (@Sendable (Int) -> Void)?) in
+            state.changeCountReads += 1
+            return (state.changeCount, state.changeCountReads, state.onChangeCountRead)
+        }
+        hook?(readNumber)
+        return count
+    }
 
     func readItems(byteLimit: Int) -> PasteboardRead {
         log.append(.snapshotRead)

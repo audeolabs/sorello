@@ -36,6 +36,7 @@ public struct NoteRenderer: Sendable {
     public init() {}
 
     /// The movie's length, size and whether it has sound.
+    @concurrent
     public func inspect(_ movie: URL) async throws(NoteRenderingFailure) -> NoteMovie {
         let asset = AVURLAsset(url: movie)
         do {
@@ -53,6 +54,9 @@ public struct NoteRenderer: Sendable {
     }
 
     /// Writes `frames/frame-NN.png` and `contact-sheet.png` into `folder`.
+    /// Encodes keyframe PNGs concurrently with bounded in-flight work and downsamples each frame to contact-sheet
+    /// thumbnail size immediately so peak memory never retains all full-resolution keyframes at once.
+    @concurrent
     public func render(_ note: ScreenNote, movie: URL, folder: URL) async throws(NoteRenderingFailure) {
         let generator = AVAssetImageGenerator(asset: AVURLAsset(url: movie))
         generator.appliesPreferredTrackTransform = true
@@ -65,28 +69,56 @@ public struct NoteRenderer: Sendable {
         } catch {
             throw .writeFailed
         }
-        var images: [CGImage] = []
-        for index in note.keyframes.indices {
-            let keyframe = note.keyframes[index]
-            let time = CMTime(seconds: keyframe.time, preferredTimescale: 600)
-            let decoded: CGImage
-            do {
-                decoded = try await generator.image(at: time).image
-            } catch {
-                // Not exactly there (the last moments of a stream can lack a frame): the nearest frame before it.
-                generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 2)
-                defer { generator.requestedTimeToleranceBefore = .zero }
-                do {
-                    decoded = try await generator.image(at: time).image
-                } catch {
-                    throw .unreadable
+        let maxConcurrentEncodes = max(2, min(ProcessInfo.processInfo.activeProcessorCount, 4))
+        var thumbnails = [CGImage?](repeating: nil, count: note.keyframes.count)
+        do {
+            try await withThrowingTaskGroup(of: (Int, CGImage).self) { group in
+                var inFlight = 0
+                for index in note.keyframes.indices {
+                    if inFlight >= maxConcurrentEncodes {
+                        if let (doneIndex, thumb) = try await group.next() {
+                            thumbnails[doneIndex] = thumb
+                        }
+                        inFlight -= 1
+                    }
+                    let keyframe = note.keyframes[index]
+                    let time = CMTime(seconds: keyframe.time, preferredTimescale: 600)
+                    let decoded: CGImage
+                    do {
+                        decoded = try await generator.image(at: time).image
+                    } catch {
+                        // Not exactly there (the last moments of a stream can lack a frame): the nearest frame before it.
+                        generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 2)
+                        defer { generator.requestedTimeToleranceBefore = .zero }
+                        do {
+                            decoded = try await generator.image(at: time).image
+                        } catch {
+                            throw NoteRenderingFailure.unreadable
+                        }
+                    }
+                    let drawing = note.drawing(of: index)
+                    let destination = frames.appendingPathComponent(Keyframe.fileName(keyframe.number))
+                    inFlight += 1
+                    group.addTask {
+                        guard let image = Self.marked(decoded, strokes: drawing.strokes, pins: drawing.pins),
+                              let thumb = Self.thumbnail(image) else {
+                            throw NoteRenderingFailure.writeFailed
+                        }
+                        try Self.writePNG(image, to: destination)
+                        return (index, thumb)
+                    }
+                }
+                for try await (doneIndex, thumb) in group {
+                    thumbnails[doneIndex] = thumb
                 }
             }
-            let drawing = note.drawing(of: index)
-            guard let image = Self.marked(decoded, strokes: drawing.strokes, pins: drawing.pins) else { throw .writeFailed }
-            try Self.writePNG(image, to: frames.appendingPathComponent(Keyframe.fileName(keyframe.number)))
-            images.append(image)
+        } catch let failure as NoteRenderingFailure {
+            throw failure
+        } catch {
+            throw .writeFailed
         }
+        let images = thumbnails.compactMap { $0 }
+        guard images.count == note.keyframes.count else { throw .writeFailed }
         let captions = note.keyframes.indices.map { note.content(of: $0).said }
         guard let sheet = Self.contactSheet(images, keyframes: note.keyframes, captions: captions) else {
             throw .writeFailed
@@ -106,8 +138,10 @@ public struct NoteRenderer: Sendable {
     }
 
     /// The frame with its strokes and pins drawn on it. Places are fractions from the top left; CoreGraphics draws
-    /// from the bottom left.
+    /// from the bottom left. Returns `frame` directly when there are no drawable marks, avoiding a full-size copy.
     static func marked(_ frame: CGImage, strokes: [Stroke], pins: [Pin]) -> CGImage? {
+        let drawableStrokes = strokes.filter { $0.points.count > 1 }
+        if drawableStrokes.isEmpty && pins.isEmpty { return frame }
         let width = frame.width, height = frame.height
         guard let context = context(width: width, height: height) else { return nil }
         let w = Double(width), h = Double(height)
@@ -117,7 +151,7 @@ public struct NoteRenderer: Sendable {
         context.setLineWidth(line)
         context.setLineCap(.round)
         context.setLineJoin(.round)
-        for stroke in strokes where stroke.points.count > 1 {
+        for stroke in drawableStrokes {
             context.beginPath()
             for (index, point) in stroke.points.enumerated() {
                 let place = CGPoint(x: point.x * w, y: (1 - point.y) * h)
@@ -135,6 +169,19 @@ public struct NoteRenderer: Sendable {
             context.strokeEllipse(in: CGRect(x: center.x - radius, y: center.y - radius, width: 2 * radius, height: 2 * radius))
             draw("\(pin.number)", in: context, centeredAt: center, size: radius * 1.1, color: CGColor(gray: 1, alpha: 1))
         }
+        return context.makeImage()
+    }
+
+    /// Downsamples `image` to contact-sheet thumbnail width (`ContactSheetLayout.cellWidth`) immediately so the
+    /// full-resolution keyframe can be released as soon as its PNG is written.
+    static func thumbnail(_ image: CGImage, maxWidth: Double = ContactSheetLayout.cellWidth) -> CGImage? {
+        guard Double(image.width) > maxWidth, image.width > 0, image.height > 0 else { return image }
+        let aspect = Double(image.height) / Double(image.width)
+        let width = Int(maxWidth.rounded())
+        let height = max(Int((maxWidth * aspect).rounded()), 1)
+        guard let context = context(width: width, height: height) else { return nil }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         return context.makeImage()
     }
 
@@ -180,28 +227,64 @@ public struct NoteRenderer: Sendable {
         let height: Double
 
         init?(_ text: String, width: Double) {
+            let words = text.split(separator: " ")
+            guard !words.isEmpty else { return nil }
             let font = CTFontCreateUIFontForLanguage(.system, Self.size, nil)
                 ?? CTFontCreateWithName("Helvetica" as CFString, Self.size, nil)
             let line = (CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font)).rounded(.up)
             let limit = CGSize(width: width, height: line * Double(Self.lines) + line / 2)
-            var words = text.split(separator: " ").map(String.init)
-            var shown = text
-            while !words.isEmpty {
-                let attributes = [kCTFontAttributeName: font,
-                                  kCTForegroundColorAttributeName: CGColor(gray: 0.9, alpha: 1)] as [CFString: Any]
-                guard let string = CFAttributedStringCreate(nil, shown as CFString, attributes as CFDictionary)
-                else { return nil }
+            let attributes = [kCTFontAttributeName: font,
+                              kCTForegroundColorAttributeName: CGColor(gray: 0.9, alpha: 1)] as [CFString: Any]
+            let cfAttributes = attributes as CFDictionary
+
+            func measure(_ candidate: String) -> (framesetter: CTFramesetter, size: CGSize, fitLength: Int, totalLength: Int)? {
+                guard let string = CFAttributedStringCreate(nil, candidate as CFString, cfAttributes) else { return nil }
                 let framesetter = CTFramesetterCreateWithAttributedString(string)
                 var fit = CFRange()
                 let size = CTFramesetterSuggestFrameSizeWithConstraints(framesetter, CFRange(), nil, limit, &fit)
-                if fit.length >= CFAttributedStringGetLength(string) {
-                    self.framesetter = framesetter
-                    height = size.height.rounded(.up) + Self.padding
+                return (framesetter, size, fit.length, CFAttributedStringGetLength(string))
+            }
+
+            guard let initial = measure(text) else { return nil }
+            if initial.fitLength >= initial.totalLength {
+                self.framesetter = initial.framesetter
+                height = initial.size.height.rounded(.up) + Self.padding
+                return
+            }
+
+            // Use `fit.length` from CoreText to jump straight to the last fitting word instead of trimming O(W) words.
+            let normalized = words.joined(separator: " ")
+            let fitLength: Int
+            if normalized.utf16.count < text.utf16.count, let remeasured = measure(normalized) {
+                fitLength = remeasured.fitLength >= remeasured.totalLength
+                    ? remeasured.totalLength - (words.last?.utf16.count ?? 0)
+                    : remeasured.fitLength
+            } else {
+                fitLength = initial.fitLength
+            }
+
+            var wordCount = 0
+            var utf16Offset = 0
+            for (index, word) in words.enumerated() {
+                let endOffset = utf16Offset + (index > 0 ? 1 : 0) + word.utf16.count
+                if endOffset <= fitLength {
+                    wordCount = index + 1
+                    utf16Offset = endOffset
+                } else {
+                    break
+                }
+            }
+            // At most `words.count - 1` words because the full text did not fit and needs " …".
+            var count = min(wordCount, words.count - 1)
+            while count > 0 {
+                let shown = words.prefix(count).joined(separator: " ") + " …"
+                guard let measured = measure(shown) else { return nil }
+                if measured.fitLength >= measured.totalLength {
+                    self.framesetter = measured.framesetter
+                    height = measured.size.height.rounded(.up) + Self.padding
                     return
                 }
-                // Too long: a word less each time, until it fits with "…".
-                words.removeLast()
-                shown = words.joined(separator: " ") + " …"
+                count -= 1
             }
             return nil
         }

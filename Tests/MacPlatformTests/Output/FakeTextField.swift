@@ -68,6 +68,7 @@ final class FakeTextField: TextFieldReading {
             state.calls.append("capture")
             state.captureCalls += 1
             guard state.trusted, state.focused, !state.secure else { return nil }
+            state.checkedSinceRead = true
             return TextFieldTarget(pid: Self.pid, element: FakeElement(id: state.focusedElement))
         }
     }

@@ -134,6 +134,7 @@ nonisolated struct FixedTrust: AccessibilityTrust {
 final class NoShortcuts: ShortcutService {
     var status: ShortcutMonitor.Status = .stopped
     @ObservationIgnored weak var handler: (any TriggerHandling)?
+    @ObservationIgnored var pollsSecureInputWhenIdle = false
     func start() {}
     func stop() {}
     func setBindings(_ bindings: [ShortcutAction: ShortcutBinding]) {}
@@ -163,12 +164,13 @@ extension AppPlatform {
     /// The platform for a mode that must reach nothing outside the app.
     static func quiet(capture: any AudioCapturing, inserter: any AppInserting, trusted: Bool,
                       microphones: [AudioInputDevice] = [], clock: any SessionClock) -> AppPlatform {
-        AppPlatform(capture: capture, microphone: FileMicrophone(), frontmostApp: NoFrontmostApp(),
-                    inserter: inserter, fieldReader: NoFieldReader(), accessibility: FixedTrust(isTrusted: trusted),
-                    shortcuts: NoShortcuts(), loginItem: NoLoginItem(),
-                    microphones: FixedMicrophones(devices: microphones),
-                    keyboard: { ShortcutFormatter(layout: KeyboardLayoutSnapshot.current()) }, clock: clock,
-                    system: SystemActions(open: { _ in }, copy: { _ in }, chooseApp: { nil },
-                                          grantAccessibility: { _ in }, openMicrophoneSettings: {}))
+        let keyboardLayout = KeyboardLayoutSnapshot.cachedLookup()
+        return AppPlatform(capture: capture, microphone: FileMicrophone(), frontmostApp: NoFrontmostApp(),
+                           inserter: inserter, fieldReader: NoFieldReader(), accessibility: FixedTrust(isTrusted: trusted),
+                           shortcuts: NoShortcuts(), loginItem: NoLoginItem(),
+                           microphones: FixedMicrophones(devices: microphones),
+                           keyboard: { ShortcutFormatter(layout: keyboardLayout()) }, clock: clock,
+                           system: SystemActions(open: { _ in }, copy: { _ in }, chooseApp: { nil },
+                                                 grantAccessibility: { _ in }, openMicrophoneSettings: {}))
     }
 }

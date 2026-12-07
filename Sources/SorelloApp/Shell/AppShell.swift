@@ -26,6 +26,8 @@ final class AppShell: NSObject, NSApplicationDelegate {
     private var replyPending = false
     /// Files opened with Sorello before it had finished launching, as when opening one is what launched it.
     private var filesToOpen = OpenedFiles()
+    /// Whether the status menu is open, so secure-input polling runs while status UI is visible and stops when idle.
+    private var menuOpen = false
 
     private init(showsSetup: Bool) {
         self.showsSetup = showsSetup
@@ -84,7 +86,7 @@ final class AppShell: NSObject, NSApplicationDelegate {
             modelFitsThisMac: model.map { $0.build != nil } ?? true, pill: overlay, levels: levels,
             screenNotes: .system())
         self.app = app
-        let models = WindowModels(app: app)
+        let models = WindowModels(app: app, pauseClosedWindows: true)
         self.models = models
         app.navigation = Navigation(
             openMain: { [weak self] section in self?.showMain(at: section) },
@@ -102,9 +104,22 @@ final class AppShell: NSObject, NSApplicationDelegate {
                 alert.runModal()
             },
             quit: { [weak self] in self?.quit(nil) })
-        windows.onOpen = { [weak models] in models?.windowOpened($0) }
-        windows.onClose = { [weak models] in models?.windowClosed($0) }
-        statusItem = StatusItemController(model: models.menu, appName: info.name)
+        windows.onOpen = { [weak self, weak models] window in
+            models?.windowOpened(window)
+            self?.updateSecureInputPolling()
+        }
+        windows.onClose = { [weak self, weak models] window in
+            models?.windowClosed(window)
+            self?.updateSecureInputPolling()
+        }
+        statusItem = StatusItemController(
+            model: models.menu, appName: info.name,
+            onWillUpdate: { [weak models] in models?.refreshMenu() },
+            onOpenChanged: { [weak self, weak models] open in
+                self?.menuOpen = open
+                if open { models?.menuOpened() } else { models?.menuClosed() }
+                self?.updateSecureInputPolling()
+            })
         app.start()
         watchActivation(app)
         watchFrontApps()
@@ -204,6 +219,11 @@ final class AppShell: NSObject, NSApplicationDelegate {
     @objc func showSettings(_ sender: Any?) { showMain(at: nil) }
 
     // MARK: - The system
+
+    /// Polls secure input while the menu, main window or setup is visible; idle in the menu bar runs no timer.
+    private func updateSecureInputPolling() {
+        app?.platform.shortcuts.pollsSecureInputWhenIdle = menuOpen || windows.isOpen(.main) || windows.isOpen(.setup)
+    }
 
     /// A permission granted in System Settings takes effect when the user comes back to Sorello.
     private func watchActivation(_ app: AppComposition) {
