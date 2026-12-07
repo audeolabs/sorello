@@ -437,6 +437,7 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
         // make the app inactive without leaving.
         on(UIApplication.didBecomeActiveNotification) {
             if $0.activeSince == nil { $0.activeSince = Date() }
+            $0.activity.refreshEnablement()
             $0.core?.appDidBecomeActive()
         }
         // Also hides the bounce once nothing is in progress (`refresh`, `HostSessionPolicy.keepsBounce`).

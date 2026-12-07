@@ -35,10 +35,13 @@ enum HostSessionCoreTests {
             ("staleIntentAtForegroundArrivalIsNotAdmitted", isolated(testStaleIntentAtForegroundArrivalIsNotAdmitted)),
             ("missingModelFailsAtAdmission", isolated(testMissingModelFailsAtAdmission)),
             ("statusCadence", isolated(testStatusCadence)),
+            ("slowTickJitterDoesNotStretchHeartbeat", isolated(testSlowTickJitterDoesNotStretchHeartbeat)),
             ("presenceReadGatedToBackgroundAtOneHz", isolated(testPresenceReadGatedToBackgroundAtOneHz)),
             ("heartbeatPurgesExpiredResults", isolated(testHeartbeatPurgesExpiredResults)),
+            ("keptDictationAndResultExpiryKeepSlowTickUntilCleaned", isolated(testKeptDictationAndResultExpiryKeepSlowTickUntilCleaned)),
             ("memoryWarningReleasesOnlyWhenIdle", isolated(testMemoryWarningReleasesOnlyWhenIdle)),
             ("memoryWarningDuringPreparationIsRemembered", isolated(testMemoryWarningDuringPreparationIsRemembered)),
+            ("memoryWarningPendingReleaseKeepsSlowTick", isolated(testMemoryWarningPendingReleaseKeepsSlowTick)),
             ("admissionPreparesAReleasedModel", isolated(testAdmissionPreparesAReleasedModel)),
             ("backingOffModelFailsAdmissionAtOnce", isolated(testBackingOffModelFailsAdmissionAtOnce)),
             ("endedRequestsReleaseTheirSamples", isolated(testEndedRequestsReleaseTheirSamples)),
@@ -908,6 +911,94 @@ enum HostSessionCoreTests {
         h.clock.now += 1
         h.core.tick()
         TestSupport.expectEqual(h.transcriber.releaseCount, 1)
+    }
+
+    @MainActor
+    private static func testMemoryWarningPendingReleaseKeepsSlowTick() {
+        let h = CoreHarness()
+        defer { h.cleanup() }
+        h.transcriber.modelState = .ready
+        h.transcriber.busy = true
+        var scheduleChanges = 0
+        h.core.onScheduleChange = { scheduleChanges += 1 }
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .stopped)
+        h.core.memoryWarning()
+        TestSupport.expectEqual(h.transcriber.releaseCount, 0)
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .slowDefault)
+        TestSupport.expect(scheduleChanges >= 1, "memoryWarning did not signal schedule change")
+        // Once the non-session caller finishes using the model, the slow tick releases it and stops the timer.
+        h.transcriber.busy = false
+        h.clock.now += 1
+        h.core.tick()
+        TestSupport.expectEqual(h.transcriber.releaseCount, 1)
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .stopped)
+    }
+
+    @MainActor
+    private static func testSlowTickJitterDoesNotStretchHeartbeat() {
+        let h = CoreHarness()
+        defer { h.cleanup() }
+        h.core.userStartSession()
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .slowDefault)
+        let base = h.clock.now
+        h.published = []
+        // Simulate 1 Hz timer jitter (+0.1 s late, then on time): every tick must still publish a heartbeat.
+        let offsets: [TimeInterval] = [1.10, 2.00, 3.00, 4.10, 5.00, 6.00]
+        for offset in offsets {
+            h.clock.now = base + offset
+            h.core.tick()
+        }
+        TestSupport.expectEqual(h.published.count, offsets.count)
+        let times = [base] + h.published.map(\.heartbeatAt)
+        for index in 1 ..< times.count {
+            let gap = times[index].timeIntervalSince(times[index - 1])
+            TestSupport.expect(gap <= 1.15, "heartbeat gap stretched to \(gap) s")
+        }
+    }
+
+    @MainActor
+    private static func testKeptDictationAndResultExpiryKeepSlowTickUntilCleaned() {
+        let suite = "sorello-test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let dictionary = DictionaryLibrary(defaults: defaults, encoder: AddedWordInboxTests.encoder)
+        let h = CoreHarness(dictionary: dictionary)
+        defer {
+            h.cleanup()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        h.transcriber.modelState = .ready
+        h.transcriber.streams = true
+        h.record(R)
+        h.writeIntent(.finish, R)
+        h.core.reconcile(.intentSignal)
+        h.completeTail()
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.transcriber.pendingCount == 1 }, "transcription did not start")
+        // End the session while transcription is still running, then finish transcription while inactive.
+        h.core.userEndSession()
+        TestSupport.expectEqual(h.core.session, .inactive)
+        h.transcriber.complete(.success("invented phrase"), correctionID: 7)
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.core.current?.phase == .completed }, "did not complete")
+        TestSupport.expectEqual(h.store.resultRequestIDs(), [R])
+        TestSupport.expect(h.addedWords?.hasKept == true, "dictation text was not kept")
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .slowDefault)
+
+        // Past resultTTL (60 s): the host purges the expired result file even while inactive, keeping slow tick for kept text.
+        h.clock.now += DictationProtocol.resultTTL + 1
+        h.uptime += DictationProtocol.resultTTL + 1
+        h.core.tick()
+        TestSupport.expectEqual(h.store.resultRequestIDs(), [])
+        TestSupport.expect(h.addedWords?.hasKept == true, "kept text expired early")
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .slowDefault)
+
+        // Past keptLifetime (90 s): kept text expires and timer returns to stopped.
+        var scheduleChanges = 0
+        h.core.onScheduleChange = { scheduleChanges += 1 }
+        h.clock.now += AddedWordInbox.keptLifetime
+        h.uptime += AddedWordInbox.keptLifetime
+        h.core.tick()
+        TestSupport.expect(h.addedWords?.hasKept == false, "kept text outlived 90 s limit")
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .stopped)
+        TestSupport.expect(scheduleChanges >= 1, "schedule change not signalled when timer stopped")
     }
 
     /// A memory warning while idle releases the model, and nothing prepares it again while idle; the next

@@ -90,6 +90,9 @@ final class HostSessionCore {
     private var lastReconcileAt: Date?
     /// Cached `presence.json` read for background watchdog checks (≤1 Hz).
     private var cachedPresence: (read: StoreRead<KeyboardPresence>, at: Date)?
+    /// Timestamp of the last `result-R.json` written by this host run, kept until `resultTTL` passes and a purge runs
+    /// so expired transcripts are removed even if the session ends first (ARCHITECTURE.md, privacy invariant 2).
+    private var lastResultWrittenAt: Date?
     /// Capture supervision: a reported or observed failure waits out `captureStallGrace` here.
     private var captureFailingSince: Date?
     /// When the current engine started, the baseline for starvation before its first buffer.
@@ -183,6 +186,9 @@ final class HostSessionCore {
             hasPendingStart: pendingStart != nil,
             hasControlStartPending: controlStartRequestedAt != nil,
             hasHeldAddedWord: addedWords?.hasHeld == true,
+            hasKeptAddedWord: addedWords?.hasKept == true,
+            hasPendingModelRelease: pendingModelRelease,
+            hasPendingResultExpiry: lastResultWrittenAt != nil,
             activityNeedsFastTick: activityNeedsFastTick,
             activityNeedsSlowTick: activityNeedsSlowTick)
     }
@@ -226,6 +232,8 @@ final class HostSessionCore {
     func tick() {
         guard isLaunched else { return }
         let now = environment.now()
+        let scheduleBefore = preferredTickSchedule()
+        let slack = scheduleBefore.slack
         let foreground = noteForeground(now)
         superviseDictation(now, foreground: foreground)
         superviseCapture(now)
@@ -247,20 +255,32 @@ final class HostSessionCore {
         }
         let live = session != .inactive || slot.isInProgress || note != nil
         if session != .inactive,
-           HostSessionPolicy.isDue(last: lastReconcileAt, interval: HostSessionPolicy.reconcileInterval, now: now) {
+           HostSessionPolicy.isDue(last: lastReconcileAt, interval: HostSessionPolicy.reconcileInterval,
+                                   now: now, slack: slack) {
             reconcilePass(.poll, now)
         }
-        if (live || addedWords?.hasHeld == true),
-           HostSessionPolicy.isDue(last: lastPurgeAt, interval: DictationProtocol.heartbeatInterval, now: now) {
+        let resultExpired = lastResultWrittenAt.map { !DictationProtocol.isFresh($0, ttl: DictationProtocol.resultTTL, now: now) } ?? false
+        if resultExpired {
+            store.purgeExpiredResults(now: now)
+            lastResultWrittenAt = nil
+            if live || addedWords?.hasHeld == true { addedWords?.take() }
+            lastPurgeAt = now
+        } else if (live || addedWords?.hasHeld == true),
+                  HostSessionPolicy.isDue(last: lastPurgeAt, interval: DictationProtocol.heartbeatInterval,
+                                          now: now, slack: slack) {
             if live { store.purgeExpiredResults(now: now) }
             addedWords?.take()
             lastPurgeAt = now
         }
         if live, HostSessionPolicy.isDue(last: lastStatusAt, interval: HostSessionPolicy.statusInterval(for: slot.current),
-                                         now: now) {
+                                         now: now, slack: slack) {
             needsPublish = true
         }
+        let published = needsPublish
         flush(now)
+        if !published, preferredTickSchedule() != scheduleBefore {
+            onScheduleChange?()
+        }
     }
 
     /// Scene or application state changed. Arriving in the foreground re-reads the intent and
@@ -282,6 +302,10 @@ final class HostSessionCore {
             if session == .active, capture.needsReconfiguration { reconfigureCapture(now) }
             reconcilePass(.activation, now)
             store.purgeExpiredResults(now: now)
+            if let writtenAt = lastResultWrittenAt,
+               !DictationProtocol.isFresh(writtenAt, ttl: DictationProtocol.resultTTL, now: now) {
+                lastResultWrittenAt = nil
+            }
             addedWords?.take()
         }
         needsPublish = true
@@ -763,7 +787,9 @@ final class HostSessionCore {
 
     /// The dictionary changed (a word saved from a correction included): what was kept for a correction goes.
     func dictionaryEdited() {
+        let hadKept = addedWords?.hasKept == true
         addedWords?.releaseAll()
+        if hadKept { onScheduleChange?() }
     }
 
     private func addedWordDecided() {
@@ -779,6 +805,7 @@ final class HostSessionCore {
         isLocked = true
         lockedAt = now
         // What is kept for a correction goes at a lock (ARCHITECTURE.md, "Custom dictionary", Words from corrections).
+        let hadKept = addedWords?.hasKept == true
         addedWords?.releaseAll()
         guard isLaunched else { return }   // locked at launch: latched; run recovery publishes first
         // Intents and results are class A and unreadable while locked, so the dictation is cancelled, but
@@ -787,7 +814,9 @@ final class HostSessionCore {
            let outcome = HostSessionPolicy.sessionEndOutcome(.deviceLocked, phase: phase) {
             endInProgress(outcome, now)
         }
+        let published = needsPublish
         flush(now)
+        if !published, hadKept { onScheduleChange?() }
     }
 
     /// `protectedDataDidBecomeAvailable`: lifts the lock latch. An intent refused while locked stays known;
@@ -854,7 +883,11 @@ final class HostSessionCore {
     func memoryWarning() {
         pendingModelRelease = true
         releaseModelIfPending()
+        let published = needsPublish
         flush(environment.now())
+        if !published, pendingModelRelease {
+            onScheduleChange?()
+        }
     }
 
     /// Called on the capture thread with every event of the capture pipeline.
@@ -1198,6 +1231,7 @@ final class HostSessionCore {
             do {
                 // Written before `completed` is published, so a keyboard that sees completed finds it.
                 try store.writeResult(result)
+                lastResultWrittenAt = now
                 notifier?.post(.result)
                 slot.end(ticket, .completed, now: now)
                 // The text the keyboard will insert is the one a correction is checked against.
@@ -1330,6 +1364,10 @@ final class HostSessionCore {
         cachedPresence = nil
         levelWriter.clear()
         store.purgeExpiredResults(now: now)
+        if let writtenAt = lastResultWrittenAt,
+           !DictationProtocol.isFresh(writtenAt, ttl: DictationProtocol.resultTTL, now: now) {
+            lastResultWrittenAt = nil
+        }
         // What is kept for a correction goes with the session; a waiting added word is taken (and decided) now.
         addedWords?.releaseAll()
         addedWords?.take()

@@ -65,6 +65,8 @@ protocol SessionActivityBackend: AnyObject {
     var onRemoved: (@MainActor () -> Void)? { get set }
     /// Hears that the user's Live Activities enablement switch changed (optional; default no-op).
     var onEnablementChanged: (@MainActor () -> Void)? { get set }
+    /// Refreshes cached enablement once (for example on foreground activation); optional, default no-op.
+    func refreshEnablement()
 }
 
 extension SessionActivityBackend {
@@ -72,6 +74,8 @@ extension SessionActivityBackend {
         get { nil }
         set {}
     }
+
+    func refreshEnablement() {}
 }
 
 /// Which state the activity shows for the host's state, and when that state goes stale. Pure.
@@ -214,6 +218,11 @@ final class SessionActivityDriver {
         guard !launched else { return }
         launched = true
         backend.endLeftovers()
+    }
+
+    /// Re-reads the user's Live Activities switch once (on foreground activation) in case it changed while suspended.
+    func refreshEnablement() {
+        backend.refreshEnablement()
     }
 
     /// `mayStart`: ActivityKit would start an activity now, because the app is active or a control's intent is

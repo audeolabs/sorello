@@ -936,9 +936,11 @@ final class KeyboardDictationClient: ObservableObject {
         levels.append(sample.level)
         levelSerial += 1
         levels.removeFirst(max(0, levels.count - Self.levelHistoryCount))
-        state.mode = .recording(level: sample.level, startedAt: startedAt)
-        state.levels = levels
-        state.levelSerial = levelSerial
+        var next = state
+        next.mode = .recording(level: sample.level, startedAt: startedAt)
+        next.levels = levels
+        next.levelSerial = levelSerial
+        state = next
     }
 
     private func publish(_ mode: KeyboardMode, intent: StoreRead<KeyboardIntent>, status: StoreRead<HostStatus>,

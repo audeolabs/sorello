@@ -140,6 +140,9 @@ final class NotesLibrary {
     private var draftNeedsSaving = false
     private var saveScheduled = false
     private var draftRevision: UInt64 = 0
+    /// Counts `noteChanged` deliveries so an off-main-actor unlock/restore never installs a snapshot made before a note
+    /// started, wrote or ended while it was running.
+    private var noteEvents = 0
     /// Serializes off-`@MainActor` vault work (autosaves, post-recording merges, restore, erase).
     private var vaultTask: Task<Void, Never>?
     /// The entry of the Notes screen that showed last, so only an entry's first showing asks for the unlock.
@@ -204,7 +207,7 @@ final class NotesLibrary {
         guard state == .locked, !isUnlocking else { return }
         isUnlocking = true
         onChange?()
-        let vault = vault, prompt = Self.unlockPrompt, issued = writeGate.currentLocks()
+        let vault = vault, prompt = Self.unlockPrompt, issued = writeGate.currentLocks(), eventsAtStart = noteEvents
         Task { [weak self] in
             let outcome: Result<LoadedVault, Error> = await Task.detached(priority: .userInitiated) {
                 do {
@@ -214,11 +217,11 @@ final class NotesLibrary {
                     return .failure(error)
                 }
             }.value
-            self?.unlockEnded(outcome, issued: issued)
+            self?.unlockEnded(outcome, issued: issued, eventsAtStart: eventsAtStart)
         }
     }
 
-    private func unlockEnded(_ outcome: Result<LoadedVault, Error>, issued: Int) {
+    private func unlockEnded(_ outcome: Result<LoadedVault, Error>, issued: Int, eventsAtStart: Int) {
         isUnlocking = false
         // A lock after the request, even one before the authentication began, wins.
         if writeGate.currentLocks() != issued {
@@ -228,7 +231,11 @@ final class NotesLibrary {
         }
         switch outcome {
         case .success(let loaded):
-            applyLoadedVault(loaded)
+            if noteEvents != eventsAtStart {
+                refresh()
+            } else {
+                applyLoadedVault(loaded)
+            }
         case .failure(let failure):
             // The user's cancel and a lock that won need no sentence.
             if failure as? NoteError != .authenticationCancelled, failure as? NoteError != .locked {
@@ -259,6 +266,7 @@ final class NotesLibrary {
     /// Reads the vault's state again, as when the app becomes active: a passcode set in Settings meanwhile counts.
     /// When the vault stayed unlocked, updates metadata without rebuilding the search index.
     func refreshState() {
+        guard !isUnlocking, !isRestoring else { return }
         let nextState = vault.state
         let nextCanMake = vault.canMakeVault
         if state == .unlocked, nextState == .unlocked, index != nil {
@@ -302,7 +310,7 @@ final class NotesLibrary {
         guard !isRestoring else { return }
         isRestoring = true
         onChange?()
-        let vault = vault, issued = writeGate.currentLocks()
+        let vault = vault, issued = writeGate.currentLocks(), eventsAtStart = noteEvents
         enqueueVaultWork {
             do {
                 try vault.restore(recoveryCode: text)
@@ -311,11 +319,11 @@ final class NotesLibrary {
                 return .failure(error)
             }
         } completion: { [weak self] outcome in
-            self?.restoreEnded(outcome, issued: issued)
+            self?.restoreEnded(outcome, issued: issued, eventsAtStart: eventsAtStart)
         }
     }
 
-    private func restoreEnded(_ outcome: Result<LoadedVault, Error>, issued: Int) {
+    private func restoreEnded(_ outcome: Result<LoadedVault, Error>, issued: Int, eventsAtStart: Int) {
         isRestoring = false
         if writeGate.currentLocks() != issued {
             vault.lock()
@@ -324,7 +332,11 @@ final class NotesLibrary {
         }
         switch outcome {
         case .success(let loaded):
-            applyLoadedVault(loaded)
+            if noteEvents != eventsAtStart {
+                refresh()
+            } else {
+                applyLoadedVault(loaded)
+            }
         case .failure(let error):
             fail(error)
             refresh()
@@ -532,6 +544,9 @@ final class NotesLibrary {
                 }
             }
         case .stale:
+            if openNoteID == id, draftNeedsSaving, draftRevision != revision {
+                scheduleDraftAutosave()
+            }
             return
         case .failure(let error):
             fail(error)
@@ -582,6 +597,7 @@ final class NotesLibrary {
     // MARK: The core's note
 
     private func noteChanged(_ change: NoteChange) {
+        noteEvents &+= 1
         switch change {
         case .started(let id):
             recordingNoteID = id
@@ -611,6 +627,9 @@ final class NotesLibrary {
             }
             syncProvisionalObserver()
             if state == .unlocked {
+                // Read the ended note immediately (segments are cached in memory) so an open note never flashes an
+                // empty editor while `mergePendingRuns()` runs off the main thread.
+                refreshNote(id)
                 pendingMerges += 1
                 let issued = writeGate.currentLocks(), vault = self.vault, gate = self.writeGate
                 onChange?()
@@ -652,7 +671,7 @@ final class NotesLibrary {
         guard writeGate.currentLocks() == issued, state == .unlocked else { return }
         if let mergeError = result.mergeError { fail(mergeError) }
         if !result.stale, let merged = result.note {
-            if writeGate.version(of: id) == result.version {
+            if recordingNoteID != id, writeGate.version(of: id) == result.version {
                 upsertIntoIndex(merged)
                 if openNoteID == id {
                     openNote = merged

@@ -771,22 +771,29 @@ drives it ([Host app](#host-app-app)).
   it every `heartbeatInterval` (1 s). High-frequency (10 Hz) recording levels
   go to `level.shm` instead of rewriting `status.json` or posting `.status`.
   When `session == .inactive` and no dictation or voice note is in progress,
-  the foreground app does not rewrite `status.json` or poll expired results
-  and `added-word.json` every second; it purges expired results and claims
-  `added-word.json` at launch, on foreground arrival, on live heartbeats, on
-  `.addedWord`, and at session end. A failed status write is retried by the
-  next heartbeat. Each successful status write posts `.status`.
+  the foreground app does not rewrite `status.json` or poll every second; it
+  purges expired results at launch, on foreground arrival, on live heartbeats,
+  at session end, and once `resultTTL` passes after writing a result (so an
+  unclaimed result written right before or after session end is still purged on
+  time), and claims `added-word.json` at launch, on foreground arrival, on live
+  heartbeats, on `.addedWord`, and at session end. A failed status write is
+  retried by the next heartbeat. Each successful status write posts `.status`.
 - **Timer.** The controller adjusts its main loop timer dynamically
   (`HostSessionPolicy.tickSchedule`): stopped when the session is inactive and
-  no dictation, voice note, held added word or Live Activity wait is active;
-  1 Hz (with 0.1 s tolerance) during an idle active session or a note's
-  post-save beat; and 10 Hz (`HostSessionPolicy.tickInterval`, 0.01 s
-  tolerance) only while a session is starting, capture is recovering, a
-  dictation or voice note is starting/recording/closing, or the Live Activity
-  is holding `minimumWaitDisplay`. Watchdog, idle expiry, polling and status
-  cadence are evaluated on the tick. A periodic action is due half a fast tick
-  early, so jitter cannot stretch a 1 s heartbeat, and a backward clock jump
-  makes it due at once.
+  no dictation, voice note, held or kept added-word state, pending model
+  release, recent result awaiting `resultTTL` purge, or Live Activity timer is
+  active; 1 Hz (with 0.1 s tolerance) during an idle active session, a voice
+  note recording or saving, a transcribing dictation, a held/kept added word
+  (up to 90 s), a pending memory-warning model release, a recent result
+  awaiting `resultTTL` (up to 60 s), or a Live Activity `noteSaved` / stale
+  refresh timer; and 10 Hz (`HostSessionPolicy.tickInterval`, 0.01 s tolerance)
+  only while a session is starting, capture is recovering, a dictation is
+  starting/recording/closing, a voice note is preparing or closing, or the Live
+  Activity is holding `minimumWaitDisplay`. Watchdog, idle expiry, polling and
+  status cadence are evaluated on the tick. Periodic action slack follows the
+  active schedule (0.05 s on the 10 Hz fast tick; 0.25 s on the 1 Hz slow tick,
+  exceeding 2× its 0.1 s tolerance), so timer jitter never stretches a 1 s
+  heartbeat to ~2 s, and a backward clock jump makes it due at once.
 
 ### Device lock
 
@@ -826,7 +833,8 @@ drives it ([Host app](#host-app-app)).
 The core reconciles:
 
 - on every `.intent` notification;
-- every 0.5 s while a session is not inactive or a dictation is in progress;
+- while a session is not inactive, on the active tick (every 0.5 s on the 10 Hz
+  fast tick, every 1 s on the 1 Hz slow tick);
 - at launch, on a URL open, and when the app arrives in the foreground or
   becomes active.
 
@@ -1821,15 +1829,15 @@ app. Its only buttons start and stop a voice note (Buttons, below).
   date; `SessionActivityDriver` starts, updates and ends the activity through
   `SessionActivityBackend`, which `LiveActivityBackend` (App) implements with
   ActivityKit and nothing else. `LiveActivityBackend` caches
-  `ActivityAuthorizationInfo().areActivitiesEnabled` and observes
-  `activityEnablementUpdates` asynchronously rather than making synchronous
-  ActivityKit XPC queries on every tick, and notifies the controller when
-  enablement changes. The controller calls `sync` after every status change
-  and on every tick, with the voice note's status, the reason the last note
-  ended (`NoteMeasurement.ending`) and whether a vault exists; the driver
-  reports `needsFastTick` (during `minimumWaitDisplay`) and `needsSlowTick`
-  (during `noteSaved` or note stale refreshes) so the controller's adaptive
-  timer stays awake only when needed.
+  `ActivityAuthorizationInfo().areActivitiesEnabled`, observes
+  `activityEnablementUpdates` asynchronously, and refreshes the cached flag
+  once on foreground activation rather than making synchronous ActivityKit XPC
+  queries on every tick, notifying the controller when enablement changes. The
+  controller calls `sync` after every status change and on every tick, with the
+  voice note's status, the reason the last note ended (`NoteMeasurement.ending`)
+  and whether a vault exists; the driver reports `needsFastTick` (during
+  `minimumWaitDisplay`) and `needsSlowTick` (during `noteSaved` or note stale
+  refreshes) so the controller's adaptive timer stays awake only when needed.
   - **Launch.** Every activity an earlier run left is ended at once, before a
     session can start.
   - **Start.** Only with the app active (ActivityKit's rule) or while the

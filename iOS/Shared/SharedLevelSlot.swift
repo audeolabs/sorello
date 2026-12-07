@@ -115,7 +115,7 @@ final class SharedLevelWriter: @unchecked Sendable {
     private func ensureMapped() -> UnsafeMutableRawPointer? {
         if let mapping { return mapping }
         var st = stat()
-        let needsCreate = stat(url.path, &st) != 0
+        let needsCreate = lstat(url.path, &st) != 0
             || (st.st_mode & S_IFMT) != S_IFREG
             || st.st_size != SharedLevelSlotLayout.byteCount
         if needsCreate {

@@ -55,14 +55,22 @@ enum HostSessionPolicy {
             case .slow(_, let tolerance), .fast(_, let tolerance): return tolerance
             }
         }
+
+        /// Slack for `isDue` under this schedule: 0.05 s on the 10 Hz fast tick and 0.25 s on the 1 Hz slow tick
+        /// (exceeding 2× the 0.1 s tolerance), so timer jitter never stretches a 1 s heartbeat to ~2 s.
+        var slack: TimeInterval {
+            switch self {
+            case .stopped: return HostSessionPolicy.tickInterval / 2
+            case .slow(_, let tolerance): return max(HostSessionPolicy.tickInterval / 2, tolerance * 2.5)
+            case .fast(let interval, let tolerance): return max(interval / 2, tolerance * 2)
+            }
+        }
     }
 
     /// The core's fast tick cadence while starting, recording, closing or recovering capture.
     static let tickInterval: TimeInterval = 0.1
     /// Intent polling while a session is live.
     static let reconcileInterval: TimeInterval = 0.5
-    /// Live audio-level updates written to the `mmap` level slot while recording (10 Hz).
-    static let levelPublishInterval: TimeInterval = 0.1
     /// How long a capture failure (a stopped engine, a configuration change, a media-services reset, or
     /// starvation) stays pending before the session acts on it. An interruption stops the engine and
     /// posts its notification at about the same time; the grace lets the interruption win, so a call is
@@ -93,6 +101,8 @@ enum HostSessionPolicy {
                              isClosingDictation: Bool, notePhase: VoiceNoteStatus.Phase?, isClosingNote: Bool,
                              hasCaptureFailurePending: Bool, hasPendingStart: Bool,
                              hasControlStartPending: Bool, hasHeldAddedWord: Bool,
+                             hasKeptAddedWord: Bool = false, hasPendingModelRelease: Bool = false,
+                             hasPendingResultExpiry: Bool = false,
                              activityNeedsFastTick: Bool = false, activityNeedsSlowTick: Bool = false) -> TickSchedule {
         if dictationPhase == .starting || dictationPhase == .recording || isClosingDictation
             || notePhase == .preparing || isClosingNote
@@ -101,18 +111,20 @@ enum HostSessionPolicy {
             return .fastDefault
         }
         if session == .active || dictationPhase == .transcribing || notePhase != nil
-            || hasControlStartPending || hasHeldAddedWord || activityNeedsSlowTick {
+            || hasControlStartPending || hasHeldAddedWord || hasKeptAddedWord
+            || hasPendingModelRelease || hasPendingResultExpiry || activityNeedsSlowTick {
             return .slowDefault
         }
         return .stopped
     }
 
-    /// Whether a periodic action last done at `last` is due. Half a tick of slack keeps timer jitter from
-    /// stretching a 1 s heartbeat to 1.1 s; a backward clock jump makes it due at once.
-    static func isDue(last: Date?, interval: TimeInterval, now: Date) -> Bool {
+    /// Whether a periodic action last done at `last` is due. `slack` absorbs timer jitter under the active
+    /// `TickSchedule` so a 1 s heartbeat is not stretched to ~2 s; a backward clock jump makes it due at once.
+    static func isDue(last: Date?, interval: TimeInterval, now: Date,
+                      slack: TimeInterval = tickInterval / 2) -> Bool {
         guard let last else { return true }
         let elapsed = now.timeIntervalSince(last)
-        return elapsed < 0 || elapsed >= interval - tickInterval / 2
+        return elapsed < 0 || elapsed >= interval - slack
     }
 
     /// Idle expiry counts from `idleSince`: the session start or the end of the last dictation. It is nil

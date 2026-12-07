@@ -38,12 +38,15 @@ enum HostSessionPolicyTests {
         func schedule(session: HostStatus.Session = .inactive, dictation: DictationStatus.Phase? = nil,
                       closing: Bool = false, note: VoiceNoteStatus.Phase? = nil, closingNote: Bool = false,
                       captureFailure: Bool = false, pendingStart: Bool = false, controlStart: Bool = false,
-                      heldWord: Bool = false, activityFast: Bool = false,
+                      heldWord: Bool = false, keptWord: Bool = false, pendingModelRelease: Bool = false,
+                      pendingResultExpiry: Bool = false, activityFast: Bool = false,
                       activitySlow: Bool = false) -> HostSessionPolicy.TickSchedule {
             HostSessionPolicy.tickSchedule(
                 session: session, dictationPhase: dictation, isClosingDictation: closing,
                 notePhase: note, isClosingNote: closingNote, hasCaptureFailurePending: captureFailure,
                 hasPendingStart: pendingStart, hasControlStartPending: controlStart, hasHeldAddedWord: heldWord,
+                hasKeptAddedWord: keptWord, hasPendingModelRelease: pendingModelRelease,
+                hasPendingResultExpiry: pendingResultExpiry,
                 activityNeedsFastTick: activityFast, activityNeedsSlowTick: activitySlow)
         }
         // Inactive with nothing in flight: timer stopped completely.
@@ -57,8 +60,13 @@ enum HostSessionPolicyTests {
         TestSupport.expectEqual(schedule(session: .active, note: .saving), .slowDefault)
         TestSupport.expectEqual(schedule(controlStart: true), .slowDefault)
         TestSupport.expectEqual(schedule(heldWord: true), .slowDefault)
+        TestSupport.expectEqual(schedule(keptWord: true), .slowDefault)
+        TestSupport.expectEqual(schedule(pendingModelRelease: true), .slowDefault)
+        TestSupport.expectEqual(schedule(pendingResultExpiry: true), .slowDefault)
         TestSupport.expectEqual(schedule(activitySlow: true), .slowDefault)
         TestSupport.expect(HostSessionPolicy.TickSchedule.slowDefault.tolerance > 0, "slow timer lacks tolerance")
+        TestSupport.expect(HostSessionPolicy.TickSchedule.slowDefault.slack >= HostSessionPolicy.TickSchedule.slowDefault.tolerance * 2,
+                           "slow tick slack does not absorb timer tolerance")
         // Fast 10 Hz only while actively starting, recording, closing, recovering capture, or holding an activity wait.
         TestSupport.expectEqual(schedule(session: .starting), .fastDefault)
         TestSupport.expectEqual(schedule(session: .active, dictation: .starting), .fastDefault)
@@ -76,6 +84,10 @@ enum HostSessionPolicyTests {
         TestSupport.expect(!HostSessionPolicy.isDue(last: now, interval: 1, now: now + 0.9), "due early")
         // A 0.1 s timer that fires a little early still keeps the 1 s heartbeat.
         TestSupport.expect(HostSessionPolicy.isDue(last: now, interval: 1, now: now + 0.96), "jitter stretched the heartbeat")
+        // A 1 s slow timer firing 0.1 s late then on time (0.90 s elapsed) still triggers with slow slack.
+        TestSupport.expect(HostSessionPolicy.isDue(last: now, interval: 1, now: now + 0.90,
+                                                   slack: HostSessionPolicy.TickSchedule.slowDefault.slack),
+                           "slow-tick jitter stretched the heartbeat")
         TestSupport.expect(HostSessionPolicy.isDue(last: now, interval: 0.1, now: now + 0.06), "fast cadence missed")
         TestSupport.expect(!HostSessionPolicy.isDue(last: now, interval: 0.1, now: now + 0.04), "fast cadence too fast")
         TestSupport.expect(HostSessionPolicy.isDue(last: now, interval: 1, now: now - 5), "backward jump not due")

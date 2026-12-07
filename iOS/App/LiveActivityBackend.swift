@@ -42,6 +42,13 @@ final class LiveActivityBackend: SessionActivityBackend {
         enablementTask?.cancel()
     }
 
+    func refreshEnablement() {
+        let enabled = authorizationInfo.areActivitiesEnabled
+        guard cachedActivitiesEnabled != enabled else { return }
+        cachedActivitiesEnabled = enabled
+        onEnablementChanged?()
+    }
+
     func endLeftovers() {
         // Taken now, so an activity this run starts later is never among them.
         let leftovers = Activity<SessionActivityAttributes>.activities

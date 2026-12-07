@@ -97,6 +97,8 @@ enum NotesLibraryTests {
             ("editDuringAutosaveSavesLatestText", isolated(testEditDuringAutosaveSavesLatestText)),
             ("refreshStateWhileUnlockedUpdatesMetadataWithoutDroppingNotes", isolated(testRefreshStateWhileUnlockedUpdatesMetadataWithoutDroppingNotes)),
             ("provisionalTailReusesFormattedLiveSplit", isolated(testProvisionalTailReusesFormattedLiveSplit)),
+            ("endedOpenNotePopulatesDraftBeforeMergeSettles", isolated(testEndedOpenNotePopulatesDraftBeforeMergeSettles)),
+            ("noteEndingDuringUnlockIsNotClobberedByStaleSnapshot", isolated(testNoteEndingDuringUnlockIsNotClobberedByStaleSnapshot)),
         ]
     }
 
@@ -841,6 +843,53 @@ enum NotesLibraryTests {
         TestSupport.expectEqual(formatCalls, callsAfterFirst)
         host.end(.stopped)
         TestSupport.expect(TestSupport.waitUntil(timeout: 2) { !library.hasPendingBackgroundWork }, "merge never settled")
+    }
+
+    @MainActor
+    private static func testEndedOpenNotePopulatesDraftBeforeMergeSettles() {
+        let h = Harness()
+        h.unlock()
+        h.library.record()
+        let id = h.library.openNoteID!
+        h.host.report(settled: "Invented words to keep", provisional: "tail")
+        h.host.end(.stopped)
+        // Before background merge settles, the editor already has the note's text (no empty-editor flash).
+        TestSupport.expectEqual(h.library.draft, "Invented words to keep")
+        TestSupport.expectEqual(h.library.openNote?.isRecording, false)
+        // Edits typed before the background merge finishes are preserved.
+        h.library.edit("Invented words to keep, edited at once")
+        h.settle()
+        TestSupport.expectEqual(h.library.draft, "Invented words to keep, edited at once")
+        h.library.close()
+        TestSupport.expectEqual(h.storedText(id), "Invented words to keep, edited at once")
+    }
+
+    @MainActor
+    private static func testNoteEndingDuringUnlockIsNotClobberedByStaleSnapshot() {
+        let h = Harness()
+        h.unlock()
+        h.library.record()
+        let id = h.library.openNoteID!
+        h.host.report(settled: "Invented first words", provisional: "")
+        h.library.lock()
+        // While unlock authenticates off-main-actor, the recording ends on the main actor.
+        let host = h.host
+        h.notes.keyStore.whileAsking = {
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    host.end(.stopped)
+                    done.signal()
+                }
+            }
+            done.wait()
+        }
+        h.unlock()
+        TestSupport.expectEqual(h.library.state, .unlocked)
+        TestSupport.expectEqual(h.library.openNoteID, id)
+        TestSupport.expectEqual(h.library.openNote?.isRecording, false)
+        TestSupport.expectEqual(h.library.draft, "Invented first words")
+        TestSupport.expectEqual(h.library.hits.first?.note.isRecording, false)
     }
 
     private static func live(_ before: String, _ provisional: String, _ after: String) -> NoteLiveText {
