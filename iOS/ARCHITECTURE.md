@@ -3398,9 +3398,13 @@ The views are touchable ("Touchable backgrounds",
     below the controls or the keys. Between it and Stop's tap area the keys
     keep at least 8 pt (12 pt in portrait), in either hand.
   - The controls are the menu button, the Cancel button, the island,
-    the Undo and "Insert last" chips, the candidate strip and the "Never
-    correct" chip. The bar reports their frames as they lay out and forgets
-    them as they go (`BarControlFrames`).
+    the Undo and "Insert last" chips, the candidate strip, the "Never
+    correct" chip and the "Add to dictionary" chip. The bar reports their
+    frames as they lay out, restores their last frame when they reappear at
+    the same geometry (after the keyboard hides and returns), and forgets
+    each instance only when that instance goes (`BarControlFrames`,
+    `BarControlRegions.Owner`), so an outgoing view finishing a transition
+    never clears an incoming view's frame.
   - Each control's tap area is exactly the rectangle it reports
     (`contentShape(Rectangle())`), so every point of the bar is a control's
     or the keys'.
