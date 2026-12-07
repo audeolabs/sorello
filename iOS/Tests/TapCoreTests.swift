@@ -24,6 +24,8 @@ enum TapCoreTests {
             ("manifestReadsTheTapSection", testManifestReadsTheTapSection),
             ("manifestRejectsAnInvalidTapSection", testManifestRejectsAnInvalidTapSection),
             ("ruleIsTheBundlesWithTheGateOn", testRuleIsTheBundlesWithTheGateOn),
+            ("centreBoxShortCircuitsPriorAndSurprise", testCentreBoxShortCircuitsPriorAndSurprise),
+            ("asciiFastPathMatchesUnicodeNormalization", testASCIIFastPathMatchesUnicodeNormalization),
         ]
     }
 
@@ -364,5 +366,78 @@ enum TapCoreTests {
         TestSupport.expectEqual(TapDecoder.Rule(bundled), TapDecoder.Rule(centre: 0.45, margin: 5, maxSurprise: 6))
         let decoded = try! SoftKeyEdgesManifest.decode(from: manifest(tapSection()))!
         TestSupport.expectEqual(TapDecoder.Rule(decoded.rule), TapDecoder.Rule(centre: 0.6, margin: 3, maxSurprise: 3))
+    }
+
+    /// Centre-box taps return the nearest key without invoking `logPrior` or `surprise`; off-centre taps that do
+    /// not clear the margin invoke `logPrior` only; lazy evaluation matches eager `prediction(context:)` bit-for-bit.
+    private static func testCentreBoxShortCircuitsPriorAndSurprise() {
+        let decoder = TapDecoder(touch: .standard, rule: TapDecoder.Rule(centre: 0.6, margin: 3.0, maxSurprise: 4.0))
+        let w = keys.first { $0.action == .character("w") }!.frame
+        var priorCalls = 0, surpriseCalls = 0
+        // Inside centre box: neither closure runs.
+        let centre = decoder.resolve(.character("w"), x: w.midX, y: w.midY, keys: keys,
+                                     logPrior: { priorCalls += 1; return [Double](repeating: 0, count: 27) },
+                                     surprise: { surpriseCalls += 1; return 0 })
+        TestSupport.expectEqual(centre, .character("w"))
+        TestSupport.expectEqual(priorCalls, 0)
+        TestSupport.expectEqual(surpriseCalls, 0)
+        // Off-centre but uniform prior (nearest key wins): prior runs, surprise does not.
+        let uniform = [Double](repeating: -log(27.0), count: 27)
+        let kept = decoder.resolve(.character("w"), x: w.x + 1, y: w.midY, keys: keys,
+                                   logPrior: { priorCalls += 1; return uniform },
+                                   surprise: { surpriseCalls += 1; return 99 })
+        TestSupport.expectEqual(kept, .character("w"))
+        TestSupport.expectEqual(priorCalls, 1)
+        TestSupport.expectEqual(surpriseCalls, 0)
+        // Off-centre with strong prior for "q" beating margin: surprise runs and gates override.
+        var strongQ = [Double](repeating: -40, count: 27)
+        strongQ[16] = 0
+        let overridden = decoder.resolve(.character("w"), x: w.x + 1, y: w.midY, keys: keys,
+                                         logPrior: { priorCalls += 1; return strongQ },
+                                         surprise: { surpriseCalls += 1; return 2.0 })
+        TestSupport.expectEqual(overridden, .character("q"))
+        TestSupport.expectEqual(priorCalls, 2)
+        TestSupport.expectEqual(surpriseCalls, 1)
+        let blocked = decoder.resolve(.character("w"), x: w.x + 1, y: w.midY, keys: keys,
+                                      logPrior: { priorCalls += 1; return strongQ },
+                                      surprise: { surpriseCalls += 1; return 5.0 })
+        TestSupport.expectEqual(blocked, .character("w"))
+        TestSupport.expectEqual(surpriseCalls, 2)
+        // Bit-exact parity across all fixtures between eager `prediction(context:)` and lazy `prepare`/`logProbs`/`surprise`.
+        var eager = prior(), lazy = prior()
+        for context in TapFixtures.contexts {
+            let pred = eager.prediction(context: context.text)
+            let prepared = TapPrior.prepare(context: context.text)
+            let lp = lazy.logProbs(for: prepared)
+            let sp = lazy.surprise(for: prepared)
+            TestSupport.expectEqual(lp, pred.logProbs)
+            TestSupport.expectEqual(sp, pred.surprise)
+            for tap in TapFixtures.taps {
+                let expected = decoder.decide(x: tap.x, y: tap.y, keys: keys, logPrior: pred.logProbs, surprise: pred.surprise)
+                let actual = decoder.decide(x: tap.x, y: tap.y, keys: keys,
+                                            logPrior: { lazy.logProbs(for: prepared) },
+                                            surprise: { lazy.surprise(for: prepared) })
+                TestSupport.expectEqual(actual, expected)
+            }
+        }
+    }
+
+    /// The ASCII fast path in `TapPrior.normalizeContext` matches the reference Unicode NFKD path on every
+    /// ASCII byte 0...127, multi-line inputs with non-ASCII earlier lines, and whitespace edge cases.
+    private static func testASCIIFastPathMatchesUnicodeNormalization() {
+        for byte in 0 ..< 128 {
+            let s = String(Unicode.Scalar(byte)!)
+            for sample in [s, "a" + s + "b", "  " + s + "  ", s + "\t", "café\n" + s + " test "] {
+                TestSupport.expect(TapPrior.normalizeContext(sample) == TapPrior.normalizeContextUnicode(sample),
+                                   "byte \(byte) sample \(sample.debugDescription)")
+            }
+        }
+        let samples = [
+            "", "   ", "\t\u{B}\u{C}\u{1C}\u{1F} ", "Hello, World! 12345?", "don't `stop` now   ",
+            "line1\ncafé\nASCII line 2! ", "café\r\n  leading   tabs\there  ", "one\u{2028}two", "x\u{85}y",
+        ]
+        for sample in samples {
+            TestSupport.expect(TapPrior.normalizeContext(sample) == TapPrior.normalizeContextUnicode(sample), sample)
+        }
     }
 }

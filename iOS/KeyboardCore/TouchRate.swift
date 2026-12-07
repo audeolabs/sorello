@@ -21,6 +21,8 @@ struct TouchRateEstimator: Equatable, Sendable {
     static let plausibleIntervals: ClosedRange<TimeInterval> = 0.002...0.05
 
     private(set) var intervals: [TimeInterval] = []
+    private var sortedIntervals: [TimeInterval] = []
+    private var cachedMedian: TimeInterval?
     private var lastTimestamp: TimeInterval?
 
     /// A new gesture: no interval spans the time between gestures.
@@ -35,15 +37,39 @@ struct TouchRateEstimator: Equatable, Sendable {
         let interval = timestamp - last
         guard Self.plausibleIntervals.contains(interval) else { return }
         intervals.append(interval)
-        if intervals.count > Self.capacity { intervals.removeFirst(intervals.count - Self.capacity) }
+        let insertAt = Self.lowerBound(sortedIntervals, interval)
+        sortedIntervals.insert(interval, at: insertAt)
+        if intervals.count > Self.capacity {
+            let overflow = intervals.count - Self.capacity
+            for index in 0 ..< overflow {
+                let evicted = intervals[index]
+                let removeAt = Self.lowerBound(sortedIntervals, evicted)
+                if removeAt < sortedIntervals.count, sortedIntervals[removeAt] == evicted {
+                    sortedIntervals.remove(at: removeAt)
+                }
+            }
+            intervals.removeFirst(overflow)
+        }
+        if sortedIntervals.count >= Self.minimumSamples {
+            let middle = sortedIntervals.count / 2
+            cachedMedian = sortedIntervals.count.isMultiple(of: 2)
+                ? (sortedIntervals[middle - 1] + sortedIntervals[middle]) / 2
+                : sortedIntervals[middle]
+        } else {
+            cachedMedian = nil
+        }
     }
 
-    /// The median interval, once there are enough samples.
-    var medianInterval: TimeInterval? {
-        guard intervals.count >= Self.minimumSamples else { return nil }
-        let sorted = intervals.sorted()
-        let middle = sorted.count / 2
-        return sorted.count.isMultiple(of: 2) ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle]
+    /// The median interval, once there are enough samples (cached on `record`).
+    var medianInterval: TimeInterval? { cachedMedian }
+
+    private static func lowerBound(_ sorted: [TimeInterval], _ value: TimeInterval) -> Int {
+        var lo = 0, hi = sorted.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if sorted[mid] < value { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
     }
 
     /// Events per second, once measured.

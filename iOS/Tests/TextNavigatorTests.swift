@@ -14,6 +14,7 @@ enum TextNavigatorTests {
             ("locateUsesOverlappingAnchors", testLocateUsesOverlappingAnchors),
             ("clusterAroundAnOffset", testClusterAroundAnOffset),
             ("expectationsMatchAsFarAsVisible", testExpectationsMatchAsFarAsVisible),
+            ("binarySearchAndCustomNearestOffsetMatchLinearScan", testBinarySearchAndCustomNearestOffsetMatchLinearScan),
         ]
     }
 
@@ -163,5 +164,49 @@ enum TextNavigatorTests {
         let crossed = CaretExpectation(before: Array("world.".utf16), after: nil, hiddenBefore: 1)
         TestSupport.expect(crossed.matches(before: "Hello world.\n", after: "Next line"), "crossed a line break")
         TestSupport.expect(!crossed.matches(before: "Something else\n", after: "Next line"), "other text")
+    }
+
+    private static func testBinarySearchAndCustomNearestOffsetMatchLinearScan() {
+        let text = "First line \(thumbs)\nSecond \(accented) line\n\nFourth \(flag) end"
+        let navigator = TextNavigator(before: "First line \u{1F44D}", after: "\u{1F3FD}\nSecond \(accented) line\n\nFourth \(flag) end")
+        TestSupport.expectEqual(navigator.text, text)
+        let layout = FixedWidthLayout(columns: 12)
+        let lines = layout.lines(in: navigator.text)
+        // Binary search `position(atUTF16:)` and `cluster(aroundUTF16:)` agree with linear scan everywhere.
+        for offset in 0 ... navigator.units.count {
+            TestSupport.expectEqual(navigator.position(atUTF16: offset), navigator.boundaries.firstIndex(of: offset))
+        }
+        // `line(of:in:)` agrees with linear scan for every boundary.
+        for pos in navigator.boundaries.indices {
+            let offset = navigator.boundaries[pos]
+            let expected = lines.firstIndex { $0.lowerBound <= offset && offset < $0.upperBound } ?? max(lines.count - 1, 0)
+            TestSupport.expectEqual(navigator.line(of: pos, in: lines), expected)
+        }
+        // Custom layout overriding `nearestOffsetIndex` is invoked by `position(nearestX:)`.
+        final class CountingLayout: LineLayout {
+            let base = FixedWidthLayout(columns: 12)
+            var nearestCalls = 0
+            func lines(in text: String) -> [Range<Int>] { base.lines(in: text) }
+            func x(atUTF16 offset: Int, line: Range<Int>, in text: String) -> Double { base.x(atUTF16: offset, line: line, in: text) }
+            func nearestOffsetIndex(toX x: Double, offsets: ArraySlice<Int>, skipping: Int?, line: Range<Int>, in text: String) -> Int? {
+                nearestCalls += 1
+                var best: (index: Int, distance: Double)?
+                for index in offsets.indices where index != skipping {
+                    let distance = abs(base.x(atUTF16: offsets[index], line: line, in: text) - x)
+                    if best.map({ distance < $0.distance }) ?? true { best = (index, distance) }
+                }
+                return best?.index
+            }
+        }
+        let counting = CountingLayout()
+        for lineIndex in lines.indices {
+            for probeX in stride(from: -10.0, through: 200.0, by: 7.0) {
+                let got = navigator.position(nearestX: probeX, onLine: lineIndex, lines: lines, layout: counting)
+                let expected = navigator.position(nearestX: probeX, onLine: lineIndex, lines: lines, layout: layout)
+                TestSupport.expect(got == expected, "line \(lineIndex) x \(probeX): \(got) vs \(expected)")
+                TestSupport.expect(got != navigator.splitPosition, "split chosen on line \(lineIndex)")
+            }
+        }
+        TestSupport.expect(counting.nearestCalls > 0, "nearestOffsetIndex not invoked")
     }
 }

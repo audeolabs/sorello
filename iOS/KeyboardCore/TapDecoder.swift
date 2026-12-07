@@ -46,43 +46,69 @@ struct TapDecoder: Equatable, Sendable {
 
     /// The log density (per square point) of a tap at (x, y) under each key, in `keys` order; −∞ for keys
     /// other than letters and space. Empty without a letter pitch.
-    func logLikelihoods(x: Double, y: Double, keys: [PlacedKey]) -> [Double] {
-        guard let pitch = KeyboardLayout.letterPitch(in: keys) else { return [] }
+    func logLikelihoods(x: Double, y: Double, keys: [PlacedKey], pitch: Double? = nil) -> [Double] {
+        guard let pitch = pitch ?? KeyboardLayout.letterPitch(in: keys) else { return [] }
         let sx = touch.sigma * pitch, sy = touch.sigma * touch.ratio * pitch
+        let hasTail = touch.tailWeight > 0
+        let logMainWeight = hasTail ? log1p(-touch.tailWeight) : 0
+        let logTailWeight = hasTail ? log(touch.tailWeight) : 0
         return keys.map { key in
             guard Self.outputIndex(of: key.action) != nil else { return -.infinity }
             let half = key.action == .space ? touch.spaceSpread * key.frame.width / 2 : 0
             let dx0 = x - (key.frame.midX - half), dx1 = x - (key.frame.midX + half)
             let dy = y - (key.frame.midY + touch.offsetY * pitch)
             let main = Self.component(dx0: dx0, dx1: dx1, dy: dy, sx: sx, sy: sy)
-            guard touch.tailWeight > 0 else { return main }
+            guard hasTail else { return main }
             let tail = Self.component(dx0: dx0, dx1: dx1, dy: dy, sx: sx * touch.tailScale, sy: sy * touch.tailScale)
-            return Self.logAddExp(main + log1p(-touch.tailWeight), tail + log(touch.tailWeight))
+            return Self.logAddExp(main + logMainWeight, tail + logTailWeight)
         }
+    }
+
+    /// Whether (x, y) lies inside `frame`'s centre box, where the nearest key always types without consulting
+    /// the prior or touch likelihoods.
+    func isInCentreBox(x: Double, y: Double, frame: KeyRect) -> Bool {
+        let halfWidth = frame.width * rule.centre / 2, halfHeight = frame.height * rule.centre / 2
+        return abs(x - frame.midX) <= halfWidth && abs(y - frame.midY) <= halfHeight
     }
 
     /// The key a tap whose touch-down point is (x, y) types: `logPrior` over the OUTPUT columns
     /// (`outputCount` values) and `surprise` in bits (`TapPrior`). Nil only without keys; the nearest key
     /// when the prior has the wrong size or the keys have no letter pitch.
     func decide(x: Double, y: Double, keys: [PlacedKey], logPrior: [Double], surprise: Double) -> KeyAction? {
+        decide(x: x, y: y, keys: keys, logPrior: { logPrior }, surprise: { surprise })
+    }
+
+    /// Lazy form of `decide(x:y:keys:logPrior:surprise:)`: checks the O(1) centre-box guard before invoking
+    /// `logPrior` or computing touch likelihoods, and invokes `surprise` only if another key beats the nearest
+    /// key by at least `log(rule.margin)` and `rule.maxSurprise` is set.
+    func decide(x: Double, y: Double, keys: [PlacedKey], pitch: Double? = nil,
+                logPrior: () -> [Double]?, surprise: () -> Double) -> KeyAction? {
         guard let near = KeyboardLayout.nearestKey(toX: x, y: y, in: keys) else { return nil }
+        return decide(near: near, x: x, y: y, keys: keys, pitch: pitch, logPrior: logPrior, surprise: surprise)
+    }
+
+    private func decide(near: Int, x: Double, y: Double, keys: [PlacedKey], pitch: Double?,
+                        logPrior: () -> [Double]?, surprise: () -> Double) -> KeyAction {
         let nearest = keys[near]
-        guard logPrior.count == Self.outputCount, Self.outputIndex(of: nearest.action) != nil else { return nearest.action }
-        let likelihoods = logLikelihoods(x: x, y: y, keys: keys)
+        guard Self.outputIndex(of: nearest.action) != nil else { return nearest.action }
+        if isInCentreBox(x: x, y: y, frame: nearest.frame) { return nearest.action }
+        guard let prior = logPrior(), prior.count == Self.outputCount else { return nearest.action }
+        let likelihoods = logLikelihoods(x: x, y: y, keys: keys, pitch: pitch)
         guard likelihoods.count == keys.count else { return nearest.action }
-        var scores: [Double] = []
-        scores.reserveCapacity(keys.count)
-        for (key, likelihood) in zip(keys, likelihoods) {
-            scores.append(Self.outputIndex(of: key.action).map { likelihood + logPrior[$0] } ?? -.infinity)
-        }
         // The first of equal maxima, as numpy's argmax.
         var best = 0
-        for index in scores.indices where scores[index] > scores[best] { best = index }
-        guard best != near, scores[best] - scores[near] >= log(rule.margin) else { return nearest.action }
-        let frame = nearest.frame
-        let halfWidth = frame.width * rule.centre / 2, halfHeight = frame.height * rule.centre / 2
-        if abs(x - frame.midX) <= halfWidth, abs(y - frame.midY) <= halfHeight { return nearest.action }
-        if let maxSurprise = rule.maxSurprise, !(surprise <= maxSurprise) { return nearest.action }
+        var bestScore = -Double.infinity
+        var nearScore = -Double.infinity
+        for index in keys.indices {
+            let score = Self.outputIndex(of: keys[index].action).map { likelihoods[index] + prior[$0] } ?? -.infinity
+            if index == near { nearScore = score }
+            if index == 0 || score > bestScore {
+                best = index
+                bestScore = score
+            }
+        }
+        guard best != near, bestScore - nearScore >= log(rule.margin) else { return nearest.action }
+        if let maxSurprise = rule.maxSurprise, !(surprise() <= maxSurprise) { return nearest.action }
         return keys[best].action
     }
 
@@ -91,10 +117,16 @@ struct TapDecoder: Equatable, Sendable {
     /// point's nearest key is no longer `recorded`) or `decide` would give anything else.
     func resolve(_ recorded: KeyAction, x: Double, y: Double, keys: [PlacedKey], logPrior: [Double], surprise: Double)
         -> KeyAction {
-        guard let near = KeyboardLayout.nearestKey(toX: x, y: y, in: keys), keys[near].action == recorded,
-              let action = decide(x: x, y: y, keys: keys, logPrior: logPrior, surprise: surprise),
-              Self.outputIndex(of: action) != nil else { return recorded }
-        return action
+        resolve(recorded, x: x, y: y, keys: keys, logPrior: { logPrior }, surprise: { surprise })
+    }
+
+    /// Lazy form of `resolve(_:x:y:keys:logPrior:surprise:)`, sharing one nearest-key lookup and short-circuiting
+    /// centre-box taps and surprise evaluation.
+    func resolve(_ recorded: KeyAction, x: Double, y: Double, keys: [PlacedKey], pitch: Double? = nil,
+                 logPrior: () -> [Double]?, surprise: () -> Double) -> KeyAction {
+        guard let near = KeyboardLayout.nearestKey(toX: x, y: y, in: keys), keys[near].action == recorded else { return recorded }
+        let action = decide(near: near, x: x, y: y, keys: keys, pitch: pitch, logPrior: logPrior, surprise: surprise)
+        return Self.outputIndex(of: action) != nil ? action : recorded
     }
 
     // MARK: Densities

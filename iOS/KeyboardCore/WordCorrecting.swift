@@ -41,6 +41,31 @@ protocol WordCorrecting: AnyObject {
     /// Drops every cache that holds context or words (the keyboard calls it when it hides). Results after it
     /// are the same as before.
     func forgetContext()
+    /// Combined commit-key review: `correct`, `suggestions`, and `spellingMatches` in one call so implementations
+    /// can share one trie walk, scoring pass, or matching `predictions` result from the just-typed letter.
+    func review(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
+                params: AutocorrectParams, limit: Int) -> WordReview
+}
+
+extension WordCorrecting {
+    func review(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
+                params: AutocorrectParams, limit: Int) -> WordReview {
+        WordReview(
+            correction: correct(context: context, word: word, points: points, keys: keys, params: params),
+            suggestions: suggestions(context: context, word: word, points: points, keys: keys, params: params, limit: limit),
+            spellingMatches: spellingMatches(context: context, word: word, params: params, limit: limit)
+        )
+    }
+}
+
+/// Combined commit-key result from `WordCorrecting.review`, lowercase lexicon forms.
+struct WordReview: Equatable, Sendable {
+    /// What `correct` commits (`word` itself when kept, or the replacement form).
+    var correction: String
+    /// Up to `limit` other lexicon forms at the suggestion floor, best first.
+    var suggestions: [String]
+    /// Up to `limit` spelling matches for a word outside the lexicon, fewest edits first.
+    var spellingMatches: [String]
 }
 
 /// The corrector's predictions for a word being typed (`WordCorrecting.predictions`), lowercase lexicon forms.

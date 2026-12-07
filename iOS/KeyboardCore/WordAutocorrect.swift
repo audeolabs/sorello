@@ -237,8 +237,9 @@ enum WordAutocorrect {
         // The text before the word, when the editor's text ends with it (it always should); none otherwise.
         let leading = entries.count - found.word.lowerBound
         let context = before.hasSuffix(found.run) ? TapPrior.normalizeContext(String(before.dropLast(leading))) : ""
-        let modelled = setup.corrector.correct(context: context, word: lowered, points: points, keys: setup.keys,
-                                               params: setup.params)
+        let reviewed = setup.corrector.review(context: context, word: lowered, points: points, keys: setup.keys,
+                                              params: setup.params, limit: SwipeStrip.limit)
+        let modelled = reviewed.correction
         let fixed = fixedCorrection(lowered, context: context)
         // A vowel rival about as likely as the corrector's choice: the word stays as typed, and both are offered.
         let rival = fixed == nil && !modelled.isEmpty && modelled != lowered
@@ -247,8 +248,7 @@ enum WordAutocorrect {
         let twin = fixed == nil && rival == nil && !modelled.isEmpty && modelled != lowered
             && setup.corrector.keepsWordOverTwin(context: context, word: lowered, correction: modelled)
         let corrected = fixed ?? (rival == nil && !twin ? modelled : lowered)
-        let suggested = setup.corrector.suggestions(context: context, word: lowered, points: points, keys: setup.keys,
-                                                    params: setup.params, limit: SwipeStrip.limit)
+        let suggested = reviewed.suggestions
         let tail = String(entries[found.word.upperBound...].map(\.character))
         let typed = word + tail
         var correction: Correction?
@@ -267,7 +267,7 @@ enum WordAutocorrect {
             choices.append(choice)
         }
         let protected = correction != nil ? 2 : 1 + held.count
-        let spelled = setup.corrector.spellingMatches(context: context, word: lowered, params: setup.params, limit: SwipeStrip.limit)
+        let spelled = reviewed.spellingMatches
         choices = adding(spelling: spelled.map { cased($0, like: word) + tail }, to: choices, protected: protected)
         // The accented and apostrophe forms, beside the word as typed: choices, never a correction.
         for form in offered(lowered, typed: word, tail: tail) {

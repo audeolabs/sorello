@@ -40,6 +40,7 @@ enum KeyboardEditorTests {
             ("keyAtTheLiftIsCasedWhereTheCaretLands", testKeyAtTheLiftIsCasedWhereTheCaretLands),
             ("keyDuringAProbeIsCasedWhereTheHostHasTheCaret", testKeyDuringAProbeIsCasedWhereTheHostHasTheCaret),
             ("reportOfAMoveAsIssuedIsNotTakenForOurKey", testReportOfAMoveAsIssuedIsNotTakenForOurKey),
+            ("standardHostDoesNotPollServiceAfterKeystrokes", testStandardHostDoesNotPollServiceAfterKeystrokes),
             ("typingTorture", testTypingTorture),
         ]
     }
@@ -798,6 +799,41 @@ enum KeyboardEditorTests {
         harness.settle()
         TestSupport.expect(!harness.outcomes.contains(.ownEdit), "the gesture's report was taken for the key's")
         TestSupport.expectEqual(harness.document.host.caret, "Alpha beta x".utf16.count - 3)
+    }
+
+    private static func testStandardHostDoesNotPollServiceAfterKeystrokes() {
+        // Standard synchronous host: typing, space, return, and delete confirm immediately, so `needsService`
+        // stays false and no 60 Hz timer is armed.
+        let sync = KeyboardHarness(FakeTextHost(text: ""), autocapitalization: .sentences)
+        for action: KeyAction in [.character("h"), .character("i"), .space, .character("a"), .delete, .returnKey] {
+            sync.press(action)
+            TestSupport.expect(!sync.editor.needsService, "synchronous host armed service for \(action)")
+        }
+        // Lagging host: `needsService` is true while the proxy lags and clears immediately once confirmed,
+        // well before the 0.5 s `contextWatch` deadline.
+        var host = FakeTextHost(text: "Hello ", model: .whole)
+        host.editContextLagFrames = 3
+        let lagging = KeyboardHarness(host, autocapitalization: .sentences)
+        lagging.press(.character("a"))
+        TestSupport.expect(lagging.editor.needsService, "lagging host must arm service")
+        lagging.frames(2)
+        TestSupport.expect(lagging.editor.needsService, "still lagging at frame 2")
+        lagging.frames(2)
+        TestSupport.expect(!lagging.editor.needsService, "service should clear immediately once confirmed")
+        // Stacked edits on a lagging proxy (x, x, delete): when the proxy catches up to the first
+        // intermediate "x", `service` must not drop `tail` early and expose the stale "xx" frame after it.
+        var stackedHost = FakeTextHost(text: "", model: .whole)
+        stackedHost.editContextLagFrames = 4
+        let stacked = KeyboardHarness(stackedHost, autocapitalization: .none)
+        stacked.press(.character("x"))
+        stacked.frame()
+        stacked.press(.character("x"))
+        stacked.frame()
+        stacked.press(.delete)
+        for _ in 0 ..< 8 {
+            stacked.frame()
+            TestSupport.expectEqual(stacked.editor.currentBefore, "x")
+        }
     }
 
     /// Seeds 1...60 and earlier failures by default; `TORTURE_SEEDS=first-last` runs others (a stress run

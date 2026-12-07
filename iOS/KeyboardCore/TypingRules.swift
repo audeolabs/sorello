@@ -335,6 +335,9 @@ struct ContextTail: Equatable, Sendable {
         earlierModels = []
     }
 
+    /// Whether earlier unconfirmed models are still tracked behind `known` (stacked edits on a lagging proxy).
+    var hasEarlierModels: Bool { !earlierModels.isEmpty }
+
     /// Releases the model once the proxy shows it: the proxy is then the only copy, so the typed text
     /// is not held a moment longer than the edit that needed it.
     mutating func acknowledge(proxyBefore: String?) {

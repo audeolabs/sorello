@@ -18,11 +18,24 @@ protocol LineLayout {
     func lines(in text: String) -> [Range<Int>]
     /// The caret's x position in points from the line's leading edge, at a UTF-16 offset in `line`.
     func x(atUTF16 offset: Int, line: Range<Int>, in text: String) -> Double
+    /// The index in `offsets` (ascending UTF-16 offsets on `line`, indices matching `TextNavigator.boundaries`)
+    /// whose x position is closest to `x` (ties go to the earlier index), skipping `skipping` if present.
+    func nearestOffsetIndex(toX x: Double, offsets: ArraySlice<Int>, skipping: Int?, line: Range<Int>, in text: String) -> Int?
     /// Drops any copy of the text kept for the last layout (a cache), at once.
     func forget()
 }
 
 extension LineLayout {
+    func nearestOffsetIndex(toX x: Double, offsets: ArraySlice<Int>, skipping: Int?, line: Range<Int>, in text: String) -> Int? {
+        var best: (index: Int, distance: Double)?
+        for index in offsets.indices {
+            if index == skipping { continue }
+            let distance = abs(self.x(atUTF16: offsets[index], line: line, in: text) - x)
+            if best.map({ distance < $0.distance }) ?? true { best = (index, distance) }
+        }
+        return best?.index
+    }
+
     func forget() {}
 }
 
@@ -44,6 +57,8 @@ struct TextNavigator {
     private(set) var cursor: Int
     let units: [UInt16]
     private let graphemes: [String]
+    /// Boundary indices right after a newline grapheme (`graphemes[p - 1].first?.isNewline == true`), ascending.
+    private let newlinePositions: [Int]
     /// The host's caret splits a cluster (a UTF-16 host stopped between its scalars, or the host put
     /// it there): the code units from the cluster's start to the caret and from the caret to its end.
     /// Only hosts that count UTF-16 units can leave the caret there.
@@ -56,6 +71,7 @@ struct TextNavigator {
         let caret = before.utf16.count
         var offsets = [0]
         var pieces: [String] = []
+        var newlines: [Int] = []
         var offset = 0
         var split: (back: Int, forward: Int)?
         for character in text {
@@ -73,11 +89,13 @@ struct TextNavigator {
             }
             offset += length
             offsets.append(offset)
+            if character.isNewline { newlines.append(offsets.count - 1) }
         }
         boundaries = offsets
         graphemes = pieces
+        newlinePositions = newlines
         snapshotSplit = split
-        snapshotPosition = offsets.firstIndex(of: caret) ?? offsets.count - 1
+        snapshotPosition = Self.binarySearchEqual(offsets, caret) ?? offsets.count - 1
         cursor = snapshotPosition
     }
 
@@ -154,16 +172,16 @@ struct TextNavigator {
 
     /// The position at UTF-16 `offset`, if it is a caret position of this snapshot.
     func position(atUTF16 offset: Int) -> Int? {
-        boundaries.firstIndex(of: offset)
+        Self.binarySearchEqual(boundaries, offset)
     }
 
     /// The cluster around a UTF-16 offset that falls inside one: its start and end. Nil at a
     /// boundary or outside the text.
     func cluster(aroundUTF16 offset: Int) -> (start: Int, end: Int)? {
-        guard offset > 0, offset < units.count, position(atUTF16: offset) == nil,
-              let end = boundaries.first(where: { $0 > offset }),
-              let start = boundaries.last(where: { $0 < offset }) else { return nil }
-        return (start, end)
+        guard offset > 0, offset < units.count else { return nil }
+        let index = Self.lowerBound(boundaries, offset)
+        guard index > 0, index < boundaries.count, boundaries[index] != offset else { return nil }
+        return (boundaries[index - 1], boundaries[index])
     }
 
     /// Whether the host's context shares any text with this snapshot around `position`. When it
@@ -179,8 +197,14 @@ struct TextNavigator {
     /// The index of the line holding `position`. A position at a soft wrap belongs to the line it
     /// starts, as the caret is drawn there.
     func line(of position: Int, in lines: [Range<Int>]) -> Int {
+        guard !lines.isEmpty else { return 0 }
         let offset = boundaries[position]
-        if let index = lines.firstIndex(where: { $0.lowerBound <= offset && offset < $0.upperBound }) { return index }
+        var lo = 0, hi = lines.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if lines[mid].upperBound <= offset { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < lines.count, lines[lo].lowerBound <= offset, offset < lines[lo].upperBound { return lo }
         return max(lines.count - 1, 0)
     }
 
@@ -194,17 +218,43 @@ struct TextNavigator {
     /// soft-wrapped line counts: the caret stays at that end instead of wrapping, as on Apple's keyboard.
     func position(nearestX x: Double, onLine lineIndex: Int, lines: [Range<Int>], layout: any LineLayout) -> Int {
         let line = lines[lineIndex]
-        var best: (position: Int, distance: Double)?
-        for (position, offset) in boundaries.enumerated() {
-            guard offset >= line.lowerBound else { continue }
-            guard offset <= line.upperBound else { break }
-            if position == splitPosition { continue }
-            // The position after a line break starts the next line.
-            if offset > line.lowerBound, graphemes[position - 1].first?.isNewline == true { break }
-            let distance = abs(layout.x(atUTF16: offset, line: line, in: text) - x)
-            if best.map({ distance < $0.distance }) ?? true { best = (position, distance) }
+        let start = Self.lowerBound(boundaries, line.lowerBound)
+        var end = Self.upperBound(boundaries, line.upperBound)
+        if start < end, !newlinePositions.isEmpty {
+            let nlThreshold = boundaries[start] > line.lowerBound ? start : start + 1
+            let nlIndex = Self.lowerBound(newlinePositions, nlThreshold)
+            if nlIndex < newlinePositions.count, newlinePositions[nlIndex] < end {
+                end = newlinePositions[nlIndex]
+            }
         }
-        if let best { return best.position }
-        return boundaries.firstIndex { $0 >= line.lowerBound } ?? lastPosition
+        if start < end,
+           let best = layout.nearestOffsetIndex(toX: x, offsets: boundaries[start ..< end], skipping: splitPosition,
+                                                line: line, in: text) {
+            return best
+        }
+        return start < boundaries.count ? start : lastPosition
+    }
+
+    private static func lowerBound(_ sorted: [Int], _ value: Int) -> Int {
+        var lo = 0, hi = sorted.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if sorted[mid] < value { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    private static func upperBound(_ sorted: [Int], _ value: Int) -> Int {
+        var lo = 0, hi = sorted.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if sorted[mid] <= value { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    private static func binarySearchEqual(_ sorted: [Int], _ value: Int) -> Int? {
+        let index = lowerBound(sorted, value)
+        return index < sorted.count && sorted[index] == value ? index : nil
     }
 }

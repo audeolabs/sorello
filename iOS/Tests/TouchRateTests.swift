@@ -10,6 +10,7 @@ enum TouchRateTests {
             ("clampedToTheRange", testClampedToTheRange),
             ("noIntervalSpansGestures", testNoIntervalSpansGestures),
             ("runningMedianFollowsAChange", testRunningMedianFollowsAChange),
+            ("cachedMedianMatchesSortedIntervalsAtEveryStep", testCachedMedianMatchesSortedIntervalsAtEveryStep),
         ]
     }
 
@@ -89,5 +90,26 @@ enum TouchRateTests {
         events(&estimator, every: 1.0 / 120, count: 20, from: 20)
         close(estimator.eventStepScale, 2, "after")
         TestSupport.expectEqual(estimator.intervals.count, TouchRateEstimator.capacity)
+    }
+
+    private static func testCachedMedianMatchesSortedIntervalsAtEveryStep() {
+        var estimator = TouchRateEstimator()
+        var t = 100.0
+        let deltas: [TimeInterval] = [
+            0.008, 0.016, 0.008, 0.012, 0.004, 0.025, 0.008, 0.008, 0.5, 0.001, 0.016, 0.008333, 0.011, 0.019, 0.008333,
+        ]
+        for step in 0 ..< 100 {
+            t += deltas[step % deltas.count]
+            estimator.record(t)
+            let expected: TimeInterval?
+            if estimator.intervals.count >= TouchRateEstimator.minimumSamples {
+                let sorted = estimator.intervals.sorted()
+                let mid = sorted.count / 2
+                expected = sorted.count.isMultiple(of: 2) ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid]
+            } else {
+                expected = nil
+            }
+            TestSupport.expect(estimator.medianInterval == expected, "step \(step): \(String(describing: estimator.medianInterval)) vs \(String(describing: expected))")
+        }
     }
 }

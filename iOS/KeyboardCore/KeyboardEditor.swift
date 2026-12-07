@@ -69,7 +69,8 @@ struct NeverCorrectOffer: Equatable, Sendable {
 ///   changes, while Undo fails closed.
 /// - **The text before the caret** is the proxy's, or the typing tail's while the proxy has not shown
 ///   our edits or the gesture's landing yet (`ContextTail`). The proxy can show an own edit late and
-///   with no callback, so for `contextWatch` after each one the shift follows it every frame.
+///   with no callback, so while an asynchronous proxy expectation is still pending (for at most
+///   `contextWatch` after the edit) the shift follows it every frame.
 /// - **Swiped words** (`insertSwipe`) go in like a key, with a leading space and the shift's case; the
 ///   candidate strip that follows (`swipeStrip`) can replace the word only while nothing else has
 ///   edited the field (`EditingCore.generation`) and the text before the caret still ends with it. The
@@ -88,16 +89,21 @@ struct NeverCorrectOffer: Equatable, Sendable {
 /// word being typed (its characters, without points, the field's identity and a digest of the text around it) until
 /// the keyboard appears again.
 final class KeyboardEditor {
-    /// How long after an own edit the shift keeps following the proxy, which may show the edit late and
-    /// with no callback.
+    /// Maximum duration after an own edit that `service` keeps polling a lagging proxy while an
+    /// asynchronous expectation is still pending confirmation.
     static let contextWatch: TimeInterval = 0.5
 
     let core: EditingCore
     let trackpad: TrackpadController
     private(set) var typing = TypingState()
     private(set) var tail = ContextTail()
-    /// Until then (after an own edit), each frame re-reads the text before the caret for the shift.
+    /// Until then (after an own edit), each frame re-reads the text before the caret while a proxy update
+    /// is still pending confirmation.
     private var contextWatchUntil: TimeInterval?
+    /// The proxy's reading before an edit that left `tail.known == nil` (such as deleting a lone line break
+    /// on a lagging proxy) while the proxy had not yet changed: watched until `document.contextBefore` moves
+    /// off this reading or `contextWatchUntil` expires.
+    private var unconfirmedProxyBefore: String?? = nil
     /// A key ended a gesture whose last adjustment's outcome is unknown (a probe or a jump abandoned):
     /// the proxy's reading then, which may not show where the host has the caret. While the proxy still
     /// reads exactly that, an edit starts on that unverified reading (`ContextTail.typedOnUnverified`): a
@@ -302,6 +308,25 @@ final class KeyboardEditor {
     /// `service` must be called every frame: the proxy may still show an own edit late.
     var needsService: Bool { contextWatchUntil != nil }
 
+    /// Whether any asynchronous proxy confirmation is still outstanding.
+    private var hasPendingProxyExpectation: Bool {
+        tail.known != nil
+            || unconfirmedProxyBefore != nil
+            || typingSuggestionsAwaitProxy
+            || nextWordsAwaitBreak
+            || swipeEdits.expectations.contains { !$0.shown }
+    }
+
+    private func syncContextWatch(now: TimeInterval, notifyIfArmed: Bool = false) {
+        if hasPendingProxyExpectation {
+            let wasActive = contextWatchUntil != nil
+            contextWatchUntil = now + Self.contextWatch
+            if notifyIfArmed, !wasActive { onStateChanged?() }
+        } else {
+            contextWatchUntil = nil
+        }
+    }
+
     /// The clock the typing tail is forgotten by.
     var tailExpiresAt: TimeInterval? { tail.expiresAt }
 
@@ -322,6 +347,7 @@ final class KeyboardEditor {
         ownWordIfFieldEmpty()
         tail.forget()
         untrustedReading = nil
+        unconfirmedProxyBefore = nil
         contextWatchUntil = nil
         typing.resetTiming()
         typing.switchLayer(to: numeric ? .numbers : .letters)
@@ -344,6 +370,7 @@ final class KeyboardEditor {
         forgetWord()
         tail.forget()
         untrustedReading = nil
+        unconfirmedProxyBefore = nil
         contextWatchUntil = nil
         onStateChanged?()
         onUndoChanged?()
@@ -391,6 +418,8 @@ final class KeyboardEditor {
         restoreParkedWord()
         retryTypingSuggestions()
         retryNextWords()
+        unconfirmedProxyBefore = nil
+        if !hasPendingProxyExpectation { contextWatchUntil = nil }
         reportCorrectionOffer()
         return outcome
     }
@@ -405,6 +434,7 @@ final class KeyboardEditor {
         ownWordIfFieldEmpty()
         tail.forget()
         untrustedReading = nil
+        unconfirmedProxyBefore = nil
         contextWatchUntil = nil
         typing.resetTiming()
         onFieldChanged?(document.documentID)
@@ -428,6 +458,7 @@ final class KeyboardEditor {
         defer {
             refreshTypingSuggestions()
             refreshNextWords()
+            syncContextWatch(now: now, notifyIfArmed: true)
             reportCorrectionOffer()
         }
         parkedWord = nil
@@ -519,6 +550,7 @@ final class KeyboardEditor {
     func heldDelete(_ unit: DeleteRepeat.Unit, field: UUID?, now: TimeInterval) {
         defer {
             refreshTypingSuggestions()
+            syncContextWatch(now: now, notifyIfArmed: true)
             reportCorrectionOffer()
         }
         parkedWord = nil
@@ -565,22 +597,34 @@ final class KeyboardEditor {
         adoptCurrentField()
         trackpad.interrupt(at: now)
         tail.forget()
+        let beforeDictation = document.contextBefore
         core.insertDictation(text, now: now, watching: requestID)
         typing.resetTiming()
-        contextWatchUntil = now + Self.contextWatch
+        unconfirmedProxyBefore = document.contextBefore == beforeDictation ? .some(beforeDictation) : nil
+        syncContextWatch(now: now)
         updateAutomaticShift()
         onUndoChanged?()
     }
 
     /// While `needsService`, every frame: the proxy may show an own edit only now, with no callback
-    /// (measured: hosts never report our edits), so the shift follows the text it shows. The memo keeps a
-    /// shift the user set while the text calls for the same.
+    /// (measured: hosts never report our edits), so the shift follows the text it shows. Clears the watch
+    /// immediately once every pending expectation has been confirmed.
     func service(now: TimeInterval) {
         guard let until = contextWatchUntil else { return }
-        if now >= until { contextWatchUntil = nil }
+        let proxyBefore = document.contextBefore
+        if !tail.hasEarlierModels {
+            tail.acknowledge(proxyBefore: proxyBefore)
+        }
+        if case .some(let stale) = unconfirmedProxyBefore, proxyBefore != stale {
+            unconfirmedProxyBefore = nil
+        }
         observeShownSwipeEdits(now: now)
         retryTypingSuggestions()
         retryNextWords()
+        if now >= until || !hasPendingProxyExpectation {
+            contextWatchUntil = nil
+            unconfirmedProxyBefore = nil
+        }
         guard !trackpad.isActive else { return }
         let shift = typing.shift
         applyAutomaticShift()
@@ -628,7 +672,7 @@ final class KeyboardEditor {
         } else if wordTaps.finished != finished {
             finishedWordAfter = Self.digest(before: nil, after: document.contextAfter)
         }
-        contextWatchUntil = now + Self.contextWatch
+        syncContextWatch(now: now)
         updateAutomaticShift()
         return true
     }
@@ -687,6 +731,7 @@ final class KeyboardEditor {
         pendingSpace = placed
         swipe = (strip, placed, nil)
         observeShownSwipeEdits(now: now)
+        syncContextWatch(now: now, notifyIfArmed: true)
     }
 
     /// A tap on the strip's candidate `index`: it replaces the inserted word (and after a commit key, puts the
@@ -766,6 +811,7 @@ final class KeyboardEditor {
                      StripCommit(keyText: spaced, corrected: nil, addedSpace: true))
         }
         observeShownSwipeEdits(now: now)
+        syncContextWatch(now: now, notifyIfArmed: true)
     }
 
     /// Closes the strip and ends a pending space (the trackpad began, even without a gesture).
@@ -947,6 +993,7 @@ final class KeyboardEditor {
         }
         if armsRevert, let made { pendingRevert = (placed, made.correction) }
         observeShownSwipeEdits(now: now)
+        syncContextWatch(now: now, notifyIfArmed: true)
     }
 
     /// A Delete right after an autocorrection, while the field still ends with it and nothing else has edited
@@ -1160,6 +1207,8 @@ final class KeyboardEditor {
         typingSuggestions = nil
         typingAnchor = nil
         refreshNextWords()
+        observeShownSwipeEdits(now: now)
+        syncContextWatch(now: now, notifyIfArmed: true)
     }
 
     // MARK: Next words (ARCHITECTURE.md, "Word autocorrect", Next words)
@@ -1265,6 +1314,8 @@ final class KeyboardEditor {
         }
         updateAutomaticShift()
         refreshNextWords()
+        observeShownSwipeEdits(now: now)
+        syncContextWatch(now: now, notifyIfArmed: true)
     }
 
     // MARK: The word across hiding (ARCHITECTURE.md, "Word autocorrect", Owned words)
@@ -1399,17 +1450,20 @@ final class KeyboardEditor {
         parkedWord = nil
         tail.forget()
         forgetWord()
-        return finishUndoStep(core.beginUndo(now: now), now: now)
+        let before = document.contextBefore
+        return finishUndoStep(core.beginUndo(now: now), before: before, now: now)
     }
 
     func continueUndo(now: TimeInterval) -> UndoTracker.Step {
-        finishUndoStep(core.continueUndo(now: now), now: now)
+        let before = document.contextBefore
+        return finishUndoStep(core.continueUndo(now: now), before: before, now: now)
     }
 
-    private func finishUndoStep(_ step: UndoTracker.Step, now: TimeInterval) -> UndoTracker.Step {
+    private func finishUndoStep(_ step: UndoTracker.Step, before: String?, now: TimeInterval) -> UndoTracker.Step {
         reportCorrectionOffer()
         if step != .wait {
-            contextWatchUntil = now + Self.contextWatch
+            unconfirmedProxyBefore = document.contextBefore == before ? .some(before) : nil
+            syncContextWatch(now: now)
             typing.resetTiming()
             updateAutomaticShift()
             onUndoChanged?()
@@ -1435,7 +1489,11 @@ final class KeyboardEditor {
         } else {
             tail.inserted(text, proxyBefore: before, at: now)
         }
-        tail.acknowledge(proxyBefore: document.contextBefore)
+        let after = document.contextBefore
+        tail.acknowledge(proxyBefore: after)
+        if case .some(let stale) = unconfirmedProxyBefore, after != stale {
+            unconfirmedProxyBefore = nil
+        }
     }
 
     private func deleteGraphemes(_ count: Int, now: TimeInterval, recordEach: Bool = false) {
@@ -1453,7 +1511,13 @@ final class KeyboardEditor {
         } else {
             tail.deleted(graphemes: deleted, proxyBefore: before, at: now)
         }
-        tail.acknowledge(proxyBefore: document.contextBefore)
+        let after = document.contextBefore
+        tail.acknowledge(proxyBefore: after)
+        if tail.known == nil, after == before {
+            unconfirmedProxyBefore = .some(before)
+        } else if case .some(let stale) = unconfirmedProxyBefore, after != stale {
+            unconfirmedProxyBefore = nil
+        }
     }
 
     /// Whether this proxy reading is the untrusted one (`untrustedReading`): an edit on it starts on an
