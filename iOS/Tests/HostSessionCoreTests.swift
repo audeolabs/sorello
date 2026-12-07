@@ -36,6 +36,8 @@ enum HostSessionCoreTests {
             ("missingModelFailsAtAdmission", isolated(testMissingModelFailsAtAdmission)),
             ("statusCadence", isolated(testStatusCadence)),
             ("slowTickJitterDoesNotStretchHeartbeat", isolated(testSlowTickJitterDoesNotStretchHeartbeat)),
+            ("fastToSlowActivityHoldTransitionDoesNotStretchHeartbeat",
+             isolated(testFastToSlowActivityHoldTransitionDoesNotStretchHeartbeat)),
             ("presenceReadGatedToBackgroundAtOneHz", isolated(testPresenceReadGatedToBackgroundAtOneHz)),
             ("heartbeatPurgesExpiredResults", isolated(testHeartbeatPurgesExpiredResults)),
             ("multipleResultsPurgeAtTheirOwnTTLAfterSessionEnds", isolated(testMultipleResultsPurgeAtTheirOwnTTLAfterSessionEnds)),
@@ -970,6 +972,81 @@ enum HostSessionCoreTests {
         for index in 1 ..< h.published.count {
             let gap = h.published[index].heartbeatAt.timeIntervalSince(h.published[index - 1].heartbeatAt)
             TestSupport.expect(gap <= 1.05, "between-ticks write stretched heartbeat gap to \(gap) s")
+        }
+    }
+
+    /// Stepping down from the 10 Hz fast tick to the 1 Hz slow tick after a Live Activity `minimumWaitDisplay` hold
+    /// must not stretch the heartbeat gap past 1.15 s (even with 0.1 s slow-timer lateness).
+    @MainActor
+    private static func testFastToSlowActivityHoldTransitionDoesNotStretchHeartbeat() {
+        for (transcriptDelay, slowLateness) in [(0.15, 0.0), (0.30, 0.0), (0.30, 0.10), (0.50, 0.0)] {
+            let h = CoreHarness()
+            defer { h.cleanup() }
+            let backend = FakeActivityBackend()
+            let activity = SessionActivityDriver(backend: backend)
+            var schedule: HostSessionPolicy.TickSchedule = .stopped
+            func updateTimer() {
+                let previous = schedule
+                let next = h.core.preferredTickSchedule(activityNeedsFastTick: activity.needsFastTick,
+                                                        activityNeedsSlowTick: activity.needsSlowTick)
+                guard next != previous else { return }
+                schedule = next
+                h.core.tickScheduleChanged(from: previous, to: next)
+            }
+            func syncAll() {
+                activity.sync(h.core.activityInput(noteVault: false), mayStart: true, now: h.clock.now)
+                updateTimer()
+            }
+            h.core.onChange = { [weak h] in
+                guard let h else { return }
+                if let status = h.store.readStatus().value { h.published.append(status) }
+                syncAll()
+            }
+            h.core.onScheduleChange = { updateTimer() }
+
+            h.transcriber.modelState = .ready
+            h.record(R)
+            syncAll()
+            h.writeIntent(.finish, R)
+            h.core.reconcile(.intentSignal)
+            h.completeTail()
+            TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.transcriber.pendingCount == 1 }, "not transcribing")
+            syncAll()
+
+            // Transcript lands inside the 0.5 s Live Activity hold window; hold keeps timer at 10 Hz.
+            h.published = []
+            let finishAt = h.clock.now
+            h.clock.now = finishAt + transcriptDelay
+            h.keepCaptureFresh()
+            h.transcriber.complete(.success("invented fast transcript"))
+            TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.core.current?.phase == .completed }, "not completed")
+            syncAll()
+
+            // Step through fast ticks until the hold expires and timer drops from fast to slow.
+            while case .fast = schedule {
+                h.clock.now += HostSessionPolicy.tickInterval
+                h.keepCaptureFresh()
+                h.core.tick()
+                syncAll()
+            }
+            TestSupport.expectEqual(schedule, .slowDefault)
+
+            // Two slow ticks (first one delayed by `slowLateness`).
+            h.clock.now += DictationProtocol.heartbeatInterval + slowLateness
+            h.keepCaptureFresh()
+            h.core.tick()
+            syncAll()
+            h.clock.now += DictationProtocol.heartbeatInterval
+            h.keepCaptureFresh()
+            h.core.tick()
+            syncAll()
+
+            TestSupport.expect(h.published.count >= 2, "too few heartbeats for delay \(transcriptDelay)")
+            for index in 1 ..< h.published.count {
+                let gap = h.published[index].heartbeatAt.timeIntervalSince(h.published[index - 1].heartbeatAt)
+                TestSupport.expect(gap <= 1.15,
+                                   "fast->slow gap stretched to \(gap) s (delay=\(transcriptDelay), lateness=\(slowLateness))")
+            }
         }
     }
 

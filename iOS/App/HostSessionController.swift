@@ -359,9 +359,10 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
             timerSchedule = .stopped
             return
         }
+        let previous = timerSchedule
         let next = core.preferredTickSchedule(activityNeedsFastTick: activity.needsFastTick,
                                               activityNeedsSlowTick: activity.needsSlowTick)
-        guard next != timerSchedule else { return }
+        guard next != previous else { return }
         timer?.invalidate()
         timer = nil
         timerSchedule = next
@@ -370,6 +371,7 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
                 self?.tick()
             }
         }
+        core.tickScheduleChanged(from: previous, to: next)
     }
 
     /// Only an active app may start an activity, one that is merely inactive is still on its way, unless a control's

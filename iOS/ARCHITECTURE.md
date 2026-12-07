@@ -795,9 +795,13 @@ drives it ([Host app](#host-app-app)).
   `minimumWaitDisplay`. Watchdog, idle expiry, polling and status cadence are
   evaluated on the tick. On the 10 Hz fast tick, half a tick (0.05 s) of slack
   absorbs jitter; on the 1 Hz slow tick, any elapsed time past 0.05 s publishes
-  on the tick (`HostSessionPolicy.tickSlack`), so neither timer jitter nor a
-  between-ticks status write stretches a 1 s heartbeat, and a backward clock
-  jump makes it due at once.
+  on the tick (`HostSessionPolicy.tickSlack`), and stepping down from a fast
+  tick to a slow tick (`HostSessionCore.tickScheduleChanged`) flushes a
+  heartbeat whenever waiting a full slow interval would exceed
+  `heartbeatInterval`, so neither timer jitter, a between-ticks status write,
+  nor a fast-to-slow timer transition (such as a Live Activity wait hold
+  ending) stretches a 1 s heartbeat, and a backward clock jump makes it due at
+  once.
 
 ### Device lock
 

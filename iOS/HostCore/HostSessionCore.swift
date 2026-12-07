@@ -194,6 +194,25 @@ final class HostSessionCore {
             activityNeedsSlowTick: activityNeedsSlowTick)
     }
 
+    /// Called by the controller whenever its timer changes cadence. When stepping down from a fast tick to a slow
+    /// tick, flushes a heartbeat if waiting a full slow interval from now would stretch past `heartbeatInterval`.
+    func tickScheduleChanged(from previous: HostSessionPolicy.TickSchedule, to next: HostSessionPolicy.TickSchedule) {
+        guard isLaunched,
+              case .fast = previous,
+              case .slow(let interval, let tolerance) = next else { return }
+        let now = environment.now()
+        lastTickAt = now
+        let live = session != .inactive || slot.isInProgress || note != nil
+        guard live else { return }
+        let slack = max(HostSessionPolicy.tickInterval / 2,
+                        min(interval + tolerance, DictationProtocol.heartbeatInterval - HostSessionPolicy.tickInterval / 2))
+        if HostSessionPolicy.isDue(last: lastStatusAt, interval: HostSessionPolicy.statusInterval(for: slot.current),
+                                   now: now, slack: slack) {
+            needsPublish = true
+            flush(now)
+        }
+    }
+
     // MARK: Inputs
 
     /// Run recovery, then the launch reconciliation. Call once, after UIKit has finished launching.

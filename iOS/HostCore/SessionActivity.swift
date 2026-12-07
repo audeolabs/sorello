@@ -188,7 +188,8 @@ final class SessionActivityDriver {
     /// True when the driver has an active beat (`noteSaved`) or a voice-note stale refresh that requires 1 Hz ticks.
     var needsSlowTick: Bool {
         guard let current = shown else { return false }
-        return noteEnd != nil || SessionActivityPolicy.needsStaleRefresh(current.content.state.phase)
+        return current.content.state.phase == .noteSaved
+            || SessionActivityPolicy.needsStaleRefresh(current.content.state.phase)
     }
 
     /// Hears that the activity the driver showed was removed by the user or the system (ARCHITECTURE.md, "Live
