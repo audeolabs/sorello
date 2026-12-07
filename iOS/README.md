@@ -72,7 +72,7 @@ instead of copying it again.
 | `SWIPE_BUNDLE_DIR` | empty | swipe typing bundle to embed in the keyboard (see [Swipe typing bundle](#swipe-typing-bundle)) |
 | `BUILD_DIR` | `build/$(PLATFORM)` | output directory |
 | `SWIFT_FLAGS` | empty | extra compiler flags, e.g. `-D SORELLO_SELFTEST` |
-| `SWIFT_JOBS` | the Mac's active cores | parallel compiler jobs for every build, type-check and test compile |
+| `SWIFT_JOBS` | the Mac's active cores | parallel compiler jobs for `-Onone` builds, the type-check and the test compile; code generation threads for optimized (whole-module) builds |
 | `BUILD_NUMBER` | empty | `CFBundleVersion` for all three bundles; empty keeps the template's `1` |
 | `CODESIGN_IDENTITY`, `TEAM_ID`, `APP_PROFILE`, `KEYBOARD_PROFILE`, `ACTIVITY_PROFILE` | `-` on the simulator | device signing |
 

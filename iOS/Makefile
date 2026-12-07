@@ -183,8 +183,8 @@ ACTIVITY_BINARY = $(OBJ_DIR)/SorelloActivity
 APP_ENTITLEMENTS = $(OBJ_DIR)/Sorello.xcent
 KEYBOARD_ENTITLEMENTS = $(OBJ_DIR)/SorelloKeyboard.xcent
 ACTIVITY_ENTITLEMENTS = $(OBJ_DIR)/SorelloActivity.xcent
-# Swift const values of the intents' sources, from each binary's compile, for its Metadata.appintents: one file per
-# source beside this name (`<name>-<source>.swiftconstvalues`).
+# Swift const values from each binary's compile, for its Metadata.appintents: file by file, one per intent source beside
+# this name (`<name>-<source>.swiftconstvalues`); whole-module, this name itself (const_values_files, below).
 APP_CONST_VALUES = $(OBJ_DIR)/appintents/Sorello.swiftconstvalues
 ACTIVITY_CONST_VALUES = $(OBJ_DIR)/appintents/SorelloActivity.swiftconstvalues
 APP_SIGNATURE = $(APP_BUNDLE)/_CodeSignature/CodeResources
@@ -227,7 +227,13 @@ SWIFTC = xcrun --sdk $(SDK) swiftc
 # given an output file map.)
 SWIFT_JOBS ?= $(shell sysctl -n hw.activecpu)
 SWIFT_PARALLEL_FLAGS = -j$(SWIFT_JOBS)
-SWIFT_COMMON_FLAGS = -swift-version 5 -parse-as-library -Xcc -DACCELERATE_NEW_LAPACK -target $(TARGET) -sdk "$(SDK_PATH)" $(SWIFT_PARALLEL_FLAGS) $(SWIFT_FLAGS)
+# An optimized build (-O: every build with SORELLO_MODEL_DIR, so every App Store build) compiles each executable as one
+# module, so the optimizer can inline and specialize generics across its files (KeyboardCore into the keyboard, HostCore
+# and NotesCore into the app), with code generation on SWIFT_JOBS threads. An -Onone build, the type-check and the host
+# tests compile file by file. Non-empty when whole-module.
+SWIFT_WHOLE_MODULE = $(filter -O -Osize -Ounchecked,$(SWIFT_OPTIMIZATION))
+SWIFT_BUILD_PARALLEL_FLAGS = $(if $(SWIFT_WHOLE_MODULE),-whole-module-optimization -num-threads $(SWIFT_JOBS),$(SWIFT_PARALLEL_FLAGS))
+SWIFT_COMMON_FLAGS = -swift-version 5 -parse-as-library -Xcc -DACCELERATE_NEW_LAPACK -target $(TARGET) -sdk "$(SDK_PATH)" $(SWIFT_BUILD_PARALLEL_FLAGS) $(SWIFT_FLAGS)
 KEYBOARD_SWIFT_FLAGS = -module-name SorelloKeyboard -application-extension
 KEYBOARD_LINK_FLAGS = -Xlinker -e -Xlinker _NSExtensionMain
 # A WidgetKit extension. As Xcode links every app extension, the entry point is _NSExtensionMain, which starts the
@@ -235,21 +241,24 @@ KEYBOARD_LINK_FLAGS = -Xlinker -e -Xlinker _NSExtensionMain
 ACTIVITY_SWIFT_FLAGS = -module-name SorelloActivity -application-extension
 ACTIVITY_LINK_FLAGS = $(KEYBOARD_LINK_FLAGS)
 
-# App Intents metadata, as Xcode makes it (ARCHITECTURE.md, "Build and targets"). The compile emits the intents'
-# sources' const values through an output file map naming only those files (the other outputs stay temporary), with
-# Xcode's protocol list; appintentsmetadataprocessor then writes the bundle's Metadata.appintents.
+# App Intents metadata, as Xcode makes it (ARCHITECTURE.md, "Build and targets"). The compile emits const values
+# through an output file map naming only them (the other outputs stay temporary), with Xcode's protocol list:
+# file by file, one file for each of the intents' sources; whole-module, one file for the module, the map's "" entry.
+# appintentsmetadataprocessor then writes the bundle's Metadata.appintents.
 APPINTENTS_PROTOCOLS = Config/AppIntentsConstProtocols.json
 TOOLCHAIN_DIR := $(abspath $(dir $(shell xcrun -f swiftc))/../..)
 # $(1): the const values name. Its output file map sits beside it.
 const_values_flags = -emit-const-values -output-file-map "$(1).map.json" \
 	-Xfrontend -const-gather-protocols-file -Xfrontend "$(abspath $(APPINTENTS_PROTOCOLS))"
-# $(1): the const values name; each source's file is `$(1)` without its extension, `-`, and the source's stem.
-const_values_files = $(foreach source,$(INTENT_SOURCES),$(basename $(1))-$(basename $(notdir $(source))).swiftconstvalues)
-write_const_values_map = mkdir -p "$(dir $(1))" && rm -f $(call const_values_files,$(1)) && \
+# $(1): the const values name. Whole-module, the file is `$(1)`; file by file, each source's is `$(1)` without its
+# extension, `-`, and the source's stem.
+const_values_files = $(if $(SWIFT_WHOLE_MODULE),$(1),$(foreach source,$(INTENT_SOURCES),$(basename $(1))-$(basename $(notdir $(source))).swiftconstvalues))
+write_const_values_map = mkdir -p "$(dir $(1))" && rm -f "$(1)" $(foreach source,$(INTENT_SOURCES),"$(basename $(1))-$(basename $(notdir $(source))).swiftconstvalues") && \
+	$(if $(SWIFT_WHOLE_MODULE),printf '{"": {"const-values": "%s"}}\n' "$(abspath $(1))", \
 	{ printf '{'; separator=; for source in $(INTENT_SOURCES); do \
 		printf '%s"%s": {"const-values": "%s-%s.swiftconstvalues"}' "$$separator" "$$source" \
 			"$(abspath $(basename $(1)))" "$$(basename "$$source" .swift)"; separator=', '; done; \
-	  printf '}\n'; } > "$(1).map.json"
+	  printf '}\n'; }) > "$(1).map.json"
 # $(1): module, $(2): bundle identifier, $(3): bundle directory, $(4): binary, $(5): const values name.
 appintents_metadata = list="$(5).lists" && printf '%s\n' $(INTENT_SOURCES) > "$$list.sources" && \
 	printf '%s\n' $(call const_values_files,$(5)) > "$$list.values" && rm -rf "$(3)/Metadata.appintents" && \
