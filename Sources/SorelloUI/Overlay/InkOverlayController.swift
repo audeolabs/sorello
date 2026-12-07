@@ -61,14 +61,25 @@ public final class InkOverlayController {
     /// How long a pin's ring lasts.
     public static let pulse: TimeInterval = 0.8
 
+    private enum TimerMode: Equatable {
+        case animating
+        case wake
+    }
+
     private var panel: NSPanel?
     private var view: InkView?
     /// On a touch screen, the window that takes the fingers.
     private var catcherPanel: NSPanel?
     private var catcher: TouchCatcher?
     private var timer: Timer?
+    private var timerMode: TimerMode?
     private var wasAnimating = false
     private let clock: () -> TimeInterval
+
+    /// Whether any redraw/animation timer is currently active (false when idle on a non-touch display).
+    var isTimerRunning: Bool { timer != nil }
+    /// The last dirty rectangle invalidated on the ink view, for verifying bounded invalidation in tests.
+    var lastInvalidatedRect: CGRect? { view?.lastInvalidatedRect }
 
     /// `clock` is the same as the scene's times.
     public init(clock: @escaping () -> TimeInterval) {
@@ -106,11 +117,7 @@ public final class InkOverlayController {
         panel.orderFrontRegardless()
         self.panel = panel
         self.view = view
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { _ in
-            MainActor.assumeIsolated { [weak self] in self?.tick() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        updateTimer(at: clock())
     }
 
     /// The window that draws the ink over `frame`: clear, never shared or recorded, on every Space, taking nothing, and
@@ -146,13 +153,15 @@ public final class InkOverlayController {
 
     public func update(_ scene: InkScene) {
         guard let view, view.scene != scene else { return }
+        let now = clock()
         view.scene = scene
-        view.needsDisplay = true
+        view.invalidateDirty(at: now)
+        updateTimer(at: now)
     }
 
     public func hide() {
-        timer?.invalidate()
-        timer = nil
+        stopTimer()
+        wasAnimating = false
         panel?.orderOut(nil)
         panel = nil
         view = nil
@@ -161,21 +170,73 @@ public final class InkOverlayController {
         catcher = nil
     }
 
-    /// Redraws while something fades or pulses, and once more as the last of it ends, so nothing is left half faded.
-    /// Keeps the catcher's hole where the pointer is.
-    private func tick() {
+    /// Redraws only dirty bounds while something fades or pulses, and once more as the last of it ends, then pauses
+    /// the 60 Hz timer when idle (on non-touch displays). Keeps the catcher's hole where the pointer is on touch screens.
+    func tick() {
         if let catcher, let catcherPanel {
             catcher.clear(around: catcherPanel.convertPoint(fromScreen: NSEvent.mouseLocation))
         }
         guard let view else { return }
-        let animating = view.isAnimating
-        if animating || wasAnimating { view.needsDisplay = true }
+        let now = clock()
+        let state = view.animationState(at: now)
+        let animating = state == .animating
+        if animating || wasAnimating || (state == .idle && view.needsFinalClear(at: now)) {
+            view.invalidateDirty(at: now)
+        }
         wasAnimating = animating
+        updateTimer(at: now)
+    }
+
+    private func updateTimer(at now: TimeInterval) {
+        guard let view else {
+            stopTimer()
+            return
+        }
+        let state = view.animationState(at: now)
+        if catcher != nil || state == .animating || wasAnimating {
+            guard timerMode != .animating else { return }
+            stopTimer()
+            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { _ in
+                MainActor.assumeIsolated { [weak self] in self?.tick() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+            timerMode = .animating
+            return
+        }
+        if case .wakeIn(let delay) = state {
+            stopTimer()
+            let timer = Timer(timeInterval: max(delay, 1.0 / 60), repeats: false) { _ in
+                MainActor.assumeIsolated { [weak self] in self?.tick() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+            timerMode = .wake
+            return
+        }
+        stopTimer()
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+        timerMode = nil
     }
 }
 
 private final class InkView: NSView {
+    enum AnimationState: Equatable {
+        case idle
+        case wakeIn(TimeInterval)
+        case animating
+    }
+
     var scene = InkScene()
+    private(set) var lastInvalidatedRect: CGRect?
+    private var lastDrawnBounds: CGRect = .null
+    func needsFinalClear(at now: TimeInterval) -> Bool {
+        !lastDrawnBounds.isNull && visibleBounds(at: now) != lastDrawnBounds
+    }
     private let clock: () -> TimeInterval
 
     init(frame: CGRect, clock: @escaping () -> TimeInterval) {
@@ -188,11 +249,65 @@ private final class InkView: NSView {
 
     override var isFlipped: Bool { true }
 
-    /// Whether something is fading or pulsing now.
-    var isAnimating: Bool {
-        let now = clock()
-        return scene.lines.contains { $0.endedAt.map { now - $0 < InkOverlayController.linger + InkOverlayController.fade } ?? false }
-            || scene.pins.contains { now - $0.droppedAt < InkOverlayController.pulse }
+    /// Whether anything is actively fading/pulsing now, waiting to start fading, or completely idle.
+    func animationState(at now: TimeInterval) -> AnimationState {
+        var earliestFadeStart: TimeInterval?
+        for line in scene.lines where line.points.count > 1 {
+            guard let ended = line.endedAt else { continue }
+            let fadeStart = ended + InkOverlayController.linger
+            let fadeEnd = fadeStart + InkOverlayController.fade
+            if now >= fadeStart && now < fadeEnd { return .animating }
+            if now < fadeStart {
+                earliestFadeStart = earliestFadeStart.map { min($0, fadeStart) } ?? fadeStart
+            }
+        }
+        for pin in scene.pins {
+            if now - pin.droppedAt < InkOverlayController.pulse { return .animating }
+        }
+        if let earliestFadeStart { return .wakeIn(earliestFadeStart - now) }
+        return .idle
+    }
+
+    /// Invalidates only the union of the previously drawn bounds and the currently visible bounds, avoiding full-
+    /// screen redraws on 5K displays.
+    func invalidateDirty(at now: TimeInterval) {
+        let current = visibleBounds(at: now)
+        let dirty = lastDrawnBounds.union(current).intersection(bounds)
+        lastDrawnBounds = current
+        guard !dirty.isNull, !dirty.isEmpty else { return }
+        lastInvalidatedRect = dirty
+        setNeedsDisplay(dirty)
+    }
+
+    private func visibleBounds(at now: TimeInterval) -> CGRect {
+        var rect = CGRect.null
+        for line in scene.lines where line.points.count > 1 {
+            if let ended = line.endedAt, now - ended >= InkOverlayController.linger + InkOverlayController.fade {
+                continue
+            }
+            rect = rect.union(Self.bounds(of: line))
+        }
+        for pin in scene.pins where now - pin.droppedAt < InkOverlayController.pulse {
+            rect = rect.union(Self.bounds(of: pin))
+        }
+        return rect
+    }
+
+    private static func bounds(of line: InkScene.Line) -> CGRect {
+        guard let first = line.points.first else { return .null }
+        var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+        for point in line.points.dropFirst() {
+            if point.x < minX { minX = point.x }
+            if point.x > maxX { maxX = point.x }
+            if point.y < minY { minY = point.y }
+            if point.y > maxY { maxY = point.y }
+        }
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY).insetBy(dx: -6, dy: -6)
+    }
+
+    private static func bounds(of pin: InkScene.Pin) -> CGRect {
+        // Covers the max 28 pt ring (lineWidth 3) and the bold 13 pt pin number label at (+10, -10 - height).
+        CGRect(x: pin.point.x - 32, y: pin.point.y - 36, width: 88, height: 68)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -204,7 +319,7 @@ private final class InkView: NSView {
                 let since = now - ended - InkOverlayController.linger
                 alpha = since <= 0 ? 1 : max(0, 1 - since / InkOverlayController.fade)
             }
-            guard alpha > 0 else { continue }
+            guard alpha > 0, Self.bounds(of: line).intersects(dirtyRect) else { continue }
             let path = NSBezierPath()
             path.lineWidth = 4
             path.lineCapStyle = .round
@@ -216,7 +331,7 @@ private final class InkView: NSView {
         }
         for pin in scene.pins {
             let progress = (now - pin.droppedAt) / InkOverlayController.pulse
-            guard progress < 1 else { continue }
+            guard progress < 1, Self.bounds(of: pin).intersects(dirtyRect) else { continue }
             let radius = 8 + 20 * progress
             let ring = NSBezierPath(ovalIn: CGRect(x: pin.point.x - radius, y: pin.point.y - radius,
                                                    width: 2 * radius, height: 2 * radius))
