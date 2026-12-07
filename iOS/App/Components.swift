@@ -376,7 +376,7 @@ struct RingMarkView: View {
 /// `accent` at the right (the recording dot). `live` false is the calm row, dimmed, while the microphone starts. With
 /// Reduce Motion the row stands still at each level.
 struct IslandWave: View {
-    var level: Float
+    var level: () -> Float
     var live: Bool
     var accent: Color
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -388,18 +388,25 @@ struct IslandWave: View {
                 TimelineView(.animation(minimumInterval: DotWave.frameInterval)) { timeline in
                     Canvas { context, size in
                         let now = timeline.date.timeIntervalSinceReferenceDate
-                        recorder.record(Double(level), at: now)
+                        recorder.record(Double(level()), at: now)
                         let dots = DotWave.dots(trace: recorder.trace, now: now, width: size.width, height: size.height)
                         draw(context, dots: dots, mark: DotWave.markDot(level: recorder.follower.value, width: size.width, height: size.height))
                     }
                 }
+            } else if live {
+                TimelineView(.periodic(from: .now, by: HostSessionPolicy.tickInterval)) { _ in
+                    Canvas { context, size in
+                        let held = Double(level())
+                        draw(context, dots: DotWave.dots(level: held, width: size.width, height: size.height),
+                             mark: DotWave.markDot(level: held, width: size.width, height: size.height))
+                    }
+                }
             } else {
                 Canvas { context, size in
-                    let held = live ? Double(level) : 0
-                    draw(context, dots: DotWave.dots(level: held, width: size.width, height: size.height),
-                         mark: DotWave.markDot(level: held, width: size.width, height: size.height))
+                    draw(context, dots: DotWave.dots(level: 0, width: size.width, height: size.height),
+                         mark: DotWave.markDot(level: 0, width: size.width, height: size.height))
                 }
-                .opacity(live ? 1 : 0.55)
+                .opacity(0.55)
             }
         }
         .accessibilityHidden(true)

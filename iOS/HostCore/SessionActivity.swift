@@ -63,6 +63,15 @@ protocol SessionActivityBackend: AnyObject {
     /// Hears that the activity this run started is gone other than by `end`: the user removed it, or the system
     /// ended it.
     var onRemoved: (@MainActor () -> Void)? { get set }
+    /// Hears that the user's Live Activities enablement switch changed (optional; default no-op).
+    var onEnablementChanged: (@MainActor () -> Void)? { get set }
+}
+
+extension SessionActivityBackend {
+    var onEnablementChanged: (@MainActor () -> Void)? {
+        get { nil }
+        set {}
+    }
 }
 
 /// Which state the activity shows for the host's state, and when that state goes stale. Pure.
@@ -168,14 +177,26 @@ final class SessionActivityDriver {
     /// When the activity the driver shows was started, nil while it shows none. ActivityKit's lifetime counts from
     /// here; a voice note's cap follows it (ARCHITECTURE.md, "Voice notes", Cap).
     private(set) var startedAt: Date?
+    /// True when the last `sync` held a wait transition for `minimumWaitDisplay`, so the controller keeps fast ticks
+    /// until the hold expires.
+    private(set) var needsFastTick = false
+
+    /// True when the driver has an active beat (`noteSaved`) or a voice-note stale refresh that requires 1 Hz ticks.
+    var needsSlowTick: Bool {
+        guard let current = shown else { return false }
+        return noteEnd != nil || SessionActivityPolicy.needsStaleRefresh(current.content.state.phase)
+    }
 
     /// Hears that the activity the driver showed was removed by the user or the system (ARCHITECTURE.md, "Live
     /// Activity", Removed).
     var onRemoved: (@MainActor () -> Void)?
+    /// Hears that the user's Live Activities enablement switch changed, so the controller can re-sync.
+    var onEnablementChanged: (@MainActor () -> Void)?
 
     init(backend: SessionActivityBackend) {
         self.backend = backend
         backend.onRemoved = { [weak self] in self?.activityRemoved() }
+        backend.onEnablementChanged = { [weak self] in self?.onEnablementChanged?() }
     }
 
     /// The activity is gone other than by the driver's own end: it shows none, until a sync that may start one
@@ -184,6 +205,7 @@ final class SessionActivityDriver {
         guard shown != nil else { return }
         shown = nil
         startedAt = nil
+        needsFastTick = false
         onRemoved?()
     }
 
@@ -203,23 +225,31 @@ final class SessionActivityDriver {
             backend.end()
             shown = nil
             startedAt = nil
+            needsFastTick = false
         }
-        guard let desired else { return }
+        guard let desired else {
+            needsFastTick = false
+            return
+        }
         if let current = shown {
             if current.content.state == desired {
+                needsFastTick = false
                 // A note's state is sent again before it goes stale (ARCHITECTURE.md, "Live Activity", Stale date).
                 guard SessionActivityPolicy.needsStaleRefresh(desired.phase),
                       HostSessionPolicy.isDue(last: current.at, interval: SessionActivityPolicy.noteStaleRefresh, now: now)
                 else { return }
             } else if SessionActivityPolicy.isWait(current.content.state.phase), !SessionActivityPolicy.isCapture(desired),
                       now < current.at + SessionActivityPolicy.minimumWaitDisplay {
+                needsFastTick = true
                 return   // held; a later tick applies it
             }
+            needsFastTick = false
             let content = SessionActivityContent(state: desired, staleDate: SessionActivityPolicy.staleDate(for: desired, now: now))
             backend.update(content, alert: alert(for: desired))
             shown = (input.sessionID, content, now)
             return
         }
+        needsFastTick = false
         // ActivityKit starts an activity only in the foreground or in a Live Activity intent. Switched off or
         // refused: nothing, and no prompt.
         guard mayStart, refusedSessionID != input.sessionID, backend.areActivitiesEnabled else { return }

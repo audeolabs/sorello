@@ -114,7 +114,8 @@ iOS/
 ```
 
 - `Shared/`, `HostCore/`, `ActivityCore/`, `KeyboardCore/` and `NotesCore/` import only Foundation, plus
-  CoreFoundation for Darwin notifications in `Shared/`, Accelerate for the
+  CoreFoundation for Darwin notifications and Synchronization for the
+  shared-memory level slot in `Shared/`, Accelerate for the
   tap and word models in `KeyboardCore/`, CryptoKit in `KeyboardCore/` (a
   digest) and `NotesCore/` (sealing), and two of Sorello's shared modules,
   which are Foundation-only too: `TextRules` in `Shared/` and `HostCore/`, and
@@ -264,6 +265,7 @@ each carries `schema: Int` (currently `1`).
 | `intent.json` | keyboard | host | `KeyboardIntent`: the latest dictation request | class A, `.complete` |
 | `presence.json` | keyboard | host | `KeyboardPresence`: a visible keyboard with Full Access | class C, `.completeUntilFirstUserAuthentication` |
 | `status.json` | host | keyboard | `HostStatus`: run, session, capture, model, dictation and voice note state | class C |
+| `level.shm` | host | keyboard | 64-byte `mmap` seqlock (`SharedLevelSlot`): live 10 Hz recording level, run/request IDs and timestamp (content-free) | class C |
 | `result-<UUID>.json` | host | keyboard | `DictationResult`: one finished transcript | class A |
 | `added-word.json` | keyboard | host | `AddedWord`: a word the user tapped "Add to dictionary" for | class A |
 | `keyboard-dictation.json` | keyboard (experiment builds) | host, keyboard | `KeyboardDictationRecord`: the last in-keyboard dictation's steps, content-free ([In-keyboard dictation](#in-keyboard-dictation-experiment)) | class C |
@@ -310,6 +312,22 @@ each carries `schema: Int` (currently `1`).
   writer that died before renaming may have left a transcript in one. It
   leaves the keyboard's `.staging-kd-` files, which hold no content and may
   belong to a keyboard writing at that moment; the age sweep removes them.
+- **Live level slot (`level.shm`).** While recording a keyboard dictation,
+  the host publishes 10 Hz audio levels into `level.shm` (`SharedLevelWriter`)
+  rather than rewriting `status.json` or posting `.status`. The file is
+  64 bytes (8 × `Atomic<UInt64>`): magic `"SRLV"` + version 1, an atomic
+  seqlock sequence (odd while writing, even when stable), `hostRunID`,
+  `requestID`, timestamp (`timeIntervalSinceReferenceDate` bits), and clamped
+  `Float` level with an active flag. On first write, the host stages 64 zero
+  bytes with class C protection via `AtomicRecordFiles`, excludes it from
+  backup, and maps it `PROT_READ | PROT_WRITE, MAP_SHARED` (`O_NOFOLLOW`).
+  The keyboard (`SharedLevelReader`) opens it `O_RDONLY | O_NOFOLLOW` and maps
+  `PROT_READ, MAP_SHARED` without ever creating files or directories, reads
+  lock-free seqlock snapshots with zero syscalls in steady state, and remaps
+  if the inode changes and `hostRunID` differs. Clearing writes an inactive
+  sample without creating a missing file. The slot carries no audio or text;
+  `status.json` keeps `level` and `schema` 1 unchanged for transitions,
+  heartbeats and fallback.
 - Darwin notification names are `"\(appGroupID).intent"`, `.presence` (never
   posted), `.status`, `.result` and `.addedWord`, each posted after the
   matching write.
@@ -320,9 +338,11 @@ each carries `schema: Int` (currently `1`).
 `incompatible` or `unreadable`.
 
 - `absent`: the file does not exist.
-- `incompatible`: the record has an unknown `schema`. The schema is checked
-  before the rest is decoded. The keyboard shows "Update Sorello"; the host
-  ignores the record.
+- `incompatible`: the record has an unknown `schema`. `read` decodes the
+  record in one pass and checks `schema == DictationProtocol.schema`, probing
+  `schema` separately only when decoding fails so unknown schemas still
+  report `incompatible` without double decoding on the normal path. The
+  keyboard shows "Update Sorello"; the host ignores the record.
 - `unreadable`: corrupt JSON, a file protected because the device is locked,
   an I/O error, or a result file whose `requestID` differs from its name.
   Callers treat it as absent, never crash and never log content.
@@ -498,7 +518,7 @@ While visible, and only with Full Access, the keyboard rewrites
 
 ### Keyboard presentation (Shared/KeyboardPresenter.swift; pure, tested)
 
-`KeyboardPresenter.mode(access:status:intent:now:)`, with `KeyboardAccess` one
+`KeyboardPresenter.mode(access:status:intent:liveLevel:now:)`, with `KeyboardAccess` one
 of `fullAccess`, `noFullAccess` or `containerUnavailable`. The modes, in order:
 
 1. `needsFullAccess`: access is `noFullAccess`. The keys keep working;
@@ -509,7 +529,9 @@ of `fullAccess`, `noFullAccess` or `containerUnavailable`. The modes, in order:
 4. The host is **alive** when the status is a `.value`, `session == .active`,
    and the heartbeat is fresh within `livenessTimeout`.
 5. If the host is alive and `status.dictation` is the latest intent's request
-   R: starting → `starting`; recording → `recording(level:startedAt:)`;
+   R: starting → `starting`; recording → `recording(level:startedAt:)` (using
+   `liveLevel.level` when `liveLevel` matches `status.hostRunID` and R and is
+   fresh within `livenessTimeout`, else `status.level`);
    transcribing → `waitingForModel` while `status.model` is `preparing` or
    `notPrepared` (the recording waits for the model), otherwise
    `transcribing`. The intent, not the keyboard instance, names the request,
@@ -597,11 +619,12 @@ invalidated requests and the consumed requests.
   `completed`. The keyboard checks for results on appearance and whenever a
   result may have arrived, whether or not a session is live.
 - **Reads** (`KeyboardResultInbox`, Shared/KeyboardResultInbox.swift; pure,
-  tested). Reading purges expired results, then lists and decodes every
-  result file. The keyboard reads only when a read is due, and otherwise
-  decides from the results it read last, so the status passes that drive the
-  level meter (about 10 Hz while recording) never touch the result files. A
-  read is due:
+  tested). Reading sweeps expired staging files, purges expired results and
+  `added-word.json`, and decodes every surviving result file in a single
+  directory scan (`SharedDictationStore.readAndPurgeResults`). The keyboard
+  reads only when a read is due, and otherwise decides from the results it
+  read last, so status passes and 10 Hz `level.shm` reads never touch the
+  result files. A read is due:
   - on the first pass after appearing (no notification is observed while
     hidden);
   - after a `.result` notification (deliveries coalesce, so a read lists every
@@ -743,16 +766,27 @@ drives it ([Host app](#host-app-app)).
   transcribed with what arrived, and a voice note is saved with what arrived
   ([Voice notes](#voice-notes), Ending). Capture stops, the sample buffer is
   emptied, and expired results are purged.
-- **Status cadence.** The core writes `status.json` after every change, and
-  while a session is live, the app is in front, or a dictation is in progress
-  it rewrites it every `heartbeatInterval` (1 s), or about every 0.1 s while
-  a dictation is starting or recording (the level meter). A failed write is
-  retried by the next heartbeat. Each successful write posts `.status`.
-- **Timer.** The controller ticks the core every 0.1 s
-  (`HostSessionPolicy.tickInterval`). Watchdog, idle expiry, polling and
-  status cadence are evaluated on the tick. A periodic action is due half a
-  tick early, so jitter cannot stretch a 1 s heartbeat, and a backward clock
-  jump makes it due at once.
+- **Status cadence.** The core writes `status.json` after every state or phase
+  change, and while a session is live or a dictation is in progress it rewrites
+  it every `heartbeatInterval` (1 s). High-frequency (10 Hz) recording levels
+  go to `level.shm` instead of rewriting `status.json` or posting `.status`.
+  When `session == .inactive` and no dictation or voice note is in progress,
+  the foreground app does not rewrite `status.json` or poll expired results
+  and `added-word.json` every second; it purges expired results and claims
+  `added-word.json` at launch, on foreground arrival, on live heartbeats, on
+  `.addedWord`, and at session end. A failed status write is retried by the
+  next heartbeat. Each successful status write posts `.status`.
+- **Timer.** The controller adjusts its main loop timer dynamically
+  (`HostSessionPolicy.tickSchedule`): stopped when the session is inactive and
+  no dictation, voice note, held added word or Live Activity wait is active;
+  1 Hz (with 0.1 s tolerance) during an idle active session or a note's
+  post-save beat; and 10 Hz (`HostSessionPolicy.tickInterval`, 0.01 s
+  tolerance) only while a session is starting, capture is recovering, a
+  dictation or voice note is starting/recording/closing, or the Live Activity
+  is holding `minimumWaitDisplay`. Watchdog, idle expiry, polling and status
+  cadence are evaluated on the tick. A periodic action is due half a fast tick
+  early, so jitter cannot stretch a 1 s heartbeat, and a backward clock jump
+  makes it due at once.
 
 ### Device lock
 
@@ -792,8 +826,7 @@ drives it ([Host app](#host-app-app)).
 The core reconciles:
 
 - on every `.intent` notification;
-- every 0.5 s while a session is not inactive or the app is in the
-  foreground;
+- every 0.5 s while a session is not inactive or a dictation is in progress;
 - at launch, on a URL open, and when the app arrives in the foreground or
   becomes active.
 
@@ -871,7 +904,10 @@ Applying the reconciler's actions:
     foreground moment fresh within `keyboardPresenceTimeout`: cancelled
     `.keyboardDismissed`. Counting the last foreground moment means a long
     bounce is not cancelled before the keyboard rewrites its presence after
-    the swipe back.
+    the swipe back. To avoid redundant disk reads at 10 Hz, `presence.json` is
+    read only while in the background at most once per
+    `keyboardPresenceInterval` (1 s), with a fresh re-read immediately before
+    cancelling `.keyboardDismissed`.
 - **Maximum duration.** A recording is finished when the buffer reaches the
   cap or when `maxDictationDuration` has passed since it started (fail
   closed on a backward clock jump).
@@ -1233,7 +1269,8 @@ word's strength from that dictation's audio before it saves it.
     releases only its own dictation's
     (`SpeechEngine.releaseCorrection(correctionID)`), never a newer one's.
   - **Claim.** The host takes `added-word.json` on `.addedWord`, on every
-    heartbeat while it runs, at launch and when it comes to the foreground.
+    heartbeat while a session or dictation is live (or a claimed copy is held
+    waiting for unlock), at launch and when it comes to the foreground.
     Taking it is one step: rename the file to a private staging name (only
     one rename of a name succeeds), then read and judge that private copy,
     so what is decided, purged or kept is always the version that was
@@ -1361,8 +1398,10 @@ Notes).
   Crockford base32 symbols in eight groups of four. Making one (unlocked)
   wraps the secret under a key HKDF-SHA256 derives from the code and a
   random salt, ChaChaPoly-sealed, in one file, and replaces any earlier
-  code, which stops working. Entering it reads letters in either case and
-  ignores spaces and dashes, and reads O as 0 and I and L as 1. In
+  code, which stops working. `hasRecoveryCode` checks for that file's
+  presence via metadata (`stat`) without reading its bytes. Entering it reads
+  letters in either case and ignores spaces and dashes, and reads O as 0 and
+  I and L as 1. In
   `secretMissing`, a code that opens the file, and whose secret matches the
   stored public key, puts the secret back in the key store and leaves the
   vault unlocked. A wrong or malformed code changes nothing.
@@ -1388,9 +1427,13 @@ Notes).
   the reader takes them from where the record lies in the notes directory,
   so a record moved to another note, run or sequence, or read as another
   kind, does not open.
-- Sealing needs only the public key. Opening needs the private key. A start
-  or a segment that does not open is skipped as if absent; a body that does
-  not open leaves its note unreadable ([Runs](#runs-noterecorder-notemerge)).
+- Sealing needs only the public key. Opening needs the private key. Opening
+  parses records via zero-copy `Data` subrange slices and caches the
+  HPKE-derived content key by `encapsulatedKey` within an unlocked vault so
+  each recording run requires one X25519 decapsulation rather than one per
+  segment. A start or a segment that does not open is skipped as if absent; a
+  body that does not open leaves its note unreadable
+  ([Runs](#runs-noterecorder-notemerge)).
 
 ### Storage (NoteStorage)
 
@@ -1457,9 +1500,12 @@ Notes).
 
 ### Library and search (NoteVault, NoteSearch)
 
-- Unlocked, the vault holds every note's body in memory. `notes()` lists
-  them newest first: by modified date, then created date (a note's modified
-  date includes its pending runs' starts). `note(_:)` reads one.
+- Unlocked, the vault holds every note's body in memory, tracks which notes
+  have pending or recording runs so clean notes skip run-directory scans, and
+  caches immutable decrypted run starts and segments by `(runID, sequence)`
+  until the run is merged or deleted (and drops all caches on lock).
+  `notes()` lists them newest first: by modified date, then created date (a
+  note's modified date includes its pending runs' starts). `note(_:)` reads one.
   `replaceText(of:with:)` replaces a note's text (its pending runs count as
   replaced) and sets its modified date; it is refused while the note
   records. `deleteNote(_:)` deletes a note, also refused while it records.
@@ -1473,8 +1519,9 @@ Notes).
 - Search is a linear scan over the notes' texts (`NoteSearch`, pure).
   `searchIndex()` lists the notes once and folds each text once
   (`NoteSearch.Index`); a search field then searches that index at every
-  keystroke, which only compares, and takes a new index when the notes
-  change. The query is split at whitespace into terms; every term must match
+  keystroke, which only compares, and updates the index incrementally via
+  `upsert(_:)` (reusing folded word tables when a note's text is unchanged)
+  and `remove(_:)` when individual notes change. The query is split at whitespace into terms; every term must match
   the start of a word, folded for case, diacritics and width (so "strasse"
   matches "Straße"). A word starts at a character after whitespace or at
   the text's start, and at a letter or digit after a character that is
@@ -1493,20 +1540,23 @@ Notes).
   transcriber, and the voice notes' `NoteRecorder` and the Notes screens'
   `NoteVault` (with `KeychainNoteKeyStore`) over one `NoteStorage`, which
   knows which runs record in this process (neither when the notes directory
-  is out of reach); runs the 0.1 s timer; observes
-  `.intent`; forwards URL opens, `willEnterForeground`, `didBecomeActive`,
-  `didEnterBackground`, the protected-data notifications and memory warnings;
-  turns on UIKit's battery monitoring at launch and gives the core the power
-  state from it (charging or full is connected, unplugged is battery, anything
-  else unknown); tells the core when the session's Live Activity started after
-  every sync; holds `noteRunFormatter`, the `NoteRunFormatter` for `NoteVault`
+  is out of reach); runs the adaptive main-loop timer
+  ([Session](#session), Timer); observes `.intent`; forwards URL opens,
+  `willEnterForeground`, `didBecomeActive`, `didEnterBackground`, the
+  protected-data notifications and memory warnings; turns on UIKit's battery
+  monitoring at launch and gives the core the power state from it (charging or
+  full is connected, unplugged is battery, anything else unknown); tells the
+  core when the session's Live Activity started after every sync; holds
+  `noteRunFormatter`, the `NoteRunFormatter` for `NoteVault`
   ([Voice notes](#voice-notes), Formatting); and mirrors the core's state,
-  the voice note's included, into SwiftUI. It decides when the bounce screen shows and plays the
-  bounce screen's recording haptic, and it drives the session's Live Activity
-  ([Live Activity](#live-activity-activity-activitycore)), with whether a
-  vault exists (`noteVaultExists`, which `refreshNoteVault` reads again). It
-  performs the session control's intent and, through `VoiceNoteIntentFlow`,
-  the voice note's three ([Voice Note control](#voice-note-control-activity-hostcore)).
+  the voice note's included, into SwiftUI. Live audio `level` is read on
+  demand by `IslandWave`'s `Canvas` rather than `@Published`, so 10 Hz level
+  changes do not invalidate parent SwiftUI views. It decides when the bounce
+  screen shows and plays the bounce screen's recording haptic, and it drives
+  the session's Live Activity ([Live Activity](#live-activity-activity-activitycore)),
+  with whether a vault exists (`noteVaultExists`, which `refreshNoteVault`
+  reads again). It performs the session control's intent and, through
+  `VoiceNoteIntentFlow`, the voice note's three ([Voice Note control](#voice-note-control-activity-hostcore)).
 - **`NotesLibrary`** (HostCore, `@MainActor`, tested) holds what the Notes
   screens show, between the vault and the session core, which it reaches
   through `NoteRecordingHost` (`HostSessionCore`'s Record, Stop, its note's
@@ -1517,34 +1567,45 @@ Notes).
     locking, Lock now) saves the draft, locks the vault and drops all of
     them, the search query and a recovery code on screen with them, and
     keeps only which note is open, so an unlock shows it again with what was
-    recorded meanwhile; with no secret or no vault the note closes. A recording goes on through all of it. The unlock
-    runs off the main thread; a lock after it is asked for wins, even one
-    before the authentication begins. A recovery code typed and not used is
-    cleared when the app leaves the screen. The vault's state is read again
-    when the app becomes active, so a passcode set meanwhile counts.
-  - It takes one `searchIndex()` per listing: at unlock and when the notes
-    change (a note starts, a piece is written, a note ends, an edit is
-    saved, a note is pinned or deleted), never per keystroke. The query
-    searches that index at every keystroke; with no query it lists the
-    index's `listing`, pinned notes first.
+    recorded meanwhile; with no secret or no vault the note closes. A
+    recording goes on through all of it. Unlock, initial search-index
+    building, recovery-code restore and erase run off the main thread; a lock
+    after unlock or restore is asked for wins, even one before authentication
+    begins. A recovery code typed and not used is cleared when the app leaves
+    the screen. The vault's state is read again when the app becomes active,
+    so a passcode set meanwhile counts; while the vault stays unlocked,
+    `refreshState()` updates metadata without rebuilding the search index.
+  - It builds a full `searchIndex()` at unlock and restore, then updates it
+    incrementally via `upsert(_:)` and `remove(_:)` when individual notes
+    change (a note starts, a piece is written, a note ends, an edit is saved,
+    a note is pinned or deleted), never per keystroke and never on `open`,
+    `close`, or an already-unlocked `refreshState()`. The query searches that
+    index at every keystroke; with no query it lists the index's `listing`,
+    pinned notes first.
   - The open note records while it is the core's note. Only then, with the
     vault unlocked, is the core's `onNoteProvisional` set, and the tail kept
-    until the next report; each piece written re-reads the note from the
-    vault. When a note ends with the vault unlocked, `mergePendingRuns()`
-    runs at once. An open note that is gone (deleted, erased, or a new one
-    that ended without words) closes. A note that ends other than by the
-    user's stop says why on its screen when it is open, and on Notes
-    otherwise, or once its screen closes because the note is gone.
-  - The draft is saved (`replaceText`) at most `draftSaveDelay` (0.75 s)
-    after an edit, and at once on leaving the note, before Resume and before
-    a lock. Leaving the note or opening another waits for that save: a draft
-    that cannot be saved stays open, with its sentence. Resume saves it,
-    then starts a run at the cursor's UTF-16 offset
-    (the end of a selection, and the note's end with no cursor). Record
-    starts a new note and, unlocked, opens it. Delete, of the open note or
-    of a row, is refused while the note records or is the core's note, as is
-    a pin ([Library and search](#library-and-search-notevault-notesearch),
-    Pin); deleting the open note closes it.
+    until the next report; each piece written re-reads that one note once
+    from the vault, and `NoteLiveText.Split` caches the formatted
+    `(before, after)` across provisional tail updates until `openNote`
+    changes. When a note ends with the vault unlocked, `mergePendingRuns()`
+    runs off the main thread and updates that note on completion. An open note
+    that is gone (deleted, erased, or a new one that ended without words)
+    closes. A note that ends other than by the user's stop says why on its
+    screen when it is open, and on Notes otherwise, or once its screen closes
+    because the note is gone.
+  - The draft is saved (`replaceText`) off the main thread at most
+    `draftSaveDelay` (0.75 s) after an edit (serialized against synchronous
+    saves, pins, deletes and locks via a write gate so stale autosaves never
+    overwrite newer edits or deleted/locked notes), and synchronously on
+    leaving the note, before Resume and before a lock. Leaving the note or
+    opening another waits for that save: a draft that cannot be saved stays
+    open, with its sentence. Resume saves it, then starts a run at the
+    cursor's UTF-16 offset (the end of a selection, and the note's end with
+    no cursor). Record starts a new note and, unlocked, opens it. Delete, of
+    the open note or of a row, is refused while the note records or is the
+    core's note, as is a pin
+    ([Library and search](#library-and-search-notevault-notesearch), Pin);
+    deleting the open note closes it.
   - **Unlock on entry.** Each time the Notes screen is entered from Home it
     shows itself with a new entry token, and with the same token every time
     it shows again until the user goes back to Home (back from a note or
@@ -1694,7 +1755,8 @@ Notes).
   - Motion is quick (short springs); with Reduce Motion every change is a
     cross-fade or instant, and nothing loops.
   - Diagnostics: the trackpad sensitivity and acceleration sliders, the
-    keyboard's measured touch rate, the compute units in use (read-only),
+    keyboard's measured touch rate, the compute units in use (read-only;
+    `MLModel.availableComputeDevices` is cached once),
     "Release model now", the last preparation, the last voice note's
     content-free measurements ([Voice notes](#voice-notes), Diagnostics), and
     the last dictations' content-free measurements (audio seconds, wait and
@@ -1758,9 +1820,16 @@ app. Its only buttons start and stop a voice note (Buttons, below).
   backend). `SessionActivityPolicy` maps the host state to a phase and a stale
   date; `SessionActivityDriver` starts, updates and ends the activity through
   `SessionActivityBackend`, which `LiveActivityBackend` (App) implements with
-  ActivityKit and nothing else. The controller calls `sync` after every status
-  change and on every tick, with the voice note's status, the reason the last
-  note ended (`NoteMeasurement.ending`) and whether a vault exists.
+  ActivityKit and nothing else. `LiveActivityBackend` caches
+  `ActivityAuthorizationInfo().areActivitiesEnabled` and observes
+  `activityEnablementUpdates` asynchronously rather than making synchronous
+  ActivityKit XPC queries on every tick, and notifies the controller when
+  enablement changes. The controller calls `sync` after every status change
+  and on every tick, with the voice note's status, the reason the last note
+  ended (`NoteMeasurement.ending`) and whether a vault exists; the driver
+  reports `needsFastTick` (during `minimumWaitDisplay`) and `needsSlowTick`
+  (during `noteSaved` or note stale refreshes) so the controller's adaptive
+  timer stays awake only when needed.
   - **Launch.** Every activity an earlier run left is ended at once, before a
     session can start.
   - **Start.** Only with the app active (ActivityKit's rule) or while the
@@ -2061,8 +2130,10 @@ Lock Screen.
 - **`KeyboardDictationClient`** runs the keyboard's side of the protocol while
   visible:
   - With Full Access it polls the status and the intent every 0.2 s, observes
-    `.status` and `.result`, and writes presence every
-    `keyboardPresenceInterval`. It reads the result files only when
+    `.status` and `.result`, writes presence every `keyboardPresenceInterval`,
+    and while displaying a host recording runs a 0.1 s level timer that reads
+    only `level.shm` via `SharedLevelReader` (unmapped when the keyboard
+    hides) without touching `status.json`. It reads the result files only when
     `KeyboardResultInbox` says a read is due
     ([Results](#results-sharedkeyboardresultsswift-textinsertionformatterswift-pure-tested)).
     Without Full Access it neither polls nor writes.
@@ -4918,7 +4989,9 @@ app reads only the count. The models are fixed.
 2. A dictation's transcript exists on disk only as one `result-R.json` (or,
    for the moment between write and rename, its staging file) in the App
    Group's `Library/Caches`, excluded from backup, and is deleted on claim,
-   on expiry by either process, or on a run change. Notes are the one
+   on expiry by either process, or on a run change. `level.shm` in the same
+   directory is excluded from backup and content-free (sequence, run/request
+   IDs, timestamp and clamped level only; never audio or text). Notes are the one
    history: their text is on disk only sealed, in the app's own container,
    and opens only with the vault secret, which lives in a this-device-only
    Keychain item that only the user's authentication or the recovery code

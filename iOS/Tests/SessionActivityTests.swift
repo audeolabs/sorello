@@ -24,6 +24,7 @@ enum SessionActivityTests {
              isolated(testARemovedActivityIsReportedAndShownAgainOnlyWhenItMayStart)),
             ("reduceMotionChangesOnlyOpacity", testReduceMotionChangesOnlyOpacity),
             ("countdownSpeaksTheBarsWords", testCountdownSpeaksTheBarsWords),
+            ("tickHintsReflectWaitHoldAndEnablementCallback", isolated(testTickHintsReflectWaitHoldAndEnablementCallback)),
         ]
     }
 
@@ -434,6 +435,28 @@ enum SessionActivityTests {
         _ = TestSupport.waitUntil(timeout: 2) { answer != nil }
         return answer
     }
+
+    @MainActor
+    private static func testTickHintsReflectWaitHoldAndEnablementCallback() {
+        let backend = FakeActivityBackend()
+        let driver = SessionActivityDriver(backend: backend)
+        var enablementChanges = 0
+        driver.onEnablementChanged = { enablementChanges += 1 }
+        backend.onEnablementChanged?()
+        TestSupport.expectEqual(enablementChanges, 1)
+
+        TestSupport.expect(!driver.needsFastTick, "idle driver asked for fast tick")
+        TestSupport.expect(!driver.needsSlowTick, "idle driver asked for slow tick")
+        driver.sync(input(dictation: Fixture.dictation(.recording)), mayStart: true, now: now)
+        driver.sync(input(dictation: Fixture.dictation(.transcribing)), mayStart: false, now: now + 1)
+        // Result arrives within the hold window: driver requests fast ticks until the hold expires.
+        let done = input(expiresAt: now + 301, dictation: Fixture.dictation(.completed))
+        driver.sync(done, mayStart: false, now: now + 1.05)
+        TestSupport.expect(driver.needsFastTick, "driver did not request fast tick during wait hold")
+        let hold = SessionActivityPolicy.minimumWaitDisplay
+        driver.sync(done, mayStart: false, now: now + 1 + hold)
+        TestSupport.expect(!driver.needsFastTick, "driver still requested fast tick after hold ended")
+    }
 }
 
 /// ActivityKit, faked: every call in order, and the alerts its updates carried.
@@ -472,6 +495,7 @@ final class FakeActivityBackend: SessionActivityBackend {
     private var exists = false
 
     var onRemoved: (@MainActor () -> Void)?
+    var onEnablementChanged: (@MainActor () -> Void)?
 
     var areActivitiesEnabled: Bool { enabled }
 

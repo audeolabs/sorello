@@ -22,7 +22,7 @@ struct DiagnosticsView: View {
                 LabeledContent("Model", value: modelText)
                 LabeledContent("Compute units", value: transcriber.activeUnits?.label ?? "Not loaded")
                     .accessibilityIdentifier("diagnostics.computeUnits")
-                LabeledContent("Available devices", value: availableDevices)
+                LabeledContent("Available devices", value: Self.availableDevices)
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
                     LabeledContent("Memory footprint", value: footprintText(ProcessMemory.footprint()))
                 }
@@ -94,7 +94,7 @@ struct DiagnosticsView: View {
         }
     }
 
-    private var availableDevices: String {
+    private static let availableDevices: String = {
         let names = MLModel.availableComputeDevices.map { device -> String in
             switch device {
             case .cpu: return "CPU"
@@ -104,7 +104,7 @@ struct DiagnosticsView: View {
             }
         }
         return names.isEmpty ? "—" : names.joined(separator: ", ")
-    }
+    }()
 }
 
 /// The keyboard's trackpad-mode multipliers (App Group settings, read when a gesture starts), for
