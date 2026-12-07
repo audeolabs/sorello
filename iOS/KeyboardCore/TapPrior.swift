@@ -194,18 +194,46 @@ struct TapPrior {
         self.field = field
     }
 
+    /// Normalized context encoded as symbol ids, so `logProbs(for:)` runs alone and `surprise(for:)` is
+    /// computed lazily from the same ids only when an off-centre tap clears the margin.
+    struct PreparedContext: Equatable, Sendable {
+        fileprivate let ids: [Int]
+    }
+
+    /// Normalizes and encodes `text` once for lazy `logProbs(for:)` and `surprise(for:)` evaluation.
+    static func prepare(context text: String) -> PreparedContext {
+        PreparedContext(ids: encodeNormalized(normalizeContext(text)))
+    }
+
+    /// Log probabilities over `output` (a–z, space) of the character after `prepared`, without running the
+    /// surprise window.
+    mutating func logProbs(for prepared: PreparedContext) -> [Double] {
+        logProbs(ids: prepared.ids, prefixes: [prepared.ids.count])[0]
+    }
+
+    /// The recent surprise of `prepared`: the mean, over the normalized context's last `surpriseWindow`
+    /// letters and spaces, of −log2 P(that character | the context before it); 0 when there are none.
+    mutating func surprise(for prepared: PreparedContext) -> Double {
+        let ids = prepared.ids
+        let taps = ids.indices.filter { ids[$0] <= Self.output.count }.suffix(surpriseWindow)
+        guard !taps.isEmpty else { return 0 }
+        let rows = logProbs(ids: ids, prefixes: Array(taps))
+        var bits = 0.0
+        for (row, index) in zip(rows, taps) { bits += -row[ids[index] - 1] / log(2.0) }
+        return bits / Double(taps.count)
+    }
+
     /// Log probabilities over `output` (a–z, space) of the character after `context`, the raw text before
     /// the cursor.
     mutating func logProbs(context: String) -> [Double] {
-        prediction(context: context).logProbs
+        logProbs(for: Self.prepare(context: context))
     }
 
     /// `logProbs(context:)` and the recent surprise, from one normalization and one batch of runs. The surprise is
     /// the mean, over the normalized context's last `surpriseWindow` letters and spaces, of
     /// −log2 P(that character | the context before it); 0 when there are none.
     mutating func prediction(context text: String) -> (logProbs: [Double], surprise: Double) {
-        let context = Self.normalizeContext(text)
-        let ids = context.unicodeScalars.map { scalar in Self.symbols.firstIndex(of: scalar).map { $0 + 1 } ?? 31 }
+        let ids = Self.encodeNormalized(Self.normalizeContext(text))
         let taps = ids.indices.filter { ids[$0] <= Self.output.count }.suffix(surpriseWindow)
         let rows = logProbs(ids: ids, prefixes: [ids.count] + taps)
         guard !taps.isEmpty else { return (rows[0], 0) }
@@ -292,12 +320,83 @@ struct TapPrior {
 
     // MARK: Normalization
 
+    /// 128-byte lookup table mapping each normalized ASCII byte to its 1-based symbol id in `symbols` (default 31 `#`).
+    private static let symbolIDTable: [UInt8] = {
+        var table = [UInt8](repeating: 31, count: 128)
+        for (index, scalar) in symbols.enumerated() where scalar.value < 128 {
+            table[Int(scalar.value)] = UInt8(index + 1)
+        }
+        return table
+    }()
+
+    /// 128-byte lookup table mapping each raw ASCII byte (0...127) to its normalized ASCII byte, matching
+    /// `normalizeContext`'s Unicode path bit-for-bit without Foundation NFKD.
+    private static let asciiNormalizedTable: [UInt8] = {
+        var table = [UInt8](repeating: UInt8(ascii: "#"), count: 128)
+        for byte in 0 ..< 128 {
+            let scalar = Unicode.Scalar(byte)!
+            let lower: Unicode.Scalar = (0x41 ... 0x5A).contains(byte) ? Unicode.Scalar(byte + 32)! : scalar
+            table[byte] = UInt8(symbol(lower).value)
+        }
+        return table
+    }()
+
+    private static func encodeNormalized(_ context: String) -> [Int] {
+        var ids: [Int] = []
+        ids.reserveCapacity(context.utf8.count)
+        for byte in context.utf8 {
+            ids.append(byte < 128 ? Int(symbolIDTable[Int(byte)]) : 31)
+        }
+        return ids
+    }
+
     /// What the prior sees, from the text before the cursor (`normalize_context`): only the current line
     /// (after the last line break); accents dropped (NFKD, combining marks removed), lowercased, curly
     /// apostrophes and backticks as "'"; a–z, space and "'" kept, digits as "0", `. ! ?` as ".", anything
     /// else as "#"; whitespace runs as one space, leading whitespace dropped, trailing whitespace kept as
     /// one space.
     static func normalizeContext(_ text: String) -> String {
+        if let ascii = normalizeASCIIFastPath(text) { return ascii }
+        return normalizeContextUnicode(text)
+    }
+
+    /// Fast path when the current line (everything after the last `\n` or `\r`) is pure ASCII: skips Foundation's
+    /// NFKD decomposition and intermediate `String`/`UnicodeScalarView` allocations. Returns nil if any non-ASCII
+    /// byte appears on the current line (including Unicode line breaks U+0085, U+2028, U+2029).
+    private static func normalizeASCIIFastPath(_ text: String) -> String? {
+        let utf8 = text.utf8
+        var lineStart = utf8.endIndex
+        while lineStart > utf8.startIndex {
+            let previous = utf8.index(before: lineStart)
+            let byte = utf8[previous]
+            if byte >= 0x80 { return nil }
+            if byte == 0x0A || byte == 0x0D { break }
+            lineStart = previous
+        }
+        let line = utf8[lineStart ..< utf8.endIndex]
+        if line.isEmpty { return "" }
+        let table = asciiNormalizedTable
+        var out: [UInt8] = []
+        out.reserveCapacity(line.count)
+        var pendingSpace = false
+        for byte in line {
+            let mapped = table[Int(byte)]
+            if mapped == 0x20 {
+                if !out.isEmpty { pendingSpace = true }
+            } else {
+                if pendingSpace {
+                    out.append(0x20)
+                    pendingSpace = false
+                }
+                out.append(mapped)
+            }
+        }
+        if pendingSpace { out.append(0x20) }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// Reference Unicode normalization path (also exposed internally for parity testing against the ASCII fast path).
+    static func normalizeContextUnicode(_ text: String) -> String {
         let scalars = Array(text.unicodeScalars)
         let start = scalars.lastIndex(where: isLineBreak).map { $0 + 1 } ?? 0
         let line = scalars[start...]

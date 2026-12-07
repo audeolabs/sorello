@@ -227,7 +227,7 @@ SWIFTC = xcrun --sdk $(SDK) swiftc
 # given an output file map.)
 SWIFT_JOBS ?= $(shell sysctl -n hw.activecpu)
 SWIFT_PARALLEL_FLAGS = -j$(SWIFT_JOBS)
-SWIFT_COMMON_FLAGS = -swift-version 5 -parse-as-library -target $(TARGET) -sdk "$(SDK_PATH)" $(SWIFT_PARALLEL_FLAGS) $(SWIFT_FLAGS)
+SWIFT_COMMON_FLAGS = -swift-version 5 -parse-as-library -Xcc -DACCELERATE_NEW_LAPACK -target $(TARGET) -sdk "$(SDK_PATH)" $(SWIFT_PARALLEL_FLAGS) $(SWIFT_FLAGS)
 KEYBOARD_SWIFT_FLAGS = -module-name SorelloKeyboard -application-extension
 KEYBOARD_LINK_FLAGS = -Xlinker -e -Xlinker _NSExtensionMain
 # A WidgetKit extension. As Xcode links every app extension, the entry point is _NSExtensionMain, which starts the
@@ -619,7 +619,7 @@ check: typecheck test lint check-binaries
 # variant is checked too, so it cannot rot outside its builds.
 typecheck: $(SIMULATOR_PACKAGE)
 	@set -e; sdk=$$(xcrun --sdk iphonesimulator --show-sdk-path); \
-	flags="-typecheck -warnings-as-errors -swift-version 5 -parse-as-library -target $(SIMULATOR_TARGET) -sdk $$sdk $(SWIFT_PARALLEL_FLAGS) $(SWIFT_FLAGS) $(call package_modules,$(SIMULATOR_PACKAGE))"; \
+	flags="-typecheck -warnings-as-errors -swift-version 5 -parse-as-library -Xcc -DACCELERATE_NEW_LAPACK -target $(SIMULATOR_TARGET) -sdk $$sdk $(SWIFT_PARALLEL_FLAGS) $(SWIFT_FLAGS) $(call package_modules,$(SIMULATOR_PACKAGE))"; \
 	echo "Type-checking the app"; \
 	xcrun --sdk iphonesimulator swiftc $$flags -module-name Sorello $(APP_SOURCES); \
 	echo "Type-checking the app (self-test variant)"; \
@@ -642,7 +642,7 @@ ifeq ($(strip $(TEST_SOURCES)),)
 else
 	@mkdir -p "$(HOST_BUILD_DIR)"
 	@# With the keyboard dictation experiment compiled in, so its pure parts are tested in every build.
-	xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library -warnings-as-errors $(SWIFT_PARALLEL_FLAGS) \
+	xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library -warnings-as-errors -Xcc -DACCELERATE_NEW_LAPACK $(SWIFT_PARALLEL_FLAGS) \
 		-D SORELLO_KEYBOARD_DICTATION \
 		-sdk "$$(xcrun --sdk macosx --show-sdk-path)" -target $(HOST_TARGET) -module-name SorelloiOSTests \
 		$(call package_library,$(HOST_PACKAGE),SorelloSpeech) \

@@ -105,9 +105,9 @@ private extension View {
 struct DictationBarView: View {
     @ObservedObject var client: KeyboardDictationClient
     @ObservedObject var chrome: KeyboardChrome
-    @ObservedObject var swipe: SwipeStripModel
-    @ObservedObject var neverCorrect: NeverCorrectPromptModel
-    @ObservedObject var dictionaryOffer: DictionaryOfferModel
+    let swipe: SwipeStripModel
+    let neverCorrect: NeverCorrectPromptModel
+    let dictionaryOffer: DictionaryOfferModel
     /// Where its controls are, for the key area.
     let controls: BarControlFrames
     var onMenu: () -> Void
@@ -162,12 +162,6 @@ struct DictationBarView: View {
         let capturing = form == .expanded
         // Under the open menu the bar's controls fade as the keys do, and its middle goes: the card says the same.
         let menuOpen = chrome.isMenuOpen
-        // The dictionary offer shows only while the host is alive (ARCHITECTURE.md, "Dictation corrections").
-        let middle = BarMiddleContent.resolve(neverCorrectOffer: neverCorrect.offer != nil,
-                                              dictionaryOffer: dictionaryOffer.offer != nil && state.hostAlive,
-                                              candidates: swipe.strip != nil,
-                                              dictationInProgress: state.mode.isInProgress, notice: state.notice != nil,
-                                              dictationUndoShown: state.canUndo && !state.mode.isInProgress)
         let palette = BrandPalette(colorScheme: colorScheme, contrast: contrast)
         let images = budImages.images(for: BudImages.Key(size: min(dynamicTypeSize, .xxLarge), weight: legibilityWeight,
                                                          scale: displayScale, ink: palette.island.ink,
@@ -218,47 +212,18 @@ struct DictationBarView: View {
                     width: keyAreaWidth,
                     height: KeyboardMetrics.keyAreaHeight(width: keyAreaWidth, environment: chrome.keyboardEnvironment),
                     environment: chrome.keyboardEnvironment)
-                Group {
-                    if middle == .neverCorrect, let offer = neverCorrect.offer {
-                        NeverCorrectChip(word: offer.typed, height: height - 8) {
-                            onAction()
-                            onNeverCorrect()
-                        }
-                        .barControl("neverCorrect", in: controls)
-                    } else if middle == .addToDictionary, let offer = dictionaryOffer.offer {
-                        AddToDictionaryChip(word: offer.word, height: height - 8) {
-                            onAction()
-                            onAddToDictionary()
-                        }
-                        .barControl("addToDictionary", in: controls)
-                    } else if middle == .candidates, let strip = swipe.strip {
-                        CandidateStrip(strip: strip, height: height - 8, barHeight: barHeight, compact: compact,
-                                       keyMetrics: keyMetrics) { index in
-                            onAction()
-                            onCandidate(index)
-                        }
-                        .barControl("strip", in: controls) {
-                            KeyboardMetrics.candidateTapArea(strip: $0, barHeight: barHeight, compact: compact,
-                                                             metrics: keyMetrics)
-                        }
-                    } else {
-                        // While a dictation runs this is plain text: a notice, or "Open Sorello to start a session".
-                        Middle(client: client, state: state, height: height - 8, controls: controls, layout: layout,
-                               undoArriving: undoInFlight, onAction: onAction)
-                    }
-                }
-                // What it holds starts beside the menu button, in either hand.
-                .frame(width: CGFloat(layout.middle.width), height: height,
-                       alignment: layout.middleStart == .left ? .leading : .trailing)
-                // The middle cross-fades when what it holds changes (the strip coming or going), never as its words change.
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: middle)
-                .opacity(menuOpen || layout.middle.width < 1 ? 0 : 1)
-                .allowsHitTesting(!menuOpen && layout.middle.width >= 1)
-                .position(x: CGFloat(layout.middle.x + layout.middle.width / 2), y: centreY)
-                // The middle moves with the island's form (beside Start, then beside Cancel): what it held leaves where it
-                // was, first, and what it holds next arrives in its new place.
-                .id(form)
-                .transition(Self.handing(over: reduceMotion))
+                BarMiddleSlot(client: client, state: state, swipe: swipe, neverCorrect: neverCorrect,
+                              dictionaryOffer: dictionaryOffer, controls: controls, layout: layout, height: height,
+                              barHeight: barHeight, compact: compact, keyMetrics: keyMetrics, undoArriving: undoInFlight,
+                              onAction: onAction, onCandidate: onCandidate, onNeverCorrect: onNeverCorrect,
+                              onAddToDictionary: onAddToDictionary)
+                    .opacity(menuOpen || layout.middle.width < 1 ? 0 : 1)
+                    .allowsHitTesting(!menuOpen && layout.middle.width >= 1)
+                    .position(x: CGFloat(layout.middle.x + layout.middle.width / 2), y: centreY)
+                    // The middle moves with the island's form (beside Start, then beside Cancel): what it held leaves where it
+                    // was, first, and what it holds next arrives in its new place.
+                    .id(form)
+                    .transition(Self.handing(over: reduceMotion))
 
                 if let cancel = layout.cancel {
                     Button {
@@ -339,6 +304,72 @@ struct DictationBarView: View {
         let text = mode.map(CapsuleContent.init(mode:)) == .stopNote ? KeyboardMessages.stopNote : "Start"
         let label = ceil((text as NSString).size(withAttributes: [.font: font]).width)
         return IslandLayout.startWidth(labelWidth: Double(label) + 2, controlHeight: height)
+    }
+}
+
+/// Observes only the candidate strip and the two offer models so per-keystroke typing suggestions re-evaluate
+/// only the middle slot and never `DictationBarView`, `IslandBody`, `DotFieldView`, `HeartbeatRing`, or
+/// `startWidth`'s text measurements.
+private struct BarMiddleSlot: View {
+    let client: KeyboardDictationClient
+    let state: KeyboardViewState
+    @ObservedObject var swipe: SwipeStripModel
+    @ObservedObject var neverCorrect: NeverCorrectPromptModel
+    @ObservedObject var dictionaryOffer: DictionaryOfferModel
+    let controls: BarControlFrames
+    let layout: IslandLayout
+    let height: CGFloat
+    let barHeight: Double
+    let compact: Bool
+    let keyMetrics: KeyboardMetrics
+    let undoArriving: Bool
+    let onAction: () -> Void
+    let onCandidate: (Int) -> Void
+    let onNeverCorrect: () -> Void
+    let onAddToDictionary: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        // The dictionary offer shows only while the host is alive (ARCHITECTURE.md, "Dictation corrections").
+        let middle = BarMiddleContent.resolve(neverCorrectOffer: neverCorrect.offer != nil,
+                                              dictionaryOffer: dictionaryOffer.offer != nil && state.hostAlive,
+                                              candidates: swipe.strip != nil,
+                                              dictationInProgress: state.mode.isInProgress, notice: state.notice != nil,
+                                              dictationUndoShown: state.canUndo && !state.mode.isInProgress)
+        Group {
+            if middle == .neverCorrect, let offer = neverCorrect.offer {
+                NeverCorrectChip(word: offer.typed, height: height - 8) {
+                    onAction()
+                    onNeverCorrect()
+                }
+                .barControl("neverCorrect", in: controls)
+            } else if middle == .addToDictionary, let offer = dictionaryOffer.offer {
+                AddToDictionaryChip(word: offer.word, height: height - 8) {
+                    onAction()
+                    onAddToDictionary()
+                }
+                .barControl("addToDictionary", in: controls)
+            } else if middle == .candidates, let strip = swipe.strip {
+                CandidateStrip(strip: strip, height: height - 8, barHeight: barHeight, compact: compact,
+                               keyMetrics: keyMetrics) { index in
+                    onAction()
+                    onCandidate(index)
+                }
+                .barControl("strip", in: controls) {
+                    KeyboardMetrics.candidateTapArea(strip: $0, barHeight: barHeight, compact: compact,
+                                                     metrics: keyMetrics)
+                }
+            } else {
+                // While a dictation runs this is plain text: a notice, or "Open Sorello to start a session".
+                Middle(client: client, state: state, height: height - 8, controls: controls, layout: layout,
+                       undoArriving: undoArriving, onAction: onAction)
+            }
+        }
+        // What it holds starts beside the menu button, in either hand.
+        .frame(width: CGFloat(layout.middle.width), height: height,
+               alignment: layout.middleStart == .left ? .leading : .trailing)
+        // The middle cross-fades when what it holds changes (the strip coming or going), never as its words change.
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: middle)
     }
 }
 

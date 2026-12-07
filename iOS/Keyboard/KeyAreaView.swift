@@ -133,6 +133,17 @@ final class KeyAreaView: UIView {
     /// The size, globe and display environment the letters layer was last laid out for (any layer's rebuild lays out
     /// the same letters for them), to tell the delegate when that geometry changes.
     private var letterGeometry: (size: CGSize, showsGlobe: Bool, environment: KeyboardEnvironment)?
+    private struct LetterCacheKey: Equatable {
+        var size: CGSize
+        var environment: KeyboardEnvironment
+        var showsGlobe: Bool
+        var field: KeyboardField
+    }
+    /// Cached letters-layer layout and pitch for the current bounds/environment/globe/field so taps never
+    /// recompute `KeyboardLayout.keys(for: .letters, ...)` or `KeyboardLayout.letterPitch(in:)`.
+    private var cachedLetterLayout: (key: LetterCacheKey, keys: [PlacedKey], pitch: Double?)?
+    /// Whether `accessibilityElements` needs rebuilding before assistive tech reads it.
+    private var accessibilityDirty = true
     private let globeButton = GlobeButton(type: .system)
     private let callout = KeyCalloutView()
     private var keyHaptics: UIImpactFeedbackGenerator?
@@ -160,16 +171,21 @@ final class KeyAreaView: UIView {
     private var emojiPress: (emoji: String, field: UUID?, cancelled: Bool)?
     /// The emoji recents (ARCHITECTURE.md, "Emoji panel"), which the panel shows and emoji search ranks by.
     let emojiRecents = EmojiRecentsStore()
-    /// The emoji panel, shown on the emoji layer over the area above its bottom keys.
-    private lazy var emojiPanel: EmojiPanelView = {
+    /// The emoji panel, created only when the user actually switches to the emoji layer.
+    private var emojiPanel: EmojiPanelView?
+
+    private func ensureEmojiPanel() -> EmojiPanelView {
+        if let emojiPanel { return emojiPanel }
         let panel = EmojiPanelView(recents: emojiRecents)
+        panel.bold = traitCollection.legibilityWeight == .bold
         panel.onEmojiPressBegan = { [weak self] emoji in self?.emojiPressBegan(emoji) }
         panel.onEmojiPressCancelled = { [weak self] in self?.emojiPress = nil }
         panel.onEmoji = { [weak self] emoji in self?.typeEmoji(emoji) }
         panel.isHidden = true
         insertSubview(panel, belowSubview: trail)
+        emojiPanel = panel
         return panel
-    }()
+    }
 
     private var placedKeys: [PlacedKey] { model.keys }
 
@@ -208,6 +224,14 @@ final class KeyAreaView: UIView {
             view.builtSize = .zero
             view.setNeedsLayout()
         }
+        NotificationCenter.default.addObserver(self, selector: #selector(assistiveTechnologyChanged),
+                                               name: UIAccessibility.voiceOverStatusDidChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(assistiveTechnologyChanged),
+                                               name: UIAccessibility.switchControlStatusDidChangeNotification, object: nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
     @available(*, unavailable)
@@ -223,7 +247,7 @@ final class KeyAreaView: UIView {
         if layerChanged {
             rebuildKeys()
         } else if shiftChanged {
-            relabel()
+            relabelShift()
         }
     }
 
@@ -245,8 +269,22 @@ final class KeyAreaView: UIView {
     }
 
     /// The letters layer at the current size, whichever layer shows: the keys soft taps, autocorrect and swipes are
-    /// decided against. Built afresh each time (a few dozen keys), so it always matches the current bounds.
-    var letterKeys: [PlacedKey] { KeyboardLayout.keys(for: .letters, metrics: metrics, showsGlobe: showsGlobe, field: field) }
+    /// decided against. Cached by `(bounds.size, keyboardEnvironment, showsGlobe, field)`.
+    var letterKeys: [PlacedKey] { currentLetterLayout().keys }
+
+    /// The cached letter pitch of `letterKeys` (distance between neighbouring top-row letter centres).
+    var letterPitch: Double? { currentLetterLayout().pitch }
+
+    private func currentLetterLayout() -> (keys: [PlacedKey], pitch: Double?) {
+        let key = LetterCacheKey(size: bounds.size, environment: keyboardEnvironment, showsGlobe: showsGlobe, field: field)
+        if let cached = cachedLetterLayout, cached.key == key {
+            return (cached.keys, cached.pitch)
+        }
+        let keys = KeyboardLayout.keys(for: .letters, metrics: metrics, showsGlobe: showsGlobe, field: field)
+        let pitch = KeyboardLayout.letterPitch(in: keys)
+        cachedLetterLayout = (key, keys, pitch)
+        return (keys, pitch)
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -258,6 +296,13 @@ final class KeyAreaView: UIView {
         builtSize = bounds.size
         guard bounds.width > 0, bounds.height > 0 else { return }
         let keys = KeyboardLayout.keys(for: keyLayer, metrics: metrics, showsGlobe: showsGlobe, field: field)
+        if keyLayer == .letters {
+            let cacheKey = LetterCacheKey(size: bounds.size, environment: keyboardEnvironment, showsGlobe: showsGlobe, field: field)
+            cachedLetterLayout = (cacheKey, keys, KeyboardLayout.letterPitch(in: keys))
+        } else if cachedLetterLayout?.key != LetterCacheKey(size: bounds.size, environment: keyboardEnvironment,
+                                                            showsGlobe: showsGlobe, field: field) {
+            cachedLetterLayout = nil
+        }
         let environmentChanged = letterGeometry?.environment != keyboardEnvironment
         if let previous = letterGeometry, previous.size != bounds.size || previous.showsGlobe != showsGlobe || environmentChanged {
             delegate?.keyAreaChangedLetterGeometry(self)
@@ -325,8 +370,29 @@ final class KeyAreaView: UIView {
                 view.configure(title: nil, symbol: nil, font: wordFont, weight: symbolWeight)
             }
         }
-        emojiPanel.bold = bold
-        rebuildAccessibility()
+        emojiPanel?.bold = bold
+        updateAccessibilityIfNeeded()
+    }
+
+    /// Fast shift-only relabel path: updates only single-letter captions on the letters layer and the shift key,
+    /// avoiding full reconfiguration of every cap and skipping accessibility element rebuilds unless assistive
+    /// tech is running.
+    private func relabelShift() {
+        let bold = traitCollection.legibilityWeight == .bold
+        let wordFont = UIFont.systemFont(ofSize: isCompact ? 15 : 16, weight: bold ? .semibold : .regular)
+        let symbolWeight: UIImage.SymbolWeight = bold ? .semibold : .regular
+        for (view, key) in zip(keyViews, placedKeys) {
+            switch key.action {
+            case .character(let character) where keyLayer == .letters && character.count == 1 && character.first?.isLetter == true:
+                view.setTitle(displayed(character))
+            case .shift:
+                let symbol = shift == .capsLock ? "capslock.fill" : (shift == .once ? "shift.fill" : "shift")
+                view.configure(title: nil, symbol: symbol, font: wordFont, weight: symbolWeight, prominent: shift == .capsLock)
+            default:
+                break
+            }
+        }
+        updateAccessibilityIfNeeded()
     }
 
     /// A letter's caption follows the shift; other characters (the email field's "@", ".com") never change.
@@ -557,19 +623,20 @@ final class KeyAreaView: UIView {
 
     private func layoutEmojiPanel() {
         guard keyLayer == .emoji else {
-            if !emojiPanel.isHidden { emojiPanel.isHidden = true }
+            if let panel = emojiPanel, !panel.isHidden { panel.isHidden = true }
             return
         }
+        let panel = ensureEmojiPanel()
         let grid = KeyboardLayout.emojiGridFrame(metrics: metrics)
         let jump = KeyboardLayout.emojiJumpBarFrame(metrics: metrics, showsGlobe: showsGlobe)
-        emojiPanel.frame = bounds
-        emojiPanel.layout(grid: CGRect(x: grid.x, y: grid.y, width: grid.width, height: grid.height),
-                          jumpBar: CGRect(x: jump.x, y: jump.y, width: jump.width, height: jump.height))
+        panel.frame = bounds
+        panel.layout(grid: CGRect(x: grid.x, y: grid.y, width: grid.width, height: grid.height),
+                     jumpBar: CGRect(x: jump.x, y: jump.y, width: jump.width, height: jump.height))
         // Above the keys and the globe (whose wide claims would take the grid), below the callout and trace.
-        insertSubview(emojiPanel, belowSubview: trail)
-        if emojiPanel.isHidden {
-            emojiPanel.reload()
-            emojiPanel.isHidden = false
+        insertSubview(panel, belowSubview: trail)
+        if panel.isHidden {
+            panel.reload()
+            panel.isHidden = false
         }
     }
 
@@ -667,7 +734,40 @@ final class KeyAreaView: UIView {
 
     // MARK: Accessibility
 
+    private var assistiveTechnologyRunning: Bool {
+        UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning
+    }
+
+    override var accessibilityElements: [Any]? {
+        get {
+            if accessibilityDirty { rebuildAccessibility() }
+            return super.accessibilityElements
+        }
+        set {
+            super.accessibilityElements = newValue
+        }
+    }
+
+    private func updateAccessibilityIfNeeded() {
+        if assistiveTechnologyRunning {
+            rebuildAccessibility()
+        } else {
+            accessibilityDirty = true
+            if super.accessibilityElements != nil { super.accessibilityElements = nil }
+        }
+    }
+
+    @objc private func assistiveTechnologyChanged() {
+        if assistiveTechnologyRunning {
+            if accessibilityDirty { rebuildAccessibility() }
+        } else {
+            super.accessibilityElements = nil
+            accessibilityDirty = true
+        }
+    }
+
     private func rebuildAccessibility() {
+        accessibilityDirty = false
         var elements: [Any] = []
         for (index, key) in placedKeys.enumerated() where keyViews.indices.contains(index) {
             if key.action == .nextKeyboard {
@@ -724,8 +824,8 @@ final class KeyAreaView: UIView {
             }
             elements.append(element)
         }
-        if keyLayer == .emoji { elements.insert(emojiPanel, at: 0) }
-        accessibilityElements = elements
+        if keyLayer == .emoji, let panel = emojiPanel { elements.insert(panel, at: 0) }
+        super.accessibilityElements = elements
     }
 }
 

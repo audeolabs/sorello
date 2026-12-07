@@ -5,11 +5,23 @@ import UIKit
 /// width are unknown to a keyboard, so soft wraps are an estimate; hard line breaks are exact. Holds
 /// the snapshot only while a gesture runs, and drops it as soon as the session forgets its context.
 final class TextKitLineLayout: LineLayout {
+    private struct LineMetrics {
+        /// Caret x position for every UTF-16 offset in `line.lowerBound ... line.upperBound` (index `offset - line.lowerBound`).
+        let xs: [Double]
+        /// True when `xs` is non-decreasing (standard LTR lines, including lines ending in `\n` or containing
+        /// surrogate pairs), enabling O(log N) binary search.
+        let isNonDecreasing: Bool
+    }
+
+    @MainActor private static var linePitchCache: [UIFont: Double] = [:]
+
     private let font: UIFont
     private let storage = NSTextStorage()
     private let manager = NSLayoutManager()
     private let container: NSTextContainer
     private var laidOutText: String?
+    private var laidOutLength = 0
+    private var lineCache: [Range<Int>: LineMetrics] = [:]
 
     init(width: CGFloat, font: UIFont, lineFragmentPadding: CGFloat = 0) {
         self.font = font
@@ -20,9 +32,9 @@ final class TextKitLineLayout: LineLayout {
     }
 
     /// The line advance this layout uses: measured between two laid-out lines (TextKit adds the
-    /// font's leading to its line height), else line height plus leading. Text views advance by this,
-    /// not by `font.lineHeight`.
-    lazy var linePitch: Double = {
+    /// font's leading to its line height), else line height plus leading. Cached by font across gestures.
+    @MainActor var linePitch: Double {
+        if let cached = Self.linePitchCache[font] { return cached }
         let probe = NSTextStorage(string: "X\nX", attributes: [.font: font])
         let manager = NSLayoutManager()
         let container = NSTextContainer(size: CGSize(width: 1_000, height: CGFloat.greatestFiniteMagnitude))
@@ -33,9 +45,13 @@ final class TextKitLineLayout: LineLayout {
         var tops: [CGFloat] = []
         let glyphs = NSRange(location: 0, length: manager.numberOfGlyphs)
         manager.enumerateLineFragments(forGlyphRange: glyphs) { rect, _, _, _, _ in tops.append(rect.minY) }
-        if tops.count >= 2, tops[1] > tops[0] { return Double(tops[1] - tops[0]) }
-        return FieldLayoutParameters.linePitch(lineHeight: Double(font.lineHeight), leading: Double(font.leading))
-    }()
+        let pitch = tops.count >= 2 && tops[1] > tops[0]
+            ? Double(tops[1] - tops[0])
+            : FieldLayoutParameters.linePitch(lineHeight: Double(font.lineHeight), leading: Double(font.leading))
+        if Self.linePitchCache.count >= 16 { Self.linePitchCache.removeAll(keepingCapacity: true) }
+        Self.linePitchCache[font] = pitch
+        return pitch
+    }
 
     func lines(in text: String) -> [Range<Int>] {
         layOut(text)
@@ -45,7 +61,7 @@ final class TextKitLineLayout: LineLayout {
             let characters = manager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
             lines.append(characters.location ..< characters.location + characters.length)
         }
-        let length = (text as NSString).length
+        let length = laidOutLength
         if lines.isEmpty { return [0 ..< length] }
         // The caret after a final line break sits on a line TextKit draws as the extra fragment.
         if text.last?.isNewline == true { lines.append(length ..< length) }
@@ -54,28 +70,108 @@ final class TextKitLineLayout: LineLayout {
 
     func x(atUTF16 offset: Int, line: Range<Int>, in text: String) -> Double {
         layOut(text)
-        let length = (text as NSString).length
-        guard offset > line.lowerBound, line.lowerBound < length else { return 0 }
-        if offset >= length || offset >= line.upperBound {
-            // The end of the line: after its last glyph.
-            let glyph = manager.glyphIndexForCharacter(at: max(min(offset, length) - 1, 0))
-            let used = manager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
-            let fragment = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-            return Double(used.maxX - fragment.minX)
-        }
-        let glyph = manager.glyphIndexForCharacter(at: offset)
-        return Double(manager.location(forGlyphAt: glyph).x)
+        let metrics = lineMetrics(for: line)
+        let local = offset - line.lowerBound
+        if local <= 0 || line.lowerBound >= laidOutLength { return 0 }
+        if local >= metrics.xs.count { return metrics.xs.last ?? 0 }
+        return metrics.xs[local]
     }
 
-    /// Drops the laid-out copy of the snapshot (the storage and the cache) at once.
+    func nearestOffsetIndex(toX x: Double, offsets: ArraySlice<Int>, skipping: Int?, line: Range<Int>, in text: String) -> Int? {
+        layOut(text)
+        let metrics = lineMetrics(for: line)
+        let base = line.lowerBound
+        let xs = metrics.xs
+        @inline(__always)
+        func xAt(_ offset: Int) -> Double {
+            let local = offset - base
+            if local <= 0 || base >= laidOutLength { return 0 }
+            if local >= xs.count { return xs.last ?? 0 }
+            return xs[local]
+        }
+        if metrics.isNonDecreasing, !x.isNaN {
+            var lo = offsets.startIndex, hi = offsets.endIndex
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if xAt(offsets[mid]) < x { lo = mid + 1 } else { hi = mid }
+            }
+            var left = lo - 1
+            while left >= offsets.startIndex, left == skipping { left -= 1 }
+            if left >= offsets.startIndex {
+                // Match linear scan's first-index tie-breaking when adjacent offsets share an x position.
+                let leftX = xAt(offsets[left])
+                var probe = left - 1
+                while probe >= offsets.startIndex {
+                    if xAt(offsets[probe]) < leftX { break }
+                    if probe != skipping { left = probe }
+                    probe -= 1
+                }
+            }
+            var right = lo
+            while right < offsets.endIndex, right == skipping { right += 1 }
+            if left >= offsets.startIndex, right < offsets.endIndex {
+                let dLeft = abs(xAt(offsets[left]) - x)
+                let dRight = abs(xAt(offsets[right]) - x)
+                return dLeft <= dRight ? left : right
+            }
+            if left >= offsets.startIndex { return left }
+            if right < offsets.endIndex { return right }
+            return nil
+        }
+        var best: (index: Int, distance: Double)?
+        for index in offsets.indices {
+            if index == skipping { continue }
+            let distance = abs(xAt(offsets[index]) - x)
+            if best.map({ distance < $0.distance }) ?? true { best = (index, distance) }
+        }
+        return best?.index
+    }
+
+    /// Drops the laid-out copy of the snapshot (the storage and every per-line cache) at once.
     func forget() {
         laidOutText = nil
+        laidOutLength = 0
+        lineCache.removeAll()
         storage.setAttributedString(NSAttributedString())
+    }
+
+    private func lineMetrics(for line: Range<Int>) -> LineMetrics {
+        if let cached = lineCache[line] { return cached }
+        let length = laidOutLength
+        guard line.lowerBound < length else {
+            let empty = LineMetrics(xs: [0], isNonDecreasing: true)
+            lineCache[line] = empty
+            return empty
+        }
+        let upper = min(line.upperBound, length)
+        let count = upper - line.lowerBound + 1
+        var xs = [Double](repeating: 0, count: count)
+        var isNonDecreasing = true
+        for local in 1 ..< count {
+            let offset = line.lowerBound + local
+            let value: Double
+            if offset >= length || offset >= line.upperBound {
+                let glyph = manager.glyphIndexForCharacter(at: max(min(offset, length) - 1, 0))
+                let used = manager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
+                let fragment = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+                value = Double(used.maxX - fragment.minX)
+            } else {
+                let glyph = manager.glyphIndexForCharacter(at: offset)
+                value = Double(manager.location(forGlyphAt: glyph).x)
+            }
+            xs[local] = value
+            if !(value >= xs[local - 1]) { isNonDecreasing = false }
+        }
+        let metrics = LineMetrics(xs: xs, isNonDecreasing: isNonDecreasing)
+        lineCache[line] = metrics
+        return metrics
     }
 
     private func layOut(_ text: String) {
         guard text != laidOutText else { return }
         laidOutText = text
+        laidOutLength = text.utf16.count
+        lineCache.removeAll(keepingCapacity: true)
         storage.setAttributedString(NSAttributedString(string: text, attributes: [.font: font]))
         manager.ensureLayout(for: container)
     }

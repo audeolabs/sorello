@@ -54,6 +54,9 @@ enum AutocorrectCoreTests {
             ("ngramFileIsValidated", testNGramFileIsValidated),
             ("lstmFileIsValidated", testLSTMFileIsValidated),
             ("spellingFileIsValidated", testSpellingFileIsValidated),
+            ("lexiconKeysReturnExactOSADistance", testLexiconKeysReturnExactOSADistance),
+            ("unifiedReviewMatchesIndividualMethodsAndReusesPredictions", testUnifiedReviewMatchesIndividualMethodsAndReusesPredictions),
+            ("allFormsOfMatchesNamedWordsForEveryModel", testAllFormsOfMatchesNamedWordsForEveryModel),
             ("benchmark", testBenchmark),
         ]
     }
@@ -1235,6 +1238,87 @@ enum AutocorrectCoreTests {
         // Tables of the wrong size, from values.
         TestSupport.expectEqual(Self.error { _ = try SpellingTables(sub: tables.sub, dele: tables.sub, ins: tables.ins, trans: tables.trans) },
                                 .unsupportedShape)
+    }
+
+    /// `WordLexicon.keys(within:of:)` returns the exact OSA distance already computed in the trie walk.
+    private static func testLexiconKeysReturnExactOSADistance() {
+        let lex = fixtureLexicon
+        for word in ["the", "teh", "cat", "cst", "cant", "zork", "love", "lvoe", "a", "their"] {
+            let codes = word.utf8.map { Int($0 - UInt8(ascii: "a")) }
+            for limit in 0 ... 3 {
+                for candidate in lex.keys(within: limit, of: codes) {
+                    let expected = Autocorrector.alignmentDistance(codes, candidate.codes)
+                    TestSupport.expect(candidate.distance == expected, "word \(word) limit \(limit): \(candidate.distance) vs \(expected)")
+                }
+            }
+        }
+    }
+
+    /// `Autocorrector.review` matches calling `correct`, `suggestions`, and `spellingMatches` individually
+    /// both cold and when reusing a matching `predictions` call from the just-typed letter.
+    private static func testUnifiedReviewMatchesIndividualMethodsAndReusesPredictions() {
+        let lex = fixtureLexicon
+        for name in ["unigram", "ngram", "lstm"] {
+            let model = fixtureModel(name)
+            let unified = Autocorrector(lexicon: lex, model: model, touch: fixtureTouch, spelling: fixtureSpelling)
+            let baseline = Autocorrector(lexicon: lex, model: fixtureModel(name), touch: fixtureTouch, spelling: fixtureSpelling)
+            for fixture in AutocorrectFixtures.corrections.prefix(40) where fixture.model == name {
+                let p = fixtureParams(fixture.params)
+                let points: [(x: Double, y: Double)?] = zip(fixture.xs, fixture.ys).map { x, y in
+                    x.flatMap { x in y.map { (x, $0) } }
+                }
+                let expected = WordReview(
+                    correction: baseline.correct(context: fixture.context, word: fixture.typed, points: points, keys: fixtureKeys, params: p),
+                    suggestions: baseline.suggestions(context: fixture.context, word: fixture.typed, points: points, keys: fixtureKeys, params: p, limit: 3),
+                    spellingMatches: baseline.spellingMatches(context: fixture.context, word: fixture.typed, params: p, limit: 3)
+                )
+                // Cold review matches individual methods.
+                unified.forgetContext()
+                let cold = unified.review(context: fixture.context, word: fixture.typed, points: points, keys: fixtureKeys, params: p, limit: 3)
+                TestSupport.expect(cold == expected, "cold review \(name) \(fixture.typed): \(cold) vs \(expected)")
+                // Warm review after predictions matches too.
+                _ = unified.predictions(context: fixture.context, word: fixture.typed, points: points, keys: fixtureKeys, params: p, limit: 3)
+                let warm = unified.review(context: fixture.context, word: fixture.typed, points: points, keys: fixtureKeys, params: p, limit: 3)
+                TestSupport.expect(warm == expected, "warm review \(name) \(fixture.typed): \(warm) vs \(expected)")
+            }
+        }
+        // Counting model verifies predictions + review triggers zero extra model calls on Space.
+        let (corrector, counting) = TypingSuggestionsTests.corrector()
+        let pts = centreTaps("teh")
+        _ = corrector.predictions(context: "i need ", word: "teh", points: pts, keys: keys, params: .standard, limit: 3)
+        let callsAfterPredict = counting.calls
+        let allFormsAfterPredict = counting.allFormCalls
+        let rev = corrector.review(context: "i need ", word: "teh", points: pts, keys: keys, params: .standard, limit: 3)
+        TestSupport.expectEqual(rev.correction, "the")
+        TestSupport.expectEqual(counting.calls, callsAfterPredict)
+        TestSupport.expectEqual(counting.allFormCalls, allFormsAfterPredict)
+    }
+
+    /// Direct `allFormsOf` overrides for Unigram, NGram, and LSTM (lazy readout + reused logits) match
+    /// `logProbs(context:words:)` across empty, single-word, and multi-word contexts.
+    private static func testAllFormsOfMatchesNamedWordsForEveryModel() {
+        let lex = fixtureLexicon
+        let forms = (0 ..< lex.formCount).map(lex.form(at:))
+        for name in ["unigram", "ngram", "lstm"] {
+            let model = fixtureModel(name)
+            for context in [[], ["i"], ["they", "love", "their", "cat"], ["zork", "the"]] {
+                model.forgetContext()
+                let all = model.logProbs(context: context, allFormsOf: lex)
+                let cold = fixtureModel(name)
+                let named = cold.logProbs(context: context, words: forms)
+                TestSupport.expectEqual(all.count, named.count)
+                let tol = name == "lstm" ? 1e-4 : 1e-12
+                for (a, b) in zip(all, named) {
+                    TestSupport.expect(abs(a - b) <= tol, "\(name) \(context): \(a) vs \(b)")
+                }
+                // A follow-up `logProbs(context:words:)` reuses the cached readout without error.
+                let followUp = model.logProbs(context: context, words: ["the", "<unk>", "</s>"])
+                let coldFollowUp = cold.logProbs(context: context, words: ["the", "<unk>", "</s>"])
+                for (a, b) in zip(followUp, coldFollowUp) {
+                    TestSupport.expect(abs(a - b) <= 1e-5, "\(name) follow-up \(context): \(a) vs \(b)")
+                }
+            }
+        }
     }
 
     // MARK: Benchmark

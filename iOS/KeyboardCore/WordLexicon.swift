@@ -230,13 +230,13 @@ final class WordLexicon: @unchecked Sendable {
     /// Distances are capped at limit + 1, which keeps every comparison with the limit exact (the cap commutes
     /// with min and with adding), and only the band of cells within `limit` of the diagonal is computed: a
     /// cell further off it is at least its distance from the diagonal, so always the cap.
-    func keys(within limit: Int, of codes: [Int]) -> [(node: Int, codes: [Int])] {
+    func keys(within limit: Int, of codes: [Int]) -> [(node: Int, codes: [Int], distance: Int)] {
         let n = codes.count, width = n + 1
         let limit = min(limit, n + longestKey)
         let depth = min(longestKey, n + limit)
         guard limit >= 0, depth >= 1 else { return [] }
         let cap = Int32(limit + 1), band = Int32(limit)
-        var found: [(node: Int, codes: [Int])] = []
+        var found: [(node: Int, codes: [Int], distance: Int)] = []
         // Plain pointers and comparisons throughout: this loop runs for every node the walk visits, and the
         // keyboard may be built without optimization.
         let rows = depth + 1
@@ -301,7 +301,7 @@ final class WordLexicon: @unchecked Sendable {
                 }
                 path[d] = c
                 if current[n] <= band, nodeForms[child] < nodeForms[child + 1] {
-                    found.append((child, (1 ... d).map { Int(path[$0]) }))
+                    found.append((child, (1 ... d).map { Int(path[$0]) }, Int(current[n])))
                 }
                 if d < depth, smallest <= band {
                     d += 1
