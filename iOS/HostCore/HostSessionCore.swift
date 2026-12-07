@@ -88,6 +88,7 @@ final class HostSessionCore {
     private var lastStatusAt: Date?
     private var lastPurgeAt: Date?
     private var lastReconcileAt: Date?
+    private var lastTickAt: Date?
     /// Cached `presence.json` read for background watchdog checks (≤1 Hz).
     private var cachedPresence: (read: StoreRead<KeyboardPresence>, at: Date)?
     /// Timestamp of the last `result-R.json` written by this host run, kept until `resultTTL` passes and a purge runs
@@ -233,7 +234,8 @@ final class HostSessionCore {
         guard isLaunched else { return }
         let now = environment.now()
         let scheduleBefore = preferredTickSchedule()
-        let slack = scheduleBefore.slack
+        let slack = HostSessionPolicy.tickSlack(for: scheduleBefore, lastTickAt: lastTickAt, now: now)
+        lastTickAt = now
         let foreground = noteForeground(now)
         superviseDictation(now, foreground: foreground)
         superviseCapture(now)
@@ -265,11 +267,11 @@ final class HostSessionCore {
             lastResultWrittenAt = nil
             if live || addedWords?.hasHeld == true { addedWords?.take() }
             lastPurgeAt = now
-        } else if (live || addedWords?.hasHeld == true),
+        } else if (live || lastResultWrittenAt != nil || addedWords?.hasHeld == true),
                   HostSessionPolicy.isDue(last: lastPurgeAt, interval: DictationProtocol.heartbeatInterval,
                                           now: now, slack: slack) {
-            if live { store.purgeExpiredResults(now: now) }
-            addedWords?.take()
+            if live || lastResultWrittenAt != nil { store.purgeExpiredResults(now: now) }
+            if live || addedWords?.hasHeld == true { addedWords?.take() }
             lastPurgeAt = now
         }
         if live, HostSessionPolicy.isDue(last: lastStatusAt, interval: HostSessionPolicy.statusInterval(for: slot.current),

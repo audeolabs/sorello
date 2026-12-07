@@ -773,27 +773,31 @@ drives it ([Host app](#host-app-app)).
   When `session == .inactive` and no dictation or voice note is in progress,
   the foreground app does not rewrite `status.json` or poll every second; it
   purges expired results at launch, on foreground arrival, on live heartbeats,
-  at session end, and once `resultTTL` passes after writing a result (so an
-  unclaimed result written right before or after session end is still purged on
-  time), and claims `added-word.json` at launch, on foreground arrival, on live
-  heartbeats, on `.addedWord`, and at session end. A failed status write is
-  retried by the next heartbeat. Each successful status write posts `.status`.
+  at session end, and at 1 Hz until `resultTTL` passes after the last written
+  result (so every unclaimed result written before or after session end is
+  purged within one tick of its own `resultTTL`), and claims `added-word.json`
+  at launch, on foreground arrival, on live heartbeats, on `.addedWord`, and
+  at session end. A failed status write is retried by the next heartbeat. Each
+  successful status write posts `.status`.
 - **Timer.** The controller adjusts its main loop timer dynamically
   (`HostSessionPolicy.tickSchedule`): stopped when the session is inactive and
-  no dictation, voice note, held or kept added-word state, pending model
-  release, recent result awaiting `resultTTL` purge, or Live Activity timer is
-  active; 1 Hz (with 0.1 s tolerance) during an idle active session, a voice
-  note recording or saving, a transcribing dictation, a held/kept added word
-  (up to 90 s), a pending memory-warning model release, a recent result
-  awaiting `resultTTL` (up to 60 s), or a Live Activity `noteSaved` / stale
-  refresh timer; and 10 Hz (`HostSessionPolicy.tickInterval`, 0.01 s tolerance)
-  only while a session is starting, capture is recovering, a dictation is
-  starting/recording/closing, a voice note is preparing or closing, or the Live
-  Activity is holding `minimumWaitDisplay`. Watchdog, idle expiry, polling and
-  status cadence are evaluated on the tick. Periodic action slack follows the
-  active schedule (0.05 s on the 10 Hz fast tick; 0.25 s on the 1 Hz slow tick,
-  exceeding 2× its 0.1 s tolerance), so timer jitter never stretches a 1 s
-  heartbeat to ~2 s, and a backward clock jump makes it due at once.
+  no dictation, voice note, pending session-control start
+  (`controlForegroundWindow`, 30 s), held or kept added-word state, pending
+  model release, recent result awaiting `resultTTL` purge, or Live Activity
+  timer is active; 1 Hz (with 0.1 s tolerance) during an idle active session,
+  a voice note recording or saving, a transcribing dictation, a pending
+  session-control start, a held/kept added word (up to 90 s), a pending
+  memory-warning model release, a recent result awaiting `resultTTL` (up to
+  60 s), or a Live Activity `noteSaved` / stale refresh timer; and 10 Hz
+  (`HostSessionPolicy.tickInterval`, 0.01 s tolerance) only while a session is
+  starting, capture is recovering, a dictation is starting/recording/closing, a
+  voice note is preparing or closing, or the Live Activity is holding
+  `minimumWaitDisplay`. Watchdog, idle expiry, polling and status cadence are
+  evaluated on the tick. On the 10 Hz fast tick, half a tick (0.05 s) of slack
+  absorbs jitter; on the 1 Hz slow tick, any elapsed time past 0.05 s publishes
+  on the tick (`HostSessionPolicy.tickSlack`), so neither timer jitter nor a
+  between-ticks status write stretches a 1 s heartbeat, and a backward clock
+  jump makes it due at once.
 
 ### Device lock
 

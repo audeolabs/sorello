@@ -544,7 +544,7 @@ final class NotesLibrary {
                 }
             }
         case .stale:
-            if openNoteID == id, draftNeedsSaving, draftRevision != revision {
+            if openNoteID == id, draftNeedsSaving {
                 scheduleDraftAutosave()
             }
             return

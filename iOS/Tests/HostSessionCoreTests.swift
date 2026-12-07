@@ -38,6 +38,7 @@ enum HostSessionCoreTests {
             ("slowTickJitterDoesNotStretchHeartbeat", isolated(testSlowTickJitterDoesNotStretchHeartbeat)),
             ("presenceReadGatedToBackgroundAtOneHz", isolated(testPresenceReadGatedToBackgroundAtOneHz)),
             ("heartbeatPurgesExpiredResults", isolated(testHeartbeatPurgesExpiredResults)),
+            ("multipleResultsPurgeAtTheirOwnTTLAfterSessionEnds", isolated(testMultipleResultsPurgeAtTheirOwnTTLAfterSessionEnds)),
             ("keptDictationAndResultExpiryKeepSlowTickUntilCleaned", isolated(testKeptDictationAndResultExpiryKeepSlowTickUntilCleaned)),
             ("memoryWarningReleasesOnlyWhenIdle", isolated(testMemoryWarningReleasesOnlyWhenIdle)),
             ("memoryWarningDuringPreparationIsRemembered", isolated(testMemoryWarningDuringPreparationIsRemembered)),
@@ -954,6 +955,70 @@ enum HostSessionCoreTests {
             let gap = times[index].timeIntervalSince(times[index - 1])
             TestSupport.expect(gap <= 1.15, "heartbeat gap stretched to \(gap) s")
         }
+        // A between-ticks status write (0.26 s after a tick) must still publish on the next 1 s tick instead of
+        // leaving a 1.74 s gap until the tick after that.
+        h.published = []
+        h.clock.now = base + 6.26
+        h.core.foregroundChanged()
+        TestSupport.expectEqual(h.published.count, 1)
+        h.clock.now = base + 7.00
+        h.core.tick()
+        TestSupport.expectEqual(h.published.count, 2)
+        h.clock.now = base + 8.00
+        h.core.tick()
+        TestSupport.expectEqual(h.published.count, 3)
+        for index in 1 ..< h.published.count {
+            let gap = h.published[index].heartbeatAt.timeIntervalSince(h.published[index - 1].heartbeatAt)
+            TestSupport.expect(gap <= 1.05, "between-ticks write stretched heartbeat gap to \(gap) s")
+        }
+    }
+
+    @MainActor
+    private static func testMultipleResultsPurgeAtTheirOwnTTLAfterSessionEnds() {
+        let h = CoreHarness()
+        defer { h.cleanup() }
+        h.transcriber.modelState = .ready
+        // Result 1 written at t = 0 s.
+        h.record(R)
+        h.writeIntent(.finish, R)
+        h.core.reconcile(.intentSignal)
+        h.completeTail()
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.transcriber.pendingCount == 1 }, "R did not start")
+        h.transcriber.complete(.success("first invented phrase"))
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.core.current?.phase == .completed }, "R did not complete")
+        // Result 2 written at t = 30 s.
+        h.clock.now += 30
+        h.keepCaptureFresh()
+        h.record(S)
+        h.writeIntent(.finish, S)
+        h.core.reconcile(.intentSignal)
+        h.completeTail()
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.transcriber.pendingCount == 1 }, "S did not start")
+        h.transcriber.complete(.success("second invented phrase"))
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.core.current?.phase == .completed }, "S did not complete")
+        TestSupport.expectEqual(Set(h.store.resultRequestIDs()), [R, S])
+
+        // Session ends at t = 40 s: slow tick stays active so each result purges at its own TTL.
+        h.clock.now += 10
+        h.core.userEndSession()
+        TestSupport.expectEqual(h.core.session, .inactive)
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .slowDefault)
+
+        // Tick at 1 Hz through t = 61 s: result 1 (t = 0) must already be gone while result 2 (t = 30) stays fresh.
+        for _ in 0 ..< 21 {
+            h.clock.now += 1
+            h.core.tick()
+        }
+        TestSupport.expectEqual(h.store.resultRequestIDs(), [S])
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .slowDefault)
+
+        // Tick at 1 Hz through t = 91 s: result 2 expires, is purged, and the timer stops.
+        for _ in 0 ..< 30 {
+            h.clock.now += 1
+            h.core.tick()
+        }
+        TestSupport.expectEqual(h.store.resultRequestIDs(), [])
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .stopped)
     }
 
     @MainActor

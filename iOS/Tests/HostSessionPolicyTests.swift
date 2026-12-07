@@ -65,8 +65,10 @@ enum HostSessionPolicyTests {
         TestSupport.expectEqual(schedule(pendingResultExpiry: true), .slowDefault)
         TestSupport.expectEqual(schedule(activitySlow: true), .slowDefault)
         TestSupport.expect(HostSessionPolicy.TickSchedule.slowDefault.tolerance > 0, "slow timer lacks tolerance")
-        TestSupport.expect(HostSessionPolicy.TickSchedule.slowDefault.slack >= HostSessionPolicy.TickSchedule.slowDefault.tolerance * 2,
-                           "slow tick slack does not absorb timer tolerance")
+        let slowSlack = HostSessionPolicy.tickSlack(for: .slowDefault, lastTickAt: now, now: now + 1)
+        TestSupport.expect(slowSlack >= 0.9, "slow tick slack does not cover between-ticks writes")
+        let fastDrivenSlack = HostSessionPolicy.tickSlack(for: .slowDefault, lastTickAt: now, now: now + 0.1)
+        TestSupport.expectEqual(fastDrivenSlack, HostSessionPolicy.tickInterval / 2)
         // Fast 10 Hz only while actively starting, recording, closing, recovering capture, or holding an activity wait.
         TestSupport.expectEqual(schedule(session: .starting), .fastDefault)
         TestSupport.expectEqual(schedule(session: .active, dictation: .starting), .fastDefault)
@@ -84,10 +86,14 @@ enum HostSessionPolicyTests {
         TestSupport.expect(!HostSessionPolicy.isDue(last: now, interval: 1, now: now + 0.9), "due early")
         // A 0.1 s timer that fires a little early still keeps the 1 s heartbeat.
         TestSupport.expect(HostSessionPolicy.isDue(last: now, interval: 1, now: now + 0.96), "jitter stretched the heartbeat")
-        // A 1 s slow timer firing 0.1 s late then on time (0.90 s elapsed) still triggers with slow slack.
-        TestSupport.expect(HostSessionPolicy.isDue(last: now, interval: 1, now: now + 0.90,
-                                                   slack: HostSessionPolicy.TickSchedule.slowDefault.slack),
+        // A 1 s slow timer firing 0.1 s late then on time (0.90 s elapsed) or after a between-ticks write (0.74 s)
+        // still triggers with slow-tick slack so the next 1 s tick never stretches the gap to ~1.75-2 s.
+        let slowSlack = HostSessionPolicy.tickSlack(for: .slowDefault, lastTickAt: now, now: now + 0.90)
+        TestSupport.expect(HostSessionPolicy.isDue(last: now, interval: 1, now: now + 0.90, slack: slowSlack),
                            "slow-tick jitter stretched the heartbeat")
+        TestSupport.expect(HostSessionPolicy.isDue(last: now + 0.26, interval: 1, now: now + 1.00,
+                                                   slack: HostSessionPolicy.tickSlack(for: .slowDefault, lastTickAt: now, now: now + 1.00)),
+                           "between-ticks write stretched the heartbeat")
         TestSupport.expect(HostSessionPolicy.isDue(last: now, interval: 0.1, now: now + 0.06), "fast cadence missed")
         TestSupport.expect(!HostSessionPolicy.isDue(last: now, interval: 0.1, now: now + 0.04), "fast cadence too fast")
         TestSupport.expect(HostSessionPolicy.isDue(last: now, interval: 1, now: now - 5), "backward jump not due")
