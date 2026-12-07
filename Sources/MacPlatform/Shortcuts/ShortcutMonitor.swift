@@ -34,7 +34,17 @@ public final class ShortcutMonitor {
     /// Receives the triggers. Held weakly: the monitor never keeps the session alive.
     @ObservationIgnored public weak var handler: (any TriggerHandling)?
 
-    /// How often secure input is checked while a hold is in progress, and otherwise.
+    /// Whether visible UI (the status menu, Settings, or Setup) is displaying shortcut status and needs live secure-
+    /// input polling even while idle. False while the app is idle in the menu bar so macOS App Nap can engage.
+    @ObservationIgnored public var pollsSecureInputWhenIdle = false {
+        didSet {
+            guard pollsSecureInputWhenIdle != oldValue else { return }
+            if pollsSecureInputWhenIdle { checkSecureInput() }
+            updatePolling()
+        }
+    }
+
+    /// How often secure input is checked while a hold is in progress, and while paused or observed by visible UI.
     static let holdPollInterval: TimeInterval = 0.25
     static let idlePollInterval: TimeInterval = 1
 
@@ -47,6 +57,7 @@ public final class ShortcutMonitor {
     @ObservationIgnored private var tapInstalled = false
     @ObservationIgnored private var observing = false
     @ObservationIgnored private var poll: Task<Void, Never>?
+    @ObservationIgnored private var pollInterval: TimeInterval?
     @ObservationIgnored private var recording: CheckedContinuation<ShortcutBinding?, Never>?
     /// Counts recordings, so a cancellation that arrives late ends only the recording it was meant for.
     @ObservationIgnored private var recordingNumber: UInt64 = 0
@@ -75,21 +86,24 @@ public final class ShortcutMonitor {
             observing = true
             interruptions.start { [weak self] in self?.deliver(.systemInterrupted) }
         }
-        guard !tapInstalled else { return }
+        if tapInstalled {
+            checkSecureInput()
+            updatePolling()
+            return
+        }
         tapInstalled = tap.install { [weak self] message in self?.receive(message) ?? false }
         guard tapInstalled else {
             status = .needsAccessibility
             return
         }
         status = isSecureInputEnabled() ? .pausedBySecureInput : .running
-        startPolling()
+        updatePolling()
     }
 
     /// Removes the tap and stops observing. A hold in progress ends as `holdReleased(.interrupted)` and a
     /// recording ends without a binding.
     public func stop() {
-        poll?.cancel()
-        poll = nil
+        stopPolling()
         if tapInstalled {
             tap.remove()
             tapInstalled = false
@@ -106,6 +120,7 @@ public final class ShortcutMonitor {
     public func setBindings(_ new: [ShortcutAction: ShortcutBinding]) {
         bindings = new
         for trigger in matcher.setBindings(new) { deliver(trigger) }
+        updatePolling()
     }
 
     /// Captures the next binding from the keyboard for Settings: a key with the modifiers held with it, or a set
@@ -118,6 +133,7 @@ public final class ShortcutMonitor {
         finishRecording(nil)
         for trigger in matcher.startRecording() { deliver(trigger) }
         isRecording = true
+        updatePolling()
         recordingNumber += 1
         let number = recordingNumber
         return await withTaskCancellationHandler {
@@ -125,6 +141,7 @@ public final class ShortcutMonitor {
                 if Task.isCancelled {
                     matcher.cancelRecording()
                     isRecording = false
+                    updatePolling()
                     continuation.resume(returning: nil)
                 } else {
                     recording = continuation
@@ -157,14 +174,15 @@ public final class ShortcutMonitor {
             Diagnostics.record("shortcuts.tapDisabled")
             tap.reenable()
             interruptMatcher()
+            checkSecureInput()
             return false
         case .key(let raw):
             guard raw.sourceUserData != SyntheticEvents.tag else { return false }
+            if status == .pausedBySecureInput { checkSecureInput() }
             guard let event = KeyEvent(type: raw.type, keyCode: raw.keyCode, flags: raw.flags,
                                        isRepeat: raw.isRepeat, time: clock.now, previous: physicalModifiers)
             else { return false }
             physicalModifiers = event.modifiers
-            let wasHolding = matcher.isHolding
             let response = matcher.handle(event) { [weak self] trigger in
                 self?.handler?.handle(trigger, at: event.time) ?? false
             }
@@ -174,7 +192,7 @@ public final class ShortcutMonitor {
                 case .cancelled: finishRecording(nil)
                 }
             }
-            if matcher.isHolding, !wasHolding { startPolling() }
+            updatePolling()
             return response.consume
         }
     }
@@ -183,7 +201,7 @@ public final class ShortcutMonitor {
 
     /// Reads secure input now. When it has just come on, shortcuts pause, a hold ends as interrupted and a
     /// recording is cancelled; when it has gone off, they run again.
-    func checkSecureInput() {
+    public func checkSecureInput() {
         guard tapInstalled else { return }
         let secure = isSecureInputEnabled()
         switch (status, secure) {
@@ -195,20 +213,43 @@ public final class ShortcutMonitor {
         default:
             break
         }
+        updatePolling()
     }
 
-    /// Checks secure input every second, and four times a second while a hold is in progress, so a hold never
-    /// outlives the keyboard being taken away.
-    private func startPolling() {
-        poll?.cancel()
+    /// Polls secure input while a hold is in progress (0.25 s), while any key or modifier is believed down (1 s, so a
+    /// key-up swallowed by secure input still triggers `interrupt()`), while paused by secure input (1 s), while
+    /// recording a binding (1 s), or while visible UI displays shortcut status (1 s). Idle with no keys down runs no
+    /// timer at all so macOS App Nap can engage.
+    private var desiredPollInterval: TimeInterval? {
+        guard tapInstalled else { return nil }
+        if matcher.isHolding { return Self.holdPollInterval }
+        if matcher.hasKeysDown || status == .pausedBySecureInput || isRecording || pollsSecureInputWhenIdle {
+            return Self.idlePollInterval
+        }
+        return nil
+    }
+
+    private func updatePolling() {
+        guard let wanted = desiredPollInterval else {
+            stopPolling()
+            return
+        }
+        guard poll == nil || pollInterval != wanted else { return }
+        stopPolling()
+        pollInterval = wanted
         poll = Task { [weak self, clock] in
             while !Task.isCancelled {
-                let interval = self?.matcher.isHolding == true ? Self.holdPollInterval : Self.idlePollInterval
-                do { try await clock.sleep(for: interval) } catch { return }
-                guard let self else { return }
+                do { try await clock.sleep(for: wanted) } catch { return }
+                guard let self, !Task.isCancelled else { return }
                 self.checkSecureInput()
             }
         }
+    }
+
+    private func stopPolling() {
+        poll?.cancel()
+        poll = nil
+        pollInterval = nil
     }
 
     // MARK: - Delivery
@@ -228,6 +269,7 @@ public final class ShortcutMonitor {
         isRecording = false
         let continuation = recording
         recording = nil
+        updatePolling()
         continuation?.resume(returning: binding)
     }
 }

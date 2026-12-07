@@ -72,8 +72,8 @@ extension NSRunningApplication: FrontApp {
     }
 }
 
-/// The app's windows: the main window, setup and the notices' text. Each is made once and kept while
-/// the app runs.
+/// The app's windows: the main window, setup and the notices' text. The main window is kept so reopening preserves its
+/// frame; auxiliary windows (setup and notices) are released cleanly when closed.
 /// The presenter knows which are open, from the first time each is shown until it closes, by whatever means: its
 /// close button, ⌘W or Close in the Window menu, or Done in setup. A minimised window is still open. Sorello is in the
 /// Dock exactly while one is open (ARCHITECTURE.md, section 8, "Windows").
@@ -85,7 +85,7 @@ final class WindowPresenter {
     private(set) var open: [AppWindow] = []
     /// The latest ordinary app other than Sorello to have been in front: the one to hand the front back to.
     private var previous: (any FrontApp)?
-    private var observers: [any NSObjectProtocol] = []
+    private var observers: [AppWindow: [any NSObjectProtocol]] = [:]
     /// Hears each window open, as it goes from closed to open, after the presenter has counted it open. A window
     /// brought forward while it is open is not heard again.
     var onOpen: (AppWindow) -> Void = { _ in }
@@ -97,7 +97,9 @@ final class WindowPresenter {
     }
 
     isolated deinit {
-        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        for tokens in observers.values {
+            for observer in tokens { NotificationCenter.default.removeObserver(observer) }
+        }
     }
 
     /// Whether Sorello is in the Dock: one of its windows is open.
@@ -174,20 +176,29 @@ final class WindowPresenter {
 
     /// Hears `window` close, and become key when the user clicks it, for as long as the presenter keeps it.
     private func watch(_ window: NSWindow, as id: AppWindow) -> NSWindow {
+        releaseWindow(id)
         made[id] = window
         let center = NotificationCenter.default
-        observers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window,
-                                            queue: nil) { [weak self] _ in
+        let willClose = center.addObserver(forName: NSWindow.willCloseNotification, object: window,
+                                           queue: nil) { [weak self] _ in
             MainActor.assumeIsolated { self?.closed(id) }
-        })
-        observers.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window,
-                                            queue: nil) { [weak self] _ in
+        }
+        let didBecomeKey = center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window,
+                                              queue: nil) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.isOpen(id) else { return }
                 self.markInFront(id)
             }
-        })
+        }
+        observers[id] = [willClose, didBecomeKey]
         return window
+    }
+
+    private func releaseWindow(_ id: AppWindow) {
+        if let tokens = observers.removeValue(forKey: id) {
+            for token in tokens { NotificationCenter.default.removeObserver(token) }
+        }
+        made.removeValue(forKey: id)
     }
 
     /// The last window to close makes Sorello a menu-bar app again and, if it was in front, asks for the app that was
@@ -205,6 +216,12 @@ final class WindowPresenter {
     private func closed(_ id: AppWindow) {
         guard isOpen(id) else { return }
         open.removeAll { $0 == id }
+        switch id {
+        case .setup, .notice:
+            releaseWindow(id)
+        case .main:
+            break
+        }
         onClose(id)
         guard !isInDock else { return }
         dock.leaveDock()

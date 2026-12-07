@@ -230,10 +230,20 @@ final class AppComposition {
         download?.cancel()
     }
 
+    /// Re-reads Accessibility trust on demand (when the menu or a window opens) so a change made while the app was
+    /// inactive is never hidden behind a cached value, and wakes the trust stream so it resumes polling if revoked.
+    func refreshAccessibility() {
+        platform.accessibility.recheck()
+        let trusted = platform.accessibility.isTrusted
+        guard live.accessibilityTrusted != trusted else { return }
+        live.accessibilityTrusted = trusted
+        if trusted { platform.shortcuts.start() }
+    }
+
     /// The app came to the front: the user may have changed a permission or a login item in System Settings.
     func becameActive() {
         runtime.refreshMicrophoneAccess()
-        live.accessibilityTrusted = platform.accessibility.isTrusted
+        refreshAccessibility()
         live.screenRecordingGranted = screenNotes?.permission.isGranted ?? false
         platform.shortcuts.start()
         platform.loginItem.refresh()
@@ -340,7 +350,7 @@ final class AppComposition {
             }
         })
         following.append(Following {
-            if runtime.state.engine == .failed(.modelMissing) && live.modelDownload == .installed { download.refresh() }
+            if runtime.engine == .failed(.modelMissing) && live.modelDownload == .installed { download.refresh() }
         })
     }
 

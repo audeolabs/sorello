@@ -72,15 +72,75 @@ public struct ShortcutFormatter: Sendable {
 /// A keyboard layout's key map, copied once from the Text Input Sources service so it can be read on any thread.
 public struct KeyboardLayoutSnapshot: KeyboardLayout {
     private let layoutData: Data?
+    private let keyboardType: UInt32
+
+    /// Per-instance cache of the current layout snapshot, keyed by active input source IDs and hardware keyboard
+    /// type so layout switches take effect immediately even while the app is inactive. Holds no shared singleton state.
+    @MainActor
+    public final class Cache {
+        struct Key: Equatable {
+            let layoutID: String
+            let asciiLayoutID: String?
+            let keyboardType: UInt32
+        }
+
+        private let readKey: @MainActor () -> Key?
+        private let resolve: @MainActor () -> KeyboardLayoutSnapshot
+        private var entry: (key: Key, snapshot: KeyboardLayoutSnapshot)?
+
+        public convenience init() {
+            self.init(readKey: KeyboardLayoutSnapshot.currentSourceKey, resolve: KeyboardLayoutSnapshot.current)
+        }
+
+        init(readKey: @escaping @MainActor () -> Key?, resolve: @escaping @MainActor () -> KeyboardLayoutSnapshot) {
+            self.readKey = readKey
+            self.resolve = resolve
+        }
+
+        public func current() -> KeyboardLayoutSnapshot {
+            guard let key = readKey() else {
+                entry = nil
+                return resolve()
+            }
+            if let entry, entry.key == key { return entry.snapshot }
+            let snapshot = resolve()
+            entry = (key, snapshot)
+            return snapshot
+        }
+    }
+
+    /// Creates an isolated cached lookup closure backed by its own `Cache` instance.
+    @MainActor
+    public static func cachedLookup() -> @MainActor () -> KeyboardLayoutSnapshot {
+        let cache = Cache()
+        return { cache.current() }
+    }
 
     /// The layout the user is typing with now, or the ASCII-capable one if the current input source has no key
     /// map (some input methods). Text Input Sources must be asked on the main thread.
     @MainActor
     public static func current() -> KeyboardLayoutSnapshot {
+        let keyboardType = UInt32(LMGetKbdType())
         let current = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()
-        if let current, let data = layoutData(of: current) { return KeyboardLayoutSnapshot(layoutData: data) }
+        if let current, let data = layoutData(of: current) {
+            return KeyboardLayoutSnapshot(layoutData: data, keyboardType: keyboardType)
+        }
         let ascii = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue()
-        return KeyboardLayoutSnapshot(layoutData: ascii.flatMap(layoutData(of:)))
+        return KeyboardLayoutSnapshot(layoutData: ascii.flatMap(layoutData(of:)), keyboardType: keyboardType)
+    }
+
+    @MainActor
+    private static func currentSourceKey() -> Cache.Key? {
+        guard let current = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let layoutID = inputSourceID(of: current) else { return nil }
+        let ascii = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue()
+        let asciiID = ascii.flatMap(inputSourceID(of:))
+        return Cache.Key(layoutID: layoutID, asciiLayoutID: asciiID, keyboardType: UInt32(LMGetKbdType()))
+    }
+
+    private static func inputSourceID(of source: TISInputSource) -> String? {
+        guard let property = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return nil }
+        return Unmanaged<CFString>.fromOpaque(property).takeUnretainedValue() as String
     }
 
     /// An installed layout by its input source identifier, such as `com.apple.keylayout.German`, or nil if there
@@ -91,11 +151,12 @@ public struct KeyboardLayoutSnapshot: KeyboardLayout {
         guard let list = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],
               let source = list.first, let data = Self.layoutData(of: source)
         else { return nil }
-        self.init(layoutData: data)
+        self.init(layoutData: data, keyboardType: UInt32(LMGetKbdType()))
     }
 
-    private init(layoutData: Data?) {
+    private init(layoutData: Data?, keyboardType: UInt32) {
         self.layoutData = layoutData
+        self.keyboardType = keyboardType
     }
 
     private static func layoutData(of source: TISInputSource) -> Data? {
@@ -112,7 +173,7 @@ public struct KeyboardLayoutSnapshot: KeyboardLayout {
             guard let base = raw.baseAddress else { return OSStatus(paramErr) }
             return UCKeyTranslate(
                 base.assumingMemoryBound(to: UCKeyboardLayout.self), code, UInt16(kUCKeyActionDisplay), 0,
-                UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysMask), &deadKeyState,
+                keyboardType, OptionBits(kUCKeyTranslateNoDeadKeysMask), &deadKeyState,
                 characters.count, &length, &characters)
         }
         guard status == noErr, length > 0 else { return nil }

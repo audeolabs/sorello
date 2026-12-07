@@ -323,6 +323,22 @@ final class FakeApp: FrontApp {
         #expect(!presenter.isInDock)
         #expect(dock.take() == [])
     }
+
+    @Test func closedAuxiliaryWindowsAreReleasedWhileMainWindowIsKept() throws {
+        showMain()
+        showSetup()
+        showNotice("Licence")
+        #expect(presenter.window(.main) != nil)
+        #expect(presenter.window(.setup) != nil)
+        #expect(presenter.window(.notice("Licence")) != nil)
+
+        presenter.closeSetup()
+        try clickClose(.notice("Licence"))
+        try clickClose(.main)
+        #expect(presenter.window(.setup) == nil, "closed setup window is released")
+        #expect(presenter.window(.notice("Licence")) == nil, "closed notice window is released")
+        #expect(presenter.window(.main) != nil, "main window is kept to preserve its frame")
+    }
 }
 
 /// A microphone that has never been asked for, whose prompt waits for the test to answer it.

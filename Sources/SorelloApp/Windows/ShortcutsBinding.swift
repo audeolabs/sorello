@@ -9,7 +9,7 @@ extension WindowModels {
     /// shown under the recorder until the next attempt.
     func connectShortcuts() {
         let shortcuts = main.shortcuts, app = self.app
-        follow { [unowned self] in
+        follow(for: .main) { [unowned self] in
             shortcuts.recorders = recorders()
             shortcuts.doubleTap = DoubleTapChoice(app.settings.doubleTap)
             shortcuts.promptTag = app.settings.promptTag
@@ -94,7 +94,7 @@ extension WindowModels {
     /// whose field the view owns. Done marks setup finished and closes it.
     func connectSetup() {
         let setup = self.setup, app = self.app
-        follow { [unowned self] in
+        follow(for: .setup) { [unowned self] in
             let status = self.status
             setup.microphone = status.microphone
             setup.accessibility = status.accessibility

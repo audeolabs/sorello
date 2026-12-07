@@ -11,7 +11,7 @@ extension WindowModels {
         let general = main.general, app = self.app
         general.hardware = ModelHardware(app.speech.compute)
         general.offersUpdates = app.updater != nil
-        follow { [unowned self] in
+        follow(for: .main) { [unowned self] in
             general.modelName = app.info.modelName ?? String(localized: "Speech model",
                                                              comment: "General: the model's row, when it has no name")
             general.status = status

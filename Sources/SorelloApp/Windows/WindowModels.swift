@@ -17,18 +17,27 @@ final class WindowModels {
     /// The Transcribe screen's model, which runs its transcriptions.
     let transcribe: TranscribeBinding
 
+    enum BindingScope {
+        case menu, main, setup
+    }
+
     let app: AppComposition
     let player = RunLogPlayer()
-    private var following: [Following] = []
+    private let pauseClosedWindows: Bool
+    private var menuFollowing: [Following] = []
+    private var mainFollowing: [Following] = []
+    private var setupFollowing: [Following] = []
     /// Counts shortcut recordings, so a recording that ends late cannot end the one after it.
     var recordingNumber: UInt64 = 0
     /// The shortcut recording in progress, if any.
     var recording: Task<Void, Never>?
 
-    init(app: AppComposition) {
+    init(app: AppComposition, pauseClosedWindows: Bool = false) {
         self.app = app
-        let status = AppStatus(session: app.runtime.state, download: app.download?.current,
-                               modelSize: app.download?.size ?? 0, accessibilityTrusted: app.live.accessibilityTrusted,
+        self.pauseClosedWindows = pauseClosedWindows
+        let status = AppStatus(engine: app.runtime.engine, microphone: app.runtime.microphone,
+                               download: app.download?.current, modelSize: app.download?.size ?? 0,
+                               accessibilityTrusted: app.live.accessibilityTrusted,
                                shortcuts: app.platform.shortcuts.status)
         menu = StatusMenuModel(appName: app.info.name, status: status, shortcuts: [:], hasLastDictation: false)
         let speech = app.speech
@@ -66,35 +75,82 @@ final class WindowModels {
         player.onStop = { [weak self] in self?.app.live.playingID = nil }
     }
 
-    /// A window has opened. The main window's opening lets the Transcribe screen take files.
+    /// A window has opened. Resumes its live bindings so it reflects current state immediately; for the main window,
+    /// also lets the Transcribe screen take files.
     func windowOpened(_ window: AppWindow) {
-        if window == .main { transcribe.windowOpened() }
+        switch window {
+        case .main:
+            app.refreshAccessibility()
+            for loop in mainFollowing { loop.resume() }
+            transcribe.windowOpened()
+        case .setup:
+            app.refreshAccessibility()
+            for loop in setupFollowing { loop.resume() }
+        case .notice:
+            break
+        }
     }
 
-    /// A window has closed. The main window's closing stops what the Transcribe screen is doing and forgets its text.
+    /// A window has closed. Pauses its live bindings when `pauseClosedWindows` is enabled; for the main window, also
+    /// stops what the Transcribe screen is doing and forgets its text.
     func windowClosed(_ window: AppWindow) {
-        if window == .main { transcribe.windowClosed() }
+        switch window {
+        case .main:
+            if pauseClosedWindows { for loop in mainFollowing { loop.pause() } }
+            transcribe.windowClosed()
+        case .setup:
+            if pauseClosedWindows { for loop in setupFollowing { loop.pause() } }
+        case .notice:
+            break
+        }
+    }
+
+    /// Refreshes the menu model synchronously before AppKit builds its items.
+    func refreshMenu() {
+        app.refreshAccessibility()
+        for loop in menuFollowing { loop.refresh() }
+    }
+
+    /// The status menu opened: keep its items live while open.
+    func menuOpened() {
+        app.refreshAccessibility()
+        for loop in menuFollowing { loop.resume() }
+    }
+
+    /// The status menu closed: pause its observation loop while closed.
+    func menuClosed() {
+        guard pauseClosedWindows else { return }
+        for loop in menuFollowing { loop.pause() }
     }
 
     /// Stops keeping the models current, as the app quits, and any file being transcribed.
     func stop() {
         transcribe.windowClosed()
-        for loop in following { loop.stop() }
-        following = []
+        for loop in menuFollowing + mainFollowing + setupFollowing { loop.stop() }
+        menuFollowing = []
+        mainFollowing = []
+        setupFollowing = []
         player.stop()
         app.platform.shortcuts.cancelRecording()
     }
 
-    /// Keeps `apply` current with whatever it reads.
-    func follow(_ apply: @escaping @MainActor () -> Void) {
-        following.append(Following(apply))
+    /// Keeps `apply` current with whatever it reads, scoped to `scope` so closed windows can be paused.
+    func follow(for scope: BindingScope, _ apply: @escaping @MainActor () -> Void) {
+        let loop = Following(apply, paused: pauseClosedWindows)
+        switch scope {
+        case .menu: menuFollowing.append(loop)
+        case .main: mainFollowing.append(loop)
+        case .setup: setupFollowing.append(loop)
+        }
     }
 
-    /// The status every window shows, from the session, the model's download, the Accessibility reading and the
-    /// shortcuts.
+    /// The status every window shows, from the session's engine and microphone readiness, the model's download,
+    /// Accessibility and the shortcuts. Reading `engine` and `microphone` rather than `state` avoids waking windows
+    /// on every dictation phase transition.
     var status: AppStatus {
-        AppStatus(session: app.runtime.state, download: app.live.modelDownload, modelSize: app.download?.size ?? 0,
-                  accessibilityTrusted: app.live.accessibilityTrusted, shortcuts: app.platform.shortcuts.status)
+        AppStatus(engine: app.runtime.engine, microphone: app.runtime.microphone, download: app.live.modelDownload,
+                  modelSize: app.download?.size ?? 0, accessibilityTrusted: app.live.accessibilityTrusted,
+                  shortcuts: app.platform.shortcuts.status)
     }
 
     /// Key caps for the current keyboard layout.
@@ -104,10 +160,10 @@ final class WindowModels {
 
     private func connectMenu() {
         let menu = self.menu, app = self.app, transcribe = self.transcribe
-        follow { [unowned self] in
+        follow(for: .menu) { [unowned self] in
             menu.status = status
             menu.shortcuts = KeyCombo.all(app.settings.shortcutBindings, formatter: formatter)
-            menu.hasLastDictation = app.runtime.state.lastText != nil
+            menu.hasLastDictation = app.runtime.hasLastText
             menu.updates = Updates.row(app.updater)
         }
         menu.actions = StatusMenuActions(

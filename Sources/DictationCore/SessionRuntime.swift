@@ -45,6 +45,12 @@ public final class SessionRuntime: TriggerHandling {
     /// All dictation state. Observable, so the app can follow it.
     public private(set) var state = SessionState()
 
+    /// Granular observable projections of slow-changing fields of `state`, so windows and menus that only care about
+    /// permissions, engine readiness, or whether Paste Again has text are not woken on every dictation phase change.
+    public private(set) var microphone: MicrophoneAccess = .unknown
+    public private(set) var engine: EngineReadiness = .preparing
+    public private(set) var hasLastText = false
+
     /// What the pill shows now.
     public var pill: PillContent { PillContent(state) }
 
@@ -106,6 +112,7 @@ public final class SessionRuntime: TriggerHandling {
     @discardableResult
     public func handle(_ trigger: TriggerEvent, at time: TimeInterval) -> Bool {
         let outcome = Session.handle(&state, trigger, at: time, settings: settings())
+        syncObservedFields()
         pending += outcome.effects
         if !pending.isEmpty && !flushScheduled {
             flushScheduled = true
@@ -134,7 +141,15 @@ public final class SessionRuntime: TriggerHandling {
 
     fileprivate func send(_ event: SessionEvent) {
         pending += Session.reduce(&state, event, settings: settings())
+        syncObservedFields()
         flush()
+    }
+
+    private func syncObservedFields() {
+        if microphone != state.microphone { microphone = state.microphone }
+        if engine != state.engine { engine = state.engine }
+        let hasLast = state.lastText != nil
+        if hasLastText != hasLast { hasLastText = hasLast }
     }
 
     /// Performs the pending effects in order. Re-entrant calls (an effect's hook sending an event) only add to the

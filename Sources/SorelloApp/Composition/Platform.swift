@@ -40,6 +40,7 @@ extension PasteboardInserter: AppInserting {}
 protocol ShortcutService: AnyObject {
     var status: ShortcutMonitor.Status { get }
     var handler: (any TriggerHandling)? { get set }
+    var pollsSecureInputWhenIdle: Bool { get set }
     func start()
     func stop()
     func setBindings(_ bindings: [ShortcutAction: ShortcutBinding])
@@ -64,6 +65,12 @@ extension LoginItem: LoginItemControlling {}
 protocol AccessibilityTrust: Sendable {
     var isTrusted: Bool { get }
     func changes() -> AsyncStream<Bool>
+    /// Wakes any active `changes()` stream to re-read trust now.
+    func recheck()
+}
+
+extension AccessibilityTrust {
+    func recheck() {}
 }
 
 extension AccessibilityPermission: AccessibilityTrust {}
@@ -116,13 +123,14 @@ struct AppPlatform {
         let reader = AccessibilityTextFieldReader()
         let microphone = MicrophonePermission()
         let grant = AccessibilityGrant()
+        let keyboardLayout = KeyboardLayoutSnapshot.cachedLookup()
         return AppPlatform(
             capture: MicrophoneCapture(clock: clock), microphone: microphone, frontmostApp: FrontmostApp(),
             inserter: PasteboardInserter.system(reader: reader), fieldReader: reader,
             accessibility: AccessibilityPermission(clock: clock),
             shortcuts: ShortcutMonitor(bindings: [:], clock: clock), loginItem: LoginItem(),
             microphones: AudioInputDevices(),
-            keyboard: { ShortcutFormatter(layout: KeyboardLayoutSnapshot.current()) }, clock: clock,
+            keyboard: { ShortcutFormatter(layout: keyboardLayout()) }, clock: clock,
             system: SystemActions(
                 open: { NSWorkspace.shared.open($0) },
                 copy: { text in

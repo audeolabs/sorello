@@ -262,5 +262,68 @@ import Testing
         #expect(!harness.shortcuts.isRecording)
         #expect(!shortcuts.recorder(.pasteAgain).isRecording)
     }
+
+    /// Normal dictation state transitions (starting, recording, draining, transcribing, inserting, idle) must not wake
+    /// menu, General, or Setup status bindings once the first dictation has set `hasLastText`.
+    @Test func dictationStateTransitionsDoNotWakeWindowOrMenuBindings() async throws {
+        let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
+        var keyboardReads = 0
+        let harness = Harness(directory: directory.url, defaults: suite.defaults, keyboard: {
+            keyboardReads += 1
+            return ShortcutFormatter(layout: NoKeys())
+        })
+        harness.app.start()
+        await eventually { harness.app.runtime.engine == .ready }
+        // First dictation transitions hasLastText from false -> true once.
+        await harness.dictate()
+        await eventually { harness.app.runtime.hasLastText && harness.app.runtime.state.capture == .idle && harness.app.runtime.state.pipeline.isEmpty }
+        // Let any queued observation turns settle.
+        for _ in 0..<20 { await Task.yield() }
+
+        let before = keyboardReads
+        await harness.dictate()
+        await eventually { harness.inserter.composed.count == 2 && harness.app.runtime.state.pipeline.isEmpty }
+        for _ in 0..<20 { await Task.yield() }
+        #expect(keyboardReads == before, "dictation phase transitions must not wake menu or setup bindings")
+    }
+
+    @Test func pausedClosedWindowBindingsSkipUpdatesWhileClosedAndSyncOnOpen() async throws {
+        let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
+        let harness = Harness(directory: directory.url, defaults: suite.defaults)
+        let paused = WindowModels(app: harness.app, pauseClosedWindows: true)
+        defer { paused.stop() }
+        harness.app.start()
+        await eventually { harness.app.runtime.engine == .ready }
+        await harness.dictate()
+        await eventually { harness.app.history.entries.count == 1 }
+        for _ in 0..<20 { await Task.yield() }
+
+        // Main window and menu are closed, so their bindings did not churn while closed.
+        #expect(paused.main.runLog.items.isEmpty)
+        #expect(!paused.menu.hasLastDictation)
+
+        // Opening refreshes synchronously and resumes live tracking.
+        paused.windowOpened(.main)
+        #expect(paused.main.runLog.items.count == 1)
+        paused.refreshMenu()
+        #expect(paused.menu.hasLastDictation)
+
+        // Closing pauses tracking again.
+        paused.windowClosed(.main)
+        harness.app.settings.spokenDelimiters = true
+        for _ in 0..<20 { await Task.yield() }
+        #expect(paused.main.general.isOn(.spokenDelimiters) == false)
+        paused.windowOpened(.main)
+        #expect(paused.main.general.isOn(.spokenDelimiters) == true)
+
+        // Revoking Accessibility while inactive is picked up immediately when the menu or main window refreshes.
+        harness.trust.set(false)
+        paused.refreshMenu()
+        #expect(paused.menu.status.accessibility == .missing)
+        paused.windowClosed(.main)
+        harness.trust.set(true)
+        paused.windowOpened(.main)
+        #expect(paused.main.general.status.accessibility == .granted)
+    }
 }
 

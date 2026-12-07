@@ -12,6 +12,10 @@ import Observation
 public final class StatusMenuController: NSObject, NSMenuDelegate {
     /// The menu, for the status item.
     public let menu = NSMenu()
+    /// Called just before `menuNeedsUpdate` refreshes the menu items, so the app can sync `model` on demand.
+    public var onWillUpdate: (() -> Void)?
+    /// Called when the menu opens (`true`) and closes (`false`).
+    public var onOpenChanged: ((Bool) -> Void)?
     private let model: StatusMenuModel
     /// Each row as it is shown, with its item, in the menu's order.
     private var shown: [(row: StatusMenuRow, item: NSMenuItem)] = []
@@ -62,16 +66,19 @@ public final class StatusMenuController: NSObject, NSMenuDelegate {
     // MARK: NSMenuDelegate
 
     public func menuNeedsUpdate(_ menu: NSMenu) {
+        onWillUpdate?()
         update()
     }
 
     public func menuWillOpen(_ menu: NSMenu) {
         isOpen = true
+        onOpenChanged?(true)
         observe()
     }
 
     public func menuDidClose(_ menu: NSMenu) {
         isOpen = false
+        onOpenChanged?(false)
     }
 
     /// While the menu is open, updates it after each change to the values it was made from.

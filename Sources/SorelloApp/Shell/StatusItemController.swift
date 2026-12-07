@@ -9,9 +9,12 @@ final class StatusItemController {
     private let item: NSStatusItem
     private let menu: StatusMenuController
 
-    init(model: StatusMenuModel, appName: String) {
+    init(model: StatusMenuModel, appName: String, onWillUpdate: (() -> Void)? = nil,
+         onOpenChanged: ((Bool) -> Void)? = nil) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         menu = StatusMenuController(model: model)
+        menu.onWillUpdate = onWillUpdate
+        menu.onOpenChanged = onOpenChanged
         if let button = item.button {
             button.image = SorelloMarkImages.menuBarIcon()
             button.imagePosition = .imageOnly
