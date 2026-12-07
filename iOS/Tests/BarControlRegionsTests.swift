@@ -14,6 +14,7 @@ enum BarControlRegionsTests {
             ("anOlderOwnersGeometryUpdateDoesNotOverrideTheNewer", testAnOlderOwnersGeometryUpdateDoesNotOverrideTheNewer),
             ("reappearingAtTheSameFrameRestoresWithoutDuplicate", testReappearingAtTheSameFrameRestoresWithoutDuplicate),
             ("captureEndedGuardsAllActiveStartOwners", testCaptureEndedGuardsAllActiveStartOwners),
+            ("oneOwnersLingerNeverOverwritesAnothers", testOneOwnersLingerNeverOverwritesAnothers),
         ]
     }
 
@@ -150,5 +151,21 @@ enum BarControlRegionsTests {
         TestSupport.expectEqual(guardRect?.x, wide.x - inset)
         TestSupport.expectEqual(guardRect?.maxX, max(wide.maxX, narrow.maxX) + inset)
         TestSupport.expectEqual(guardRect?.maxY, wide.maxY)
+    }
+
+    private static func testOneOwnersLingerNeverOverwritesAnothers() {
+        var regions = BarControlRegions()
+        let first = BarControlRegions.Owner()
+        let second = BarControlRegions.Owner()
+        let moved = KeyRect(x: 80, y: 12, width: 100, height: 30)
+        // First owner moves off `insert` at t=1 (lingers until 1.6); second owner moves off `slid` at t=1.1 (lingers until 1.7).
+        regions.set("strip", insert, owner: first, now: 0)
+        regions.set("strip", slid, owner: second, now: 0.5)
+        regions.set("strip", moved, owner: first, now: 1.0)
+        regions.set("strip", moved, owner: second, now: 1.1)
+        // Both lingered frames stay protected until their own expiry times.
+        TestSupport.expectEqual(Set(regions.rects(now: 1.5).map(\.x)), [54, 80, 130])
+        TestSupport.expectEqual(Set(regions.rects(now: 1.65).map(\.x)), [54, 80])
+        TestSupport.expectEqual(Set(regions.rects(now: 1.75).map(\.x)), [80])
     }
 }

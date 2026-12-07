@@ -25,6 +25,11 @@ struct BarControlRegions: Equatable, Sendable {
         var rect: KeyRect
     }
 
+    private struct LeftKey: Hashable, Sendable {
+        var id: String
+        var owner: Owner
+    }
+
     private struct Left: Equatable, Sendable {
         var rect: KeyRect
         var until: TimeInterval
@@ -32,7 +37,8 @@ struct BarControlRegions: Equatable, Sendable {
 
     /// Active instances per control id, in registration order; the newest instance defines `frame(of:)`.
     private var active: [String: [Entry]] = [:]
-    private var left: [String: Left] = [:]
+    /// Last departed frame per control instance, kept for `linger` seconds and pruned as newer departures arrive.
+    private var left: [LeftKey: Left] = [:]
     /// How long after a recording ends Stop's former area takes no tap and Cancel ignores taps: a double tap's second
     /// tap, or one the user thinks did not register, and longer than Cancel's slide beside the wait's pill.
     static let stopGuard: TimeInterval = 0.45
@@ -43,17 +49,18 @@ struct BarControlRegions: Equatable, Sendable {
 
     /// The control `id`'s instance `owner` is now at `rect`, or gone (nil).
     mutating func set(_ id: String, _ rect: KeyRect?, owner: Owner = .default, now: TimeInterval) {
+        let key = LeftKey(id: id, owner: owner)
         if let rect {
             var entries = active[id] ?? []
             if let index = entries.firstIndex(where: { $0.owner == owner }) {
                 let old = entries[index].rect
                 guard old != rect else { return }
-                left[id] = Left(rect: old, until: now + Self.linger)
+                recordLeft(old, for: key, now: now)
                 entries[index].rect = rect
                 active[id] = entries
             } else {
-                if entries.isEmpty, left[id]?.rect == rect {
-                    left.removeValue(forKey: id)
+                if left[key]?.rect == rect {
+                    left.removeValue(forKey: key)
                 }
                 entries.append(Entry(owner: owner, rect: rect))
                 active[id] = entries
@@ -64,13 +71,18 @@ struct BarControlRegions: Equatable, Sendable {
         let removed = entries.remove(at: index)
         if entries.isEmpty {
             active.removeValue(forKey: id)
-            left[id] = Left(rect: removed.rect, until: now + Self.linger)
+            recordLeft(removed.rect, for: key, now: now)
         } else {
             active[id] = entries
             if entries.last?.rect != removed.rect {
-                left[id] = Left(rect: removed.rect, until: now + Self.linger)
+                recordLeft(removed.rect, for: key, now: now)
             }
         }
+    }
+
+    private mutating func recordLeft(_ rect: KeyRect, for key: LeftKey, now: TimeInterval) {
+        left = left.filter { $0.value.until > now }
+        left[key] = Left(rect: rect, until: now + Self.linger)
     }
 
     /// The recording ended: Stop was tapped (called with the tap, before the bar moves), or the host ended it (called
@@ -80,7 +92,8 @@ struct BarControlRegions: Equatable, Sendable {
     mutating func captureEnded(now: TimeInterval) {
         guardUntil = now + Self.stopGuard
         let activeStarts = active["start"]?.map(\.rect) ?? []
-        let frames = activeStarts + [left["start"].flatMap { $0.until > now ? $0.rect : nil }, stopGuard(now: now)].compactMap { $0 }
+        let leftStarts = left.compactMap { $0.key.id == "start" && $0.value.until > now ? $0.value.rect : nil }
+        let frames = activeStarts + leftStarts + (stopGuard(now: now).map { [$0] } ?? [])
         guarded = frames.reduce(nil as KeyRect?) { union, frame in
             let inset = KeyboardMetrics.startHitInset
             let widened = KeyRect(x: frame.x - inset, y: frame.y, width: frame.width + 2 * inset, height: frame.height)
