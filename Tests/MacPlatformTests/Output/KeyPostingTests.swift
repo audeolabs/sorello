@@ -1,6 +1,8 @@
+import Carbon.HIToolbox
 import CoreGraphics
 import DictationCore
-import MacPlatform
+import Foundation
+@testable import MacPlatform
 import Testing
 
 /// The events the real poster would send, built but never posted, and the choice of paste key.
@@ -35,6 +37,45 @@ import Testing
     }
 
     @MainActor @Test func theCurrentLayoutGivesAKey() {
-        #expect(PasteKey.current() < 128)
+        let lookup = PasteKey.cachedLookup()
+        let first = lookup()
+        let second = lookup()
+        #expect(first < 128)
+        #expect(first == second)
+        #expect(first == PasteKey.current())
+    }
+
+    @MainActor @Test func pasteKeyCacheInvalidatesImmediatelyWhenInputSourceChanges() {
+        @MainActor final class State {
+            var key: PasteKey.Cache.Key? = .init(layoutID: "com.apple.keylayout.US",
+                                                 asciiLayoutID: "com.apple.keylayout.US", keyboardType: 40)
+            var resolvedKey: UInt16 = KeyCode.ansiV
+            var resolves = 0
+        }
+        let state = State()
+        let cache = PasteKey.Cache(readKey: { state.key }, resolve: {
+            state.resolves += 1
+            return state.resolvedKey
+        })
+
+        // Same input source hits cache.
+        #expect(cache.current() == KeyCode.ansiV)
+        #expect(cache.current() == KeyCode.ansiV)
+        #expect(state.resolves == 1)
+
+        // Switching to Dvorak invalidates immediately without relying on distributed notifications.
+        state.key = .init(layoutID: "com.apple.keylayout.Dvorak", asciiLayoutID: "com.apple.keylayout.US",
+                          keyboardType: 40)
+        state.resolvedKey = 47
+        #expect(cache.current() == 47)
+        #expect(cache.current() == 47)
+        #expect(state.resolves == 2)
+
+        // Missing source ID bypasses cache instead of returning a stale key.
+        state.key = nil
+        state.resolvedKey = KeyCode.ansiV
+        #expect(cache.current() == KeyCode.ansiV)
+        #expect(cache.current() == KeyCode.ansiV)
+        #expect(state.resolves == 4)
     }
 }

@@ -645,7 +645,12 @@ same file with the same dictionary and rules gives the same text in both.
 - A hold ends as `holdReleased(interrupted)` when the system disables the
   tap (the adapter enables it again), when secure input begins, or when
   the bindings change under it. While secure input is on, the adapter
-  reports that shortcuts are paused.
+  reports that shortcuts are paused. Secure input is polled while a hold
+  is active, while any key or modifier is believed down (so a key-up
+  swallowed by secure input still interrupts cleanly), while paused by
+  secure input, while recording a binding, or while visible UI shows
+  shortcut status; when idle with no keys down, polling stops so App Nap
+  can engage.
 - When the session is locked or switched to another user, and when the Mac
   is about to sleep, the adapter sends `systemInterrupted`, whatever the
   shortcut mode, so a toggle recording does not go on behind a lock
@@ -742,9 +747,12 @@ a time:
    not the active one or is going to sleep (`screenLocked`), or the app
    has no Accessibility (`accessibilityMissing`), it can go only to the
    clipboard: nothing will be posted, and no field is read.
-   Otherwise find the focused field of the app in front and read up to 16
-   UTF-16 units each side of the selection (nothing, for a secure or
-   unreadable field; the paste still goes ahead).
+   Otherwise find the focused field of the app in front (capturing it
+   verifies focus and a non-secure subrole before the first selection and
+   character-count read, which may be batched on the element) and read up
+   to 16 UTF-16 units each side of the selection, re-checking focus and
+   subrole before every subsequent read and after the last one (nothing,
+   for a secure or unreadable field; the paste still goes ahead).
 3. Call `compose` once, with that destination. Then classify what it
    returned, before touching the clipboard:
    - no text and no Return: `nothingToInsert`;
@@ -767,10 +775,12 @@ a time:
 5. With text: if restoring, snapshot every item and type on the
    pasteboard. Write the text, marked transient when it will be restored
    so clipboard managers skip it, and remember the change count the write
-   produced. Post Command-V with the key that types "v" under Command in
-   the current layout (the ANSI V key if none does). Report `inserted`
-   now: it means the paste was posted, which is all the system can tell
-   us.
+   produced. When the snapshot will be restored, offer the text on demand
+   so Sorello sees the destination app read it (reads before the paste is
+   posted, such as a clipboard manager's, do not count). Post Command-V
+   with the key that types "v" under Command in the current layout (the
+   ANSI V key if none does). Report `inserted` now: it means the paste
+   was posted, which is all the system can tell us.
 6. For Return after text: 80 ms after the paste, check again that the
    session is available, Accessibility is trusted, no modifier is down,
    the same app is in front and, where it can be read, the same field has
@@ -780,8 +790,10 @@ a time:
    under step 4's checks, without the wait, and leaves the clipboard
    untouched. If no key at all was posted the outcome is never
    `inserted`. Nothing is tried again on unlock, switch-back or wake.
-7. If restoring: 1 s after the paste, put the snapshot back, but only if
-   the pasteboard's change count is still the one from step 5. A snapshot
+7. If restoring: once the destination app reads the paste, wait 150 ms
+   (never past 1 s after the paste), or wait 1 s after the paste if
+   nothing reads it, then put the snapshot back, but only if the
+   pasteboard's change count is still the one from step 5. A snapshot
    that could not be taken in full, or is larger than 32 MB, is not
    restored. The next transaction starts only after this step.
 

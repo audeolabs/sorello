@@ -1,7 +1,9 @@
 import DictationCore
 import DictionaryKit
+import Dispatch
 import Foundation
 import MacPlatform
+import Synchronization
 import Testing
 
 /// One insertion transaction (ARCHITECTURE.md, section 6, "Text insertion"), with a fake pasteboard, fake keys, a
@@ -425,6 +427,177 @@ import Testing
         await h.idle()
         #expect(h.pasteboard.items == Self.original)
         #expect(await h.run(ComposedInsertion(text: "Third invented words."), restore: false) == .inserted)
+    }
+
+    // MARK: - Event-driven post-read restore & parallel snapshot
+
+    @Test func restoresShortlyAfterTheAppReadsThePasteAndFreesTheLine() async {
+        let h = Harness()
+        let pasteboard = h.pasteboard
+        h.keys.update { $0.onPost = { _ in pasteboard.appReads() } }
+        #expect(await h.run(ComposedInsertion(text: "First invented words.")) == .inserted)
+
+        let second = h.insert(ComposedInsertion(text: "Second invented words."))
+        // Restores at postReadRestoreDelay (150 ms) instead of waiting the full 1.0 s fallback.
+        #expect(await h.clock.nextDeadline() == PasteboardInserter.postReadRestoreDelay)
+        h.clock.advance(to: PasteboardInserter.postReadRestoreDelay)
+        #expect(await finished(second) == .inserted)
+        #expect(h.log.posts == [
+            .post(key: KeyCode.ansiV, modifiers: .command, at: 0),
+            .post(key: KeyCode.ansiV, modifiers: .command, at: PasteboardInserter.postReadRestoreDelay),
+        ])
+        // Finish the second restore too.
+        #expect(await h.clock.nextDeadline() == 2 * PasteboardInserter.postReadRestoreDelay)
+        h.clock.advance(to: 2 * PasteboardInserter.postReadRestoreDelay)
+        await h.idle()
+        #expect(h.pasteboard.items == Self.original)
+    }
+
+    @Test func aReadBeforeThePasteDoesNotShortenTheRestoreWait() async {
+        let h = Harness()
+        let pasteboard = h.pasteboard
+        // A clipboard manager reads as soon as the item is written, before Command-V is posted.
+        h.pasteboard.update { $0.onWrite = { pasteboard.appReads() } }
+        #expect(await h.run(ComposedInsertion(text: Self.words)) == .inserted)
+        #expect(await h.clock.nextDeadline() == PasteboardInserter.restoreDelay)
+        h.clock.advance(to: PasteboardInserter.restoreDelay)
+        await h.idle()
+        #expect(h.pasteboard.items == Self.original)
+    }
+
+    @Test func restoresAfterReturnWhenTheAppReadThePasteEarly() async {
+        let h = Harness()
+        let pasteboard = h.pasteboard
+        h.keys.update {
+            $0.onPost = { key in
+                if key == KeyCode.ansiV {
+                    pasteboard.appReads()
+                    h.field.paste(Self.words)
+                }
+            }
+        }
+        #expect(await h.run(ComposedInsertion(text: Self.words, pressEnter: true)) == .inserted)
+        #expect(await h.clock.nextDeadline() == PasteboardInserter.returnDelay)
+        h.clock.advance(to: PasteboardInserter.returnDelay)
+        // Return posted at 80 ms; read happened at 0 ms so restore waits until postReadRestoreDelay (150 ms), not 1 s.
+        #expect(await h.clock.nextDeadline() == PasteboardInserter.postReadRestoreDelay)
+        h.clock.advance(to: PasteboardInserter.postReadRestoreDelay)
+        await h.idle()
+        #expect(h.log.posts == [Self.paste, Self.returnKey(at: PasteboardInserter.returnDelay)])
+        #expect(h.pasteboard.items == Self.original)
+    }
+
+    @Test func reconfirmsFieldWhenPreparedSnapshotFailsMidRead() async {
+        let h = Harness()
+        let firstConfirmReachedFinalCheck = DispatchSemaphore(value: 0)
+        let checks = Mutex(0)
+        // Force the first confirm() to finish cleanly (returning true) before the parallel snapshot mutates the
+        // pasteboard mid-read (making snapshot(of:) return nil). Then during the synchronous fallback snapshot inside
+        // writeWithSnapshotInfo, move focus away so only the post-write re-confirm blocks posting.
+        let outcome = await h.run(ComposedInsertion(text: Self.words)) {
+            h.field.update {
+                $0.onCheck = {
+                    let count = checks.withLock { c -> Int in
+                        c += 1
+                        return c
+                    }
+                    if count == 2 {
+                        h.field.update { $0.onCheck = nil }
+                        firstConfirmReachedFinalCheck.signal()
+                    }
+                }
+            }
+            h.pasteboard.update { state in
+                state.onRead = {
+                    _ = firstConfirmReachedFinalCheck.wait(timeout: .now() + .seconds(2))
+                    // First read fails snapshot(of:) -> returns nil; arm second read (fallback) to change focus.
+                    h.pasteboard.update { inner in
+                        inner.onRead = {
+                            h.pasteboard.update { $0.onRead = nil }
+                            h.field.update { $0.focused = false }
+                        }
+                    }
+                    h.pasteboard.userCopies(Self.plain("Copied mid-snapshot"))
+                }
+            }
+        }
+        #expect(outcome == .leftOnClipboard(.targetChanged))
+        #expect(h.log.posts.isEmpty)
+        #expect(h.log.pasteboardEvents.filter { $0 == .snapshotRead }.count == 2)
+    }
+
+    @Test func reconfirmsFieldWhenClipboardChangesAfterPreparedSnapshot() async {
+        let h = Harness()
+        let preparedSnapshotCompleted = DispatchSemaphore(value: 0)
+        let checks = Mutex(0)
+        // Let snapshot(of:) succeed with a valid PreparedSnapshot (reads changeCount twice: before & after readItems),
+        // then mutate the clipboard during the first confirm's final check so PreparedSnapshot's changeCount is stale
+        // when writeWithSnapshotInfo runs. Focus changes during the synchronous fallback read, so only re-confirm catches it.
+        let outcome = await h.run(ComposedInsertion(text: Self.words)) {
+            h.pasteboard.update { state in
+                state.onChangeCountRead = { readNumber in
+                    if readNumber == 2 {
+                        h.pasteboard.update { $0.onChangeCountRead = nil }
+                        preparedSnapshotCompleted.signal()
+                    }
+                }
+                state.onRead = {
+                    // First read succeeds cleanly; second read (synchronous fallback) moves focus away.
+                    h.pasteboard.update { inner in
+                        inner.onRead = {
+                            h.pasteboard.update { $0.onRead = nil }
+                            h.field.update { $0.focused = false }
+                        }
+                    }
+                }
+            }
+            h.field.update {
+                $0.onCheck = {
+                    let count = checks.withLock { c -> Int in
+                        c += 1
+                        return c
+                    }
+                    if count == 2 {
+                        h.field.update { $0.onCheck = nil }
+                        _ = preparedSnapshotCompleted.wait(timeout: .now() + .seconds(2))
+                        h.pasteboard.userCopies(Self.plain("Copied after snapshot"))
+                    }
+                }
+            }
+        }
+        #expect(outcome == .leftOnClipboard(.targetChanged))
+        #expect(h.log.posts.isEmpty)
+        #expect(h.log.pasteboardEvents.filter { $0 == .snapshotRead }.count == 2)
+    }
+
+    @Test func snapshotsTheClipboardInParallelWithFieldConfirmation() async {
+        let h = Harness()
+        let snapshotEntered = DispatchSemaphore(value: 0)
+        let confirmEntered = DispatchSemaphore(value: 0)
+        let overlapped = Mutex(false)
+        h.pasteboard.update {
+            $0.onRead = {
+                snapshotEntered.signal()
+                if confirmEntered.wait(timeout: .now() + .seconds(2)) == .success {
+                    overlapped.withLock { $0 = true }
+                }
+            }
+        }
+        // Arm `onCheck` right after `compose` so it fires during `paste()`'s `confirm()`.
+        let outcome = await h.run(ComposedInsertion(text: Self.words)) {
+            h.field.update {
+                $0.onCheck = {
+                    h.field.update { $0.onCheck = nil }
+                    confirmEntered.signal()
+                    _ = snapshotEntered.wait(timeout: .now() + .seconds(2))
+                }
+            }
+        }
+        #expect(outcome == .inserted)
+        #expect(overlapped.withLock { $0 }, "clipboard snapshot and AX confirmation ran concurrently")
+        #expect(await h.clock.nextDeadline() == PasteboardInserter.restoreDelay)
+        h.clock.advance(to: PasteboardInserter.restoreDelay)
+        await h.idle()
     }
 }
 

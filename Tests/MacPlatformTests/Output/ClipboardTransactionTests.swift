@@ -153,6 +153,45 @@ import Testing
         #expect(!transaction.keepForUser())
         #expect(pasteboard.items == original)
     }
+
+    @Test func reusesPreparedSnapshotWhenChangeCountMatchesAndRefreshesWhenChanged() throws {
+        let log = EventLog()
+        let pasteboard = FakePasteboard(log: log)
+        pasteboard.userCopies(original)
+        log.clear()
+
+        let prepared = try #require(ClipboardTransaction.snapshot(of: pasteboard))
+        #expect(log.all == [.snapshotRead])
+
+        let reused = try #require(ClipboardTransaction.write("Invented words", to: pasteboard, restoring: true,
+                                                             preparedSnapshot: prepared))
+        #expect(log.all.filter { $0 == .snapshotRead }.count == 1, "reused prepared snapshot without re-reading")
+        #expect(reused.restore())
+        #expect(pasteboard.items == original)
+
+        // If someone copied something after `snapshot(of:)`, `write` takes a fresh snapshot.
+        log.clear()
+        let stale = try #require(ClipboardTransaction.snapshot(of: pasteboard))
+        let newer = Self.plain("Copied right after snapshot")
+        pasteboard.userCopies(newer)
+        let refreshed = try #require(ClipboardTransaction.write("Invented words", to: pasteboard, restoring: true,
+                                                                preparedSnapshot: stale))
+        #expect(log.all.filter { $0 == .snapshotRead }.count == 2)
+        #expect(refreshed.restore())
+        #expect(pasteboard.items == newer)
+    }
+
+    @Test func writesEagerlyWhenNothingWillBeRestoredEvenIfOnReadIsGiven() throws {
+        let pasteboard = pasteboard(holding: original)
+        pasteboard.update { $0.unreadable = true }
+        let readCount = Mutex(0)
+        let written = ClipboardTransaction.write("Invented words", to: pasteboard, restoring: true,
+                                                 onRead: { readCount.withLock { $0 += 1 } })
+        let tx = try #require(written)
+        #expect(!tx.willRestore)
+        pasteboard.appReads()
+        #expect(readCount.withLock { $0 } == 0, "no on-demand callback left on pasteboard when not restoring")
+    }
 }
 
 /// The real pasteboard implementation, on a pasteboard of its own that no other app knows about.
