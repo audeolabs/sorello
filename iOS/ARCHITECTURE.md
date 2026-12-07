@@ -4871,6 +4871,12 @@ app reads only the count. The models are fixed.
   - All three are compiled for `arm64-apple-ios26.0[-simulator]` with
     `-Xcc -DACCELERATE_NEW_LAPACK` (for `cblas_sgemv` in `LSTMWordModel` under
     `-warnings-as-errors`).
+  - A build with `SORELLO_MODEL_DIR`, so every App Store build, is optimized
+    (`-O`) and compiles each executable as one module
+    (`-whole-module-optimization`, with code generation on `SWIFT_JOBS`
+    threads), so code is inlined and specialized across its files. A build
+    without the model is `-Onone` and compiles file by file, as the
+    type-check and the host tests do.
   - The shared modules come from the package: SwiftPM builds its two static
     libraries for each target triple in `build/package/<triple>/`
     (`swift build -c release --product … --triple … --sdk …`), again whenever
@@ -4890,9 +4896,12 @@ app reads only the count. The models are fixed.
     intents' sources, `Activity/SessionControlIntent.swift` and
     `Activity/VoiceNoteIntents.swift` (`-emit-const-values` through an
     output file map, with Xcode's protocol list in
-    `Config/AppIntentsConstProtocols.json`), and `appintentsmetadataprocessor`
-    turns them into each bundle's `Metadata.appintents`, as Xcode does. The
-    build stops when a bundle's metadata lacks one of the four intents.
+    `Config/AppIntentsConstProtocols.json`; one file for each of those
+    sources, or in an optimized build one for the whole module, which
+    would also carry a conformance written outside them), and
+    `appintentsmetadataprocessor` turns them into each bundle's
+    `Metadata.appintents`, as Xcode does. The build stops when a bundle's
+    metadata lacks one of the four intents.
   - Every build compiles the app icon into `Assets.car` with `actool`,
     records Xcode's build metadata (`DTXcode`, `DTSDKBuild` and the rest) in
     every Info.plist, copies each target's privacy manifest, and copies the
