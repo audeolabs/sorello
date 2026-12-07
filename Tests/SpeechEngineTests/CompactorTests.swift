@@ -103,6 +103,22 @@ struct CompactorTests {
             let click = tone(0.01, level: -20), around = [Float](repeating: 0, count: pause)
             #expect(compact(first + zeros(4) + click + zeros(4) + second, compactor) == first + around + click + around + second)
         }
+
+        // Ring-buffer edge cases: zero pause, pause smaller than one 160-sample frame, and odd pause wrapping many times.
+        for (margin, pause) in [(0, 0), (40, 100), (40, 101), (100, 321)] {
+            let head = pause / 2, tail = pause - head
+            for length in [160, 320, 640, 3200] {
+                let gap = Array(noise(1, level: -75, seed: 29).prefix(length))
+                let kept = length <= pause ? gap : Array(gap.prefix(head) + gap.suffix(tail))
+                for reads in [[], [1], [37], [159], [160], [161], [500]] {
+                    let compactor = SilenceCompactor(margin: margin, interiorPause: pause)
+                    #expect(compact(first + gap + second, compactor, reads: reads) == first + kept + second)
+                }
+            }
+            var comp = SilenceCompactor(margin: margin, interiorPause: pause)
+            comp.append(first + Array(noise(1, level: -75, seed: 31).prefix(1600))) { _ in }
+            #expect(comp.heldSamples == pause, "Held samples must stay capped at interiorPause=\(pause)")
+        }
     }
 
     /// Quiet speech over a room's noise, a noisy fan and a low-gain microphone: the noise floor is learned, and the

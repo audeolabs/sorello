@@ -31,8 +31,12 @@ struct SilenceCompactor {
     private var speaking = false
     private var heardSpeech = false
     private var frame: [Float] = []
-    // Before speech, everything so far; in a later pause, its first and last half of `interiorPause`.
+    // Before speech, everything so far; in a later pause, the first half of `interiorPause`.
     private var held: [Float] = []
+    // After speech, fixed-size ring buffer holding the last `interiorPause - interiorPause / 2` samples of a pause.
+    private var tailRing: [Float] = []
+    private var tailStart = 0
+    private var tailCount = 0
 
     init(margin: Int = defaultMargin, interiorPause: Int = defaultInteriorPause) {
         // Trailing silence keeps its first margin from the pause's first half.
@@ -87,7 +91,7 @@ struct SilenceCompactor {
     }
 
     /// Samples held back now, for tests of what the compactor keeps.
-    var heldSamples: Int { held.count + frame.count }
+    var heldSamples: Int { held.count + tailCount + frame.count }
 
     /// Emits full pieces of `output`, and with `whole` the rest too, keeping order.
     private static func flush(_ output: inout [Float], whole: Bool, emit: ([Float]) throws -> Void) rethrows {
@@ -102,16 +106,71 @@ struct SilenceCompactor {
 
     private mutating func process(_ samples: ArraySlice<Float>, into output: inout [Float]) {
         if isSpeech(samples) {
-            output += heardSpeech ? held[...] : held.suffix(margin)
+            if heardSpeech {
+                output += held
+                if tailCount > 0 {
+                    let capacity = tailRing.count
+                    let first = min(tailCount, capacity - tailStart)
+                    output += tailRing[tailStart..<(tailStart + first)]
+                    if first < tailCount { output += tailRing[0..<(tailCount - first)] }
+                    tailStart = 0
+                    tailCount = 0
+                }
+                held.removeAll(keepingCapacity: true)
+            } else {
+                output += held.suffix(margin)
+                heardSpeech = true
+                held = []
+            }
             output += samples
-            heardSpeech = true
-            held = []
-        } else {
+        } else if !heardSpeech {
             held += samples
-            // After speech, a pause keeps only what speech resuming or the stream ending could need: the first and
-            // last half of the kept pause.
-            let head = interiorPause / 2, tail = interiorPause - head
-            if heardSpeech, held.count > interiorPause { held.removeSubrange(head..<(held.count - tail)) }
+        } else {
+            // After speech, a pause keeps only what speech resuming or the stream ending could need: the first half in
+            // `held` and the last half in the ring buffer `tailRing`, avoiding repeated memmoves during long pauses.
+            let headCap = interiorPause / 2
+            let tailCap = interiorPause - headCap
+            var rest = samples
+            if held.count < headCap {
+                let take = min(headCap - held.count, rest.count)
+                held += rest.prefix(take)
+                rest = rest.dropFirst(take)
+            }
+            if !rest.isEmpty && tailCap > 0 {
+                appendToTail(rest, capacity: tailCap)
+            }
+        }
+    }
+
+    private mutating func appendToTail(_ samples: ArraySlice<Float>, capacity: Int) {
+        if tailRing.isEmpty { tailRing = [Float](repeating: 0, count: capacity) }
+        if samples.count >= capacity {
+            let suffix = samples.suffix(capacity)
+            tailRing.withUnsafeMutableBufferPointer { dst in
+                suffix.withUnsafeBufferPointer { src in
+                    if let d = dst.baseAddress, let s = src.baseAddress { d.update(from: s, count: capacity) }
+                }
+            }
+            tailStart = 0
+            tailCount = capacity
+            return
+        }
+        let count = samples.count
+        let writePos = (tailStart + tailCount) % capacity
+        let first = min(count, capacity - writePos)
+        tailRing.withUnsafeMutableBufferPointer { dst in
+            samples.withUnsafeBufferPointer { src in
+                guard let d = dst.baseAddress, let s = src.baseAddress else { return }
+                (d + writePos).update(from: s, count: first)
+                let remaining = count - first
+                if remaining > 0 { d.update(from: s + first, count: remaining) }
+            }
+        }
+        if tailCount + count <= capacity {
+            tailCount += count
+        } else {
+            tailStart = (tailStart + tailCount + count - capacity) % capacity
+            tailCount = capacity
         }
     }
 

@@ -728,6 +728,58 @@ struct EngineTests {
         #expect(await within { await cancelled.value } == .unverified, "Cancelling the calling task stops it")
     }
 
+    /// DESIGN §1.6: two candidates sharing the same folded key in different case have different boost surfaces
+    /// ("woW" does not boost "Wow", while "wow" does), so the second candidate must not reuse the first's surfaces.
+    @Test func aSecondCandidateWithTheSameKeyIsDecodedWithItsOwnSurfaces() async throws {
+        final class SurfaceModel: SpeechModel {
+            let encoder = BPEEncoder(pieces: FakeModel.pieces)
+
+            func project(_ samples: [Float], check: () throws -> Void) throws -> Projection? {
+                try check()
+                if samples.allSatisfy({ $0 == 0 }) { return nil }
+                return Projection(buffer: FloatBuffer(samples), frames: samples.count, bytes: samples.count * 4)
+            }
+
+            static func boostsWow(_ graph: BiasGraph, encoder: BPEEncoder) -> Bool {
+                var state = BiasGraph.root
+                var last: Float = 0
+                for token in encoder.encode("Wow") {
+                    let next = graph.step(state, token)
+                    state = next.state
+                    last = next.bonus
+                }
+                return last > 0
+            }
+
+            func decode(_ projection: Projection, offset: Int, bias: BiasGraph?,
+                        check: () throws -> Void) throws -> [HeardWord] {
+                try check()
+                let boosted = bias.map { Self.boostsWow($0, encoder: encoder) } ?? false
+                let seconds = (offset..<(offset + projection.frames)).filter { $0 % 16_000 == 0 }
+                return seconds.enumerated().map { index, position in
+                    var text = position == 3 * 16_000 && boosted ? "wow" : "w\(position / 16_000)"
+                    if index == 0 { text = text.prefix(1).uppercased() + text.dropFirst() }
+                    if index == seconds.count - 1 { text += "." }
+                    return HeardWord(text: text, start: position)
+                }
+            }
+        }
+
+        let expected = CorrectionVerification.verified(DictionarySuggestion(word: "wow", strength: 1, kind: .replace))
+        let cases: [(edited: String, label: Comment)] = [
+            ("W0 w1 w2 wow w4.", "Candidate on its own"),
+            ("W0 woW w2 wow w4.", "Second candidate with the same folded key uses its own surfaces")
+        ]
+        for (edited, label) in cases {
+            let engine = SpeechEngine(loader: { SurfaceModel() }, dictionary: { _ in .empty }, retainedLifetime: 90)
+            let id = try #require(try await retained(engine, seconds: 5).correctionID)
+            let result = await within {
+                await engine.verifyCorrection(typed: "W0 w1 w2 w3 w4.", edited: edited, correctionID: id)
+            }
+            #expect(result == expected, label)
+        }
+    }
+
     // MARK: - Find strength
 
     @Test func probeStrength() async throws {
@@ -746,45 +798,67 @@ struct EngineTests {
                                                                         boosted: "W0 zorblax w2.")))
         #expect(try #require(await probe("w2")).get().outcome == .alreadyRecognized)
         #expect(await probe("  ", 1) == .failure(.failed))
+
+        // Probe also works when the dictionary already contains the word being probed (excluded from base) plus others.
+        let withExisting = self.engine(log, snapshot: DictionarySnapshot(
+            revision: 1,
+            entries: [DictionaryEntry(text: "other", strength: 1), DictionaryEntry(text: "zorblax", strength: 4)]
+        ))
+        let probedExisting = await within { () -> Result<StrengthProbe.Result, SpeechFailure> in
+            do throws(SpeechFailure) {
+                return .success(try await withExisting.probeStrength(samples: Self.speech(3), word: "zorblax"))
+            } catch {
+                return .failure(error)
+            }
+        }
+        #expect(probedExisting == .success(StrengthProbe.Result(outcome: .recognized(strength: 2), base: "W0 w1 w2.",
+                                                                boosted: "W0 zorblax w2.")))
     }
 
     // MARK: - Graph cache
 
-    @Test func graphCache() {
+    @Test func graphCache() throws {
         let entries = [DictionaryEntry(text: "zorblax", strength: 1)]
         let encoder = BPEEncoder(pieces: FakeModel.pieces)
-        var builds = 0
         var cache = BiasGraphCache()
-        func graph(_ revision: UInt64, _ appID: String?, entries: [DictionaryEntry] = entries) -> BiasGraph? {
-            cache.graph(for: DictionarySnapshot(revision: revision, entries: entries, appID: appID)) {
-                builds += 1
-                return BiasGraph.build(entries: entries, encoder: encoder)
-            }
+        func cached(_ revision: UInt64, _ appID: String?, entries: [DictionaryEntry] = entries)
+            -> (phrases: [(tokens: [Int], strength: Float)], graph: BiasGraph?) {
+            cache.cached(for: DictionarySnapshot(revision: revision, entries: entries, appID: appID), encoder: encoder)
         }
-        #expect(graph(1, nil, entries: []) == nil && builds == 0, "An empty snapshot has no graph and builds nothing")
-        #expect(graph(1, nil) != nil, "Built")
-        _ = graph(1, nil)
-        #expect(builds == 1)
-        _ = graph(1, "com.example.chat")
-        _ = graph(1, "com.example.mail")
-        _ = graph(1, "com.example.chat")
-        _ = graph(1, nil)
-        #expect(builds == 3)
-        // Up to 4 graphs; the least recently used goes first.
-        _ = graph(1, "com.example.notes")
-        _ = graph(1, "com.example.fourth")
-        #expect(builds == 5)
-        _ = graph(1, "com.example.mail")
-        #expect(builds == 6)
-        _ = graph(1, "com.example.notes")
-        _ = graph(1, "com.example.fourth")
-        _ = graph(1, nil)
-        #expect(builds == 6)
-        // A new revision drops every older graph.
-        _ = graph(2, nil)
-        _ = graph(2, "com.example.chat")
-        #expect(builds == 8)
-        _ = graph(1, nil)
-        #expect(builds == 9)
+
+        let empty = cached(1, nil, entries: [])
+        #expect(empty.graph == nil && empty.phrases.isEmpty, "An empty snapshot has no graph and no phrases")
+
+        let global1 = cached(1, nil)
+        let global1Again = cached(1, nil)
+        let gGlobal = try #require(global1.graph)
+        #expect(global1Again.graph === gGlobal, "Repeated lookup reuses the same graph")
+        #expect(global1.phrases.map(\.tokens) == global1Again.phrases.map(\.tokens))
+
+        let gChat = try #require(cached(1, "com.example.chat").graph)
+        let gMail = try #require(cached(1, "com.example.mail").graph)
+        #expect(gChat !== gGlobal && gMail !== gChat)
+        // Touch chat and nil so mail becomes the least recently used.
+        #expect(cached(1, "com.example.chat").graph === gChat)
+        #expect(cached(1, nil).graph === gGlobal)
+
+        // Up to 4 entries; adding notes (4th) keeps mail, then fourth (5th) evicts mail (LRU).
+        let gNotes = try #require(cached(1, "com.example.notes").graph)
+        #expect(cached(1, "com.example.mail").graph === gMail, "Still within capacity 4")
+        // LRU order is now: chat, nil, notes, mail -> adding fourth evicts chat.
+        let gFourth = try #require(cached(1, "com.example.fourth").graph)
+        #expect(cached(1, "com.example.notes").graph === gNotes)
+        #expect(cached(1, "com.example.fourth").graph === gFourth)
+        #expect(cached(1, "com.example.mail").graph === gMail)
+        #expect(cached(1, nil).graph === gGlobal)
+        let gChatRebuilt = try #require(cached(1, "com.example.chat").graph)
+        #expect(gChatRebuilt !== gChat, "Evicted LRU entry is rebuilt")
+
+        // A new revision drops every older entry.
+        let gRev2 = try #require(cached(2, nil).graph)
+        #expect(gRev2 !== gGlobal)
+        let gRev2Chat = try #require(cached(2, "com.example.chat").graph)
+        #expect(gRev2Chat !== gChatRebuilt)
+        #expect(cached(1, nil).graph !== gGlobal, "Older revision was dropped when revision 2 arrived")
     }
 }

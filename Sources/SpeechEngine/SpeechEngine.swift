@@ -410,7 +410,7 @@ public actor SpeechEngine: SpeechTranscribing {
                       progress: @escaping @Sendable (FileSpeechProgress) -> Void) async throws(FileSpeechFailure) -> String {
         // A file waits here only after preparation has succeeded, which sets the model before it resumes anyone.
         guard let model else { throw .failed }
-        let bias = graphs.graph(for: snapshot) { BiasGraph.build(entries: snapshot.entries, encoder: model.encoder) }
+        let bias = graphs.cached(for: snapshot, encoder: model.encoder).graph
         let check: () throws -> Void = { if Task.isCancelled { throw TranscriptionError.cancelled } }
         do {
             let source = try open()
@@ -438,7 +438,7 @@ public actor SpeechEngine: SpeechTranscribing {
     private func pullWords(_ open: AudioSourceOpener, snapshot: DictionarySnapshot) async throws(FileSpeechFailure)
         -> [TimedWord] {
         guard let model else { throw .failed }
-        let bias = graphs.graph(for: snapshot) { BiasGraph.build(entries: snapshot.entries, encoder: model.encoder) }
+        let bias = graphs.cached(for: snapshot, encoder: model.encoder).graph
         let check: () throws -> Void = { if Task.isCancelled { throw TranscriptionError.cancelled } }
         do {
             let work = StreamWork(id: 0, snapshot: snapshot, bias: bias, retainsAudio: false)
@@ -613,7 +613,7 @@ public actor SpeechEngine: SpeechTranscribing {
     private func work(for stream: SpeechStream, model: any SpeechModel) -> StreamWork {
         if let existing = work[stream.id] { return existing }
         let snapshot = stream.snapshot
-        let bias = graphs.graph(for: snapshot) { BiasGraph.build(entries: snapshot.entries, encoder: model.encoder) }
+        let bias = graphs.cached(for: snapshot, encoder: model.encoder).graph
         let created = StreamWork(id: stream.id, snapshot: snapshot, bias: bias, retainsAudio: stream.retainsAudio,
                                  reportsProgress: stream.progress != nil, boundsLeadingSilence: stream.boundsLeadingSilence)
         work[stream.id] = created
@@ -674,10 +674,13 @@ public actor SpeechEngine: SpeechTranscribing {
             return token.isCancelled || !gate.allows(correctionID)
         }
         guard !cancelled(), let session = liveSession(correctionID) else { return nil }
+        let basePhrases = graphs.cached(for: session.snapshot, encoder: session.model.encoder).phrases
+        guard !cancelled() else { return nil }
+        var decoder = CorrectionDecoder(session: session, basePhrases: basePhrases)
         let suggestion = DictionarySuggestionFinder.find(
             typed: typed, edited: edited, base: session.base, dictionary: session.snapshot.entries, ignore: ignore,
             encoder: session.model.encoder, exhausted: session.exhausted, now: { Self.uptime() }, isCancelled: cancelled,
-            decode: { Self.decode(session, adding: $0, isCancelled: cancelled) })
+            decode: { decoder.decode(adding: $0, isCancelled: cancelled) })
         let stopped = cancelled()
         // After the last check nothing else can use this dictation's audio.
         if isLast && !stopped { release(correctionID) }
@@ -700,26 +703,69 @@ public actor SpeechEngine: SpeechTranscribing {
             release(correctionID)
         }
         guard !cancelled(), let session = liveSession(correctionID) else { return .unverified }
+        let basePhrases = graphs.cached(for: session.snapshot, encoder: session.model.encoder).phrases
+        guard !cancelled() else { return .unverified }
+        var decoder = CorrectionDecoder(session: session, basePhrases: basePhrases)
         let outcome = DictionarySuggestionFinder.verify(
             typed: typed, edited: edited, base: session.base, dictionary: session.snapshot.entries, ignore: [],
             encoder: session.model.encoder, now: { Self.uptime() }, isCancelled: cancelled,
-            decode: { Self.decode(session, adding: $0, isCancelled: cancelled) })
+            decode: { decoder.decode(adding: $0, isCancelled: cancelled) })
         return cancelled() ? .unverified : outcome
     }
 
-    /// One re-decode of a retained session with `extra` added to its snapshot's words, casing restored; nil when it
-    /// failed or was stopped.
-    private static func decode(_ session: RetainedCorrection, adding extra: DictionaryEntry,
-                               isCancelled: () -> Bool) -> String? {
-        let model = session.model
-        let entries = session.snapshot.entries.filter { $0.key != extra.key } + [extra]
-        guard let graph = BiasGraph.build(entries: entries, encoder: model.encoder),
-              let text = try? decode(session.chunks, model: model, bias: graph, check: {
-                  if isCancelled() { throw TranscriptionError.cancelled }
-              }) else {
-            return nil
+    /// Re-decodes a retained session across candidates and strength steps, caching the base phrases and encoding each
+    /// candidate once across all 7 strength steps while checking cancellation promptly.
+    private struct CorrectionDecoder {
+        let session: RetainedCorrection
+        let basePhrases: [(tokens: [Int], strength: Float)]
+        /// Exact scalar sequence of the cached candidate's text: surfaces depend on casing, not just the folded key.
+        private var cachedText: [Unicode.Scalar]?
+        private var cachedSurfaces: [[Int]] = []
+        private var cachedEntries: [DictionaryEntry] = []
+        private var cachedBasePhrases: [(tokens: [Int], strength: Float)] = []
+
+        init(session: RetainedCorrection, basePhrases: [(tokens: [Int], strength: Float)]) {
+            self.session = session
+            self.basePhrases = basePhrases
         }
-        return CasingRestorer.apply(text, entries: entries)
+
+        mutating func decode(adding extra: DictionaryEntry, isCancelled: () -> Bool) -> String? {
+            guard !isCancelled() else { return nil }
+            let model = session.model
+            let textScalars = Array(extra.text.unicodeScalars)
+            if cachedText != textScalars {
+                let surfaces = BiasGraph.encodedSurfaces(of: extra.text, encoder: model.encoder)
+                guard !isCancelled() else { return nil }
+                let filteredPhrases: [(tokens: [Int], strength: Float)]
+                let entries: [DictionaryEntry]
+                if session.snapshot.entries.contains(where: { $0.key == extra.key }) {
+                    let filtered = session.snapshot.entries.filter { $0.key != extra.key }
+                    filteredPhrases = BiasGraph.phrases(entries: filtered, encoder: model.encoder)
+                    entries = filtered + [extra]
+                } else {
+                    filteredPhrases = basePhrases
+                    entries = session.snapshot.entries + [extra]
+                }
+                guard !isCancelled() else { return nil }
+                cachedSurfaces = surfaces
+                cachedBasePhrases = filteredPhrases
+                cachedEntries = entries
+                cachedText = textScalars
+            } else if !cachedEntries.isEmpty {
+                cachedEntries[cachedEntries.count - 1] = extra
+            }
+            guard !isCancelled() else { return nil }
+            var phrases = cachedBasePhrases
+            phrases.reserveCapacity(cachedBasePhrases.count + cachedSurfaces.count)
+            for tokens in cachedSurfaces { phrases.append((tokens: tokens, strength: extra.strength)) }
+            guard let graph = BiasGraph.build(phrases: phrases), !isCancelled(),
+                  let text = try? SpeechEngine.decode(session.chunks, model: model, bias: graph, check: {
+                      if isCancelled() { throw TranscriptionError.cancelled }
+                  }), !isCancelled() else {
+                return nil
+            }
+            return CasingRestorer.apply(text, entries: cachedEntries)
+        }
     }
 
     /// Releases the audio kept for any dictation and stops a running check: clearing the Run Log, turning suggestions
@@ -793,9 +839,21 @@ public actor SpeechEngine: SpeechTranscribing {
             throw .failed
         }
         let check: () throws -> Void = { if Task.isCancelled { throw TranscriptionError.cancelled } }
-        let others = dictionary(appBundleID).entries.filter { $0.key != entry.key }
+        let snapshot = dictionary(appBundleID)
+        let hasWord = snapshot.entries.contains { $0.key == entry.key }
+        let others = hasWord ? snapshot.entries.filter { $0.key != entry.key } : snapshot.entries
+        let basePhrases: [(tokens: [Int], strength: Float)]
+        let baseBias: BiasGraph?
+        if !hasWord {
+            let cached = graphs.cached(for: snapshot, encoder: model.encoder)
+            basePhrases = cached.phrases
+            baseBias = cached.graph
+        } else {
+            basePhrases = BiasGraph.phrases(entries: others, encoder: model.encoder)
+            baseBias = BiasGraph.build(phrases: basePhrases)
+        }
         let work = StreamWork(id: 0, snapshot: DictionarySnapshot(revision: 0, entries: others),
-                              bias: BiasGraph.build(entries: others, encoder: model.encoder), retainsAudio: true)
+                              bias: baseBias, retainsAudio: true)
         do {
             try work.transcription.append(samples) {
                 try Self.transcribe($0, work: work, model: model, gate: nil, check: check)
@@ -805,11 +863,18 @@ public actor SpeechEngine: SpeechTranscribing {
             }
             guard let audio = work.retained else { throw SpeechFailure.failed }
             let base = CasingRestorer.apply(raw, entries: others)
+            let candidateSurfaces = BiasGraph.encodedSurfaces(of: entry.text, encoder: model.encoder)
+            var entries = others + [entry]
             return try StrengthProbe.find(word: entry.text, base: base) { strength in
-                let entries = others + [DictionaryEntry(text: entry.text, strength: strength)]
-                guard let graph = BiasGraph.build(entries: entries, encoder: model.encoder) else {
+                try check()
+                entries[entries.count - 1] = DictionaryEntry(text: entry.text, strength: strength)
+                var phrases = basePhrases
+                phrases.reserveCapacity(basePhrases.count + candidateSurfaces.count)
+                for tokens in candidateSurfaces { phrases.append((tokens: tokens, strength: strength)) }
+                guard let graph = BiasGraph.build(phrases: phrases) else {
                     throw SpeechFailure.failed
                 }
+                try check()
                 return CasingRestorer.apply(try Self.decode(audio.chunks, model: model, bias: graph, check: check),
                                             entries: entries)
             }
@@ -998,30 +1063,39 @@ final class ReadinessHub: Sendable {
     }
 }
 
-/// Bias graphs of the current dictionary revision, by app, least recently used first. A new revision drops the older
-/// graphs (DESIGN §3.6). Used on the engine's executor only.
+/// Bias graphs and pre-encoded phrases of the current dictionary revision, by app, least recently used first. A new
+/// revision drops the older entries (DESIGN §3.6). Used on the engine's executor only.
 struct BiasGraphCache {
     static let capacity = 4
 
-    private var revision: UInt64?
-    private var graphs: [(appID: String?, graph: BiasGraph?)] = []
+    private struct Entry {
+        let appID: String?
+        let phrases: [(tokens: [Int], strength: Float)]
+        let graph: BiasGraph?
+    }
 
-    /// An empty snapshot has no graph, so decoding takes the unbiased path.
-    mutating func graph(for snapshot: DictionarySnapshot, build: () -> BiasGraph?) -> BiasGraph? {
-        guard !snapshot.entries.isEmpty else { return nil }
+    private var revision: UInt64?
+    private var entries: [Entry] = []
+
+    /// Cached pre-encoded phrases and bias graph for `snapshot`, encoding once per revision and app. An empty snapshot
+    /// has no graph, so decoding takes the unbiased path.
+    mutating func cached(for snapshot: DictionarySnapshot,
+                         encoder: BPEEncoder) -> (phrases: [(tokens: [Int], strength: Float)], graph: BiasGraph?) {
+        guard !snapshot.entries.isEmpty else { return ([], nil) }
         if revision != snapshot.revision {
             revision = snapshot.revision
-            graphs.removeAll()
+            entries.removeAll()
         }
-        if let index = graphs.firstIndex(where: { $0.appID == snapshot.appID }) {
-            let cached = graphs.remove(at: index)
-            graphs.append(cached)
-            return cached.graph
+        if let index = entries.firstIndex(where: { $0.appID == snapshot.appID }) {
+            let existing = entries.remove(at: index)
+            entries.append(existing)
+            return (existing.phrases, existing.graph)
         }
-        let graph = build()
-        if graphs.count == Self.capacity { graphs.removeFirst() }
-        graphs.append((snapshot.appID, graph))
-        return graph
+        let phrases = BiasGraph.phrases(entries: snapshot.entries, encoder: encoder)
+        let graph = BiasGraph.build(phrases: phrases)
+        if entries.count == Self.capacity { entries.removeFirst() }
+        entries.append(Entry(appID: snapshot.appID, phrases: phrases, graph: graph))
+        return (phrases, graph)
     }
 }
 

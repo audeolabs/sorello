@@ -16,16 +16,25 @@ public final class BiasGraph: Sendable {
     /// The state before any phrase has started.
     public static let root = 0
 
+    private struct Edge: Sendable {
+        let token: Int
+        let child: Int
+        let bonus: Float
+    }
+
     /// Non-blank vocabulary size; the blank is row `tokens`.
     public let tokens: Int
-    private let children: [[Int: Int]]
+    /// Start index into `edges` for each state (count == states + 1).
+    private let edgeStart: [Int]
+    /// Outgoing transitions per state, sorted by `token`, carrying the destination's precomputed bonus.
+    private let edges: [Edge]
+    /// Direct O(1) transitions from the root (0 when absent).
+    private let rootChildren: [Int32]
     private let fail: [Int]
     /// α · score(n), computed in f64 and stored as f32.
     private let bonus: [Float]
-    /// Bonuses for every row from the root, the end of every failure chain.
-    private let rootRow: [Float]
 
-    var isEmpty: Bool { children.count == 1 }
+    var isEmpty: Bool { fail.count == 1 }
 
     /// Builds the trie from token sequences. Throws if any phrase is empty, has a token outside `0..<tokens`, or a
     /// strength that is not finite and positive.
@@ -55,28 +64,44 @@ public final class BiasGraph: Sendable {
                 sigma[node] = max(sigma[node], strength)
             }
         }
-        var fail = [Int](repeating: Self.root, count: children.count)
-        var score = [Double](repeating: 0, count: children.count)
+        let stateCount = children.count
+        var fail = [Int](repeating: Self.root, count: stateCount)
+        var score = [Double](repeating: 0, count: stateCount)
         // Breadth-first, so each failure target is final before it is read.
-        var queue = children[Self.root].values.sorted()
+        var queue: [Int] = []
+        queue.reserveCapacity(stateCount)
+        queue.append(contentsOf: children[Self.root].values)
         var head = 0
         while head < queue.count {
             let node = queue[head]
             head += 1
             let own = sigma[node] * (Self.contextScore + Self.depthScaling * log(Double(depth[node])))
             score[node] = max(own, score[fail[node]])
-            for (token, child) in children[node].sorted(by: { $0.key < $1.key }) {
+            for (token, child) in children[node] {
                 fail[child] = Self.transition(children, fail, from: fail[node], token: token)
                 queue.append(child)
             }
         }
         let bonus = score.map { Float(Self.alpha * $0) }
-        var rootRow = [Float](repeating: 0, count: tokens + 1)
-        for (token, child) in children[Self.root] { rootRow[token] = bonus[child] }
-        self.children = children
+        var edgeStart = [Int](repeating: 0, count: stateCount + 1)
+        var edges: [Edge] = []
+        edges.reserveCapacity(max(stateCount - 1, 0))
+        for node in 0..<stateCount {
+            edgeStart[node] = edges.count
+            for (token, child) in children[node].sorted(by: { $0.key < $1.key }) {
+                edges.append(Edge(token: token, child: child, bonus: bonus[child]))
+            }
+        }
+        edgeStart[stateCount] = edges.count
+        var rootChildren = [Int32](repeating: 0, count: max(tokens, 0))
+        for (token, child) in children[Self.root] {
+            rootChildren[token] = Int32(child)
+        }
+        self.edgeStart = edgeStart
+        self.edges = edges
+        self.rootChildren = rootChildren
         self.fail = fail
         self.bonus = bonus
-        self.rootRow = rootRow
     }
 
     /// The deepest state reached by `token` from `state` or the first of its suffixes that has a transition.
@@ -89,34 +114,85 @@ public final class BiasGraph: Sendable {
         }
     }
 
+    @inline(__always)
+    private func child(of state: Int, for token: Int) -> Int {
+        if state == Self.root {
+            guard token >= 0, token < rootChildren.count else { return 0 }
+            return Int(rootChildren[token])
+        }
+        let start = edgeStart[state]
+        let end = edgeStart[state + 1]
+        if end - start <= 8 {
+            var i = start
+            while i < end {
+                if edges[i].token == token { return edges[i].child }
+                i += 1
+            }
+            return 0
+        }
+        var lo = start
+        var hi = end
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let current = edges[mid].token
+            if current == token { return edges[mid].child }
+            if current < token { lo = mid + 1 } else { hi = mid }
+        }
+        return 0
+    }
+
     /// `goto(state, token)` and the bonus for taking a non-blank token there. The blank keeps the state and earns
     /// nothing.
     public func step(_ state: Int, _ token: Int) -> (state: Int, bonus: Float) {
         guard token != tokens else { return (state, 0) }
-        let next = Self.transition(children, fail, from: state, token: token)
-        return (next, next == Self.root ? 0 : bonus[next])
+        var current = state
+        while true {
+            let next = child(of: current, for: token)
+            if next != 0 { return (next, bonus[next]) }
+            if current == Self.root { return (Self.root, 0) }
+            current = fail[current]
+        }
     }
 
     /// The decision rule: argmax over rows 0...tokens of f64(logit) + f64(bonus), the first maximum winning.
     /// `logits` must hold at least `tokens + 1` finite values.
     public func biasedArgmax(state: Int, logits: UnsafePointer<Float>) -> Int {
-        // Only tokens with a transition from the state or its suffixes get a bonus; the deepest state on the failure
-        // chain decides each token. Start from the root's row and overwrite from shallow to deep.
-        var row = rootRow
-        var chain: [Int] = []
-        var node = state
-        while node != Self.root {
-            chain.append(node)
-            node = fail[node]
-        }
-        for node in chain.reversed() {
-            for (token, child) in children[node] { row[token] = bonus[child] }
-        }
-        var best = 0
-        var bestValue = Double(logits[0]) + Double(row[0])
+        var unbiasedBest = 0
+        var maxLogit = logits[0]
         for index in 1...tokens {
-            let value = Double(logits[index]) + Double(row[index])
-            if value > bestValue { best = index; bestValue = value }
+            let value = logits[index]
+            if value > maxLogit {
+                unbiasedBest = index
+                maxLogit = value
+            }
+        }
+        return biasedArgmax(state: state, logits: logits, unbiasedBest: unbiasedBest)
+    }
+
+    /// The decision rule reusing an already-computed unbiased argmax `unbiasedBest` over `0...tokens` (first maximum).
+    /// Because every non-zero bonus is positive and `score(c) >= score(fail[c])` along every failure chain, the biased
+    /// maximum is either `unbiasedBest` or a token with an outgoing transition on `state`'s failure chain, with the
+    /// deepest transition on any token holding its largest bonus.
+    public func biasedArgmax(state: Int, logits: UnsafePointer<Float>, unbiasedBest: Int) -> Int {
+        precondition((0...tokens).contains(unbiasedBest), "unbiasedBest must be in 0...tokens")
+        var best = unbiasedBest
+        var bestValue = Double(logits[best])
+        var node = state
+        while true {
+            let start = edgeStart[node]
+            let end = edgeStart[node + 1]
+            var i = start
+            while i < end {
+                let edge = edges[i]
+                let value = Double(logits[edge.token]) + Double(edge.bonus)
+                if value > bestValue || (value == bestValue && edge.token < best) {
+                    best = edge.token
+                    bestValue = value
+                }
+                i += 1
+            }
+            if node == Self.root { break }
+            node = fail[node]
         }
         return best
     }
@@ -139,17 +215,33 @@ public final class BiasGraph: Sendable {
         return result
     }
 
+    /// Encodable token sequences of one entry's surfaces (no `<unk>`), deduplicated in first-seen order.
+    public static func encodedSurfaces(of text: String, encoder: BPEEncoder) -> [[Int]] {
+        var seen: Set<[Int]> = []
+        var result: [[Int]] = []
+        for surface in surfaces(of: text) {
+            let tokens = encoder.encode(DictionaryText.string(surface))
+            guard !tokens.isEmpty, !tokens.contains(BPEEncoder.unknownID) else { continue }
+            if seen.insert(tokens).inserted { result.append(tokens) }
+        }
+        return result
+    }
+
     /// The graph for `entries`, or nil when no surface encodes, including an empty dictionary: decoding then takes
     /// the unbiased path.
     public static func build(entries: [DictionaryEntry], encoder: BPEEncoder) -> BiasGraph? {
-        let list = phrases(entries: entries, encoder: encoder)
-        guard !list.isEmpty else { return nil }
-        return try? BiasGraph(phrases: list, tokens: BPEEncoder.vocabularySize)
+        build(phrases: phrases(entries: entries, encoder: encoder))
+    }
+
+    /// The graph for pre-encoded `phrases`, or nil when empty.
+    public static func build(phrases: [(tokens: [Int], strength: Float)]) -> BiasGraph? {
+        guard !phrases.isEmpty else { return nil }
+        return try? BiasGraph(phrases: phrases, tokens: BPEEncoder.vocabularySize)
     }
 
     /// The token sequences an entry list boosts, in first-seen order. Surfaces with <unk> are skipped; duplicate
     /// sequences keep the largest strength.
-    static func phrases(entries: [DictionaryEntry], encoder: BPEEncoder) -> [(tokens: [Int], strength: Float)] {
+    public static func phrases(entries: [DictionaryEntry], encoder: BPEEncoder) -> [(tokens: [Int], strength: Float)] {
         var strengths: [[Int]: Float] = [:]
         var order: [[Int]] = []
         for entry in entries {

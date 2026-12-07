@@ -37,6 +37,9 @@ final class CoreMLSpeechModel: SpeechModel {
     /// The files every bundle must list, beside the encoder.
     static let requiredFiles = ["frontend.json", "frontend.f32bin", "decoder_joint.json", "decoder_joint.f32bin",
                                 "vocabulary.json"]
+    /// Cap for holding verified native files in memory so single-pass SHA-256 never buffers an oversized corrupt file.
+    private static let maxPreloadedFileBytes: off_t = 64 << 20
+    private static let encoderFrameSize = SpeechCore.encoderSeconds * 100 + 1
 
     let directory: URL
     let compute: SpeechCompute
@@ -45,6 +48,11 @@ final class CoreMLSpeechModel: SpeechModel {
     private let math: NativeMath
     private let vocabulary: [String]
     private let models = ModelCache<MLModel>()
+    /// Reused `[1, 128, 1501]` encoder inputs (one isolation domain only).
+    private let melInput: MLMultiArray
+    private let melRowStride: Int
+    private let lengthInput: MLMultiArray
+    private let encoderInput: MLDictionaryFeatureProvider
 
     /// Verifies the bundle at `directory` and reads its native parts. The encoder is loaded by `prepare`, on
     /// `compute`.
@@ -62,19 +70,63 @@ final class CoreMLSpeechModel: SpeechModel {
               (manifest["buckets_seconds"] as? [Int]).map({ $0.contains(SpeechCore.encoderSeconds) }) ?? true else {
             throw .modelCorrupt
         }
+        let preloadNames = Set(Self.requiredFiles)
+        var preloaded: [String: (data: Data, sha256: String)] = [:]
+        // Verify every file against the manifest before loading anything (ARCHITECTURE.md, section 5). Native files
+        // are read and hashed in one pass so their blobs are never read or hashed twice.
         for (name, digest) in files {
             guard !name.hasPrefix("/"), !name.split(separator: "/").contains("..") else { throw .modelCorrupt }
             let url = directory.appendingPathComponent(name)
             guard FileManager.default.fileExists(atPath: url.path) else { throw .modelMissing }
+            if preloadNames.contains(name) {
+                var info = stat()
+                if stat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+                   info.st_size <= Self.maxPreloadedFileBytes,
+                   let fileData = try? Data(contentsOf: url) {
+                    guard SpeechCore.sha256(fileData) == digest else { throw .modelCorrupt }
+                    preloaded[name] = (fileData, digest)
+                    continue
+                }
+            }
             guard (try? SpeechCore.sha256(fileURL: url)) == digest else { throw .modelCorrupt }
         }
         do {
-            frontend = try VDSPFrontEnd(constantsDirectory: directory)
-            math = NativeMath(try NativeWeights(directory: directory))
-            guard let vocabularyData = try? Data(contentsOf: directory.appendingPathComponent("vocabulary.json")) else {
+            if let feJSON = preloaded.removeValue(forKey: "frontend.json")?.data,
+               let feBlob = preloaded.removeValue(forKey: "frontend.f32bin") {
+                let blob = try NativeBlob(json: feJSON, preloadedBlob: feBlob.data, preloadedFile: "frontend.f32bin",
+                                          verifiedSHA256: feBlob.sha256, directory: directory)
+                frontend = try VDSPFrontEnd(blob: blob)
+            } else {
+                frontend = try VDSPFrontEnd(constantsDirectory: directory)
+            }
+            if let djJSON = preloaded.removeValue(forKey: "decoder_joint.json")?.data,
+               let djBlob = preloaded.removeValue(forKey: "decoder_joint.f32bin") {
+                let blob = try NativeBlob(json: djJSON, preloadedBlob: djBlob.data,
+                                          preloadedFile: "decoder_joint.f32bin", verifiedSHA256: djBlob.sha256,
+                                          directory: directory)
+                math = NativeMath(try NativeWeights(blob: blob))
+            } else {
+                math = NativeMath(try NativeWeights(directory: directory))
+            }
+            let vocabularyData: Data
+            if let preloadedVocab = preloaded.removeValue(forKey: "vocabulary.json")?.data {
+                vocabularyData = preloadedVocab
+            } else if let diskVocab = try? Data(contentsOf: directory.appendingPathComponent("vocabulary.json")) {
+                vocabularyData = diskVocab
+            } else {
                 throw TranscriptionError.invalidModelFile
             }
             vocabulary = try BPEEncoder.vocabularyPieces(from: vocabularyData)
+            let mel = try MLMultiArray(shape: [1, 128, NSNumber(value: Self.encoderFrameSize)], dataType: .float32)
+            let rowStride = mel.strides[1].intValue
+            guard rowStride >= Self.encoderFrameSize, mel.strides[2].intValue == 1 else {
+                throw TranscriptionError.invalidModelFile
+            }
+            let length = try MLMultiArray(shape: [1], dataType: .int32)
+            melInput = mel
+            melRowStride = rowStride
+            lengthInput = length
+            encoderInput = try MLDictionaryFeatureProvider(dictionary: ["mel": mel, "mel_length": length])
         } catch {
             throw .modelCorrupt
         }
@@ -116,20 +168,12 @@ final class CoreMLSpeechModel: SpeechModel {
         let seconds = try SpeechCore.bucket(samples: pcm.count)
         let model = try models.model(load: loadEncoder)
         try check()
-        let features = frontend.compute(pcm)
         let size = seconds * 100 + 1
-        let mel = try MLMultiArray(shape: [1, 128, NSNumber(value: size)], dataType: .float32)
-        let destination = mel.dataPointer.bindMemory(to: Float.self, capacity: mel.count)
-        destination.initialize(repeating: 0, count: mel.count)
-        features.features.withUnsafeBufferPointer { source in
-            guard let base = source.baseAddress else { return }
-            for channel in 0..<128 {
-                (destination + channel * size).update(from: base + channel * features.frames, count: features.frames)
-            }
-        }
-        let length = try MLMultiArray(shape: [1], dataType: .int32)
-        length[0] = NSNumber(value: features.valid)
-        let result = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: ["mel": mel, "mel_length": length]))
+        precondition(size == Self.encoderFrameSize, "Encoder frame size must match the 15 s function")
+        let destination = melInput.dataPointer.bindMemory(to: Float.self, capacity: 128 * melRowStride)
+        let features = frontend.compute(pcm, into: destination, stride: melRowStride)
+        lengthInput.dataPointer.bindMemory(to: Int32.self, capacity: 1).pointee = Int32(features.valid)
+        let result = try model.prediction(from: encoderInput)
         guard let output = result.featureValue(for: "encoder")?.multiArrayValue,
               let valid = result.featureValue(for: "encoder_length")?.multiArrayValue else {
             throw TranscriptionError.invalidModelOutput
@@ -156,7 +200,7 @@ final class CoreMLSpeechModel: SpeechModel {
                 guard UnsafeBufferPointer(start: logits.pointer, count: outputs).allSatisfy(\.isFinite) else {
                     throw TranscriptionError.invalidModelOutput
                 }
-                return (UnsafePointer(logits.pointer), decision.1)
+                return (UnsafePointer(logits.pointer), decision.0, decision.1)
             }, check: check)
         } else {
             // No dictionary: exactly the unbiased decoding path.

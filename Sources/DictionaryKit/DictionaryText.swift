@@ -21,11 +21,43 @@ enum DictionaryText {
     /// Each scalar through its full lowercase mapping.
     static func fold<S: Sequence>(_ scalars: S) -> [Unicode.Scalar] where S.Element == Unicode.Scalar {
         var result: [Unicode.Scalar] = []
-        for scalar in scalars { result.append(contentsOf: fold(scalar)) }
+        result.reserveCapacity(scalars.underestimatedCount)
+        for scalar in scalars {
+            if scalar.isASCII {
+                let value = scalar.value
+                result.append((0x41...0x5A).contains(value) ? Unicode.Scalar(UInt8(value + 0x20)) : scalar)
+            } else {
+                result.append(contentsOf: scalar.properties.lowercaseMapping.unicodeScalars)
+            }
+        }
         return result
     }
 
-    static func fold(_ text: String) -> [Unicode.Scalar] { fold(text.unicodeScalars) }
+    static func fold(_ text: String) -> [Unicode.Scalar] {
+        var result: [Unicode.Scalar] = []
+        result.reserveCapacity(text.utf8.count)
+        for scalar in text.unicodeScalars {
+            if scalar.isASCII {
+                let value = scalar.value
+                result.append((0x41...0x5A).contains(value) ? Unicode.Scalar(UInt8(value + 0x20)) : scalar)
+            } else {
+                result.append(contentsOf: scalar.properties.lowercaseMapping.unicodeScalars)
+            }
+        }
+        return result
+    }
+
+    static func isAlreadyFolded(_ scalars: [Unicode.Scalar]) -> Bool {
+        for scalar in scalars {
+            if scalar.isASCII {
+                if (0x41...0x5A).contains(scalar.value) { return false }
+            } else {
+                var iterator = scalar.properties.lowercaseMapping.unicodeScalars.makeIterator()
+                guard iterator.next() == scalar, iterator.next() == nil else { return false }
+            }
+        }
+        return true
+    }
 
     static func fold(_ scalar: Unicode.Scalar) -> [Unicode.Scalar] {
         // ASCII fast path; identical to the full mapping.
@@ -119,9 +151,16 @@ public struct DictionaryKey: Hashable, Sendable {
     /// control scalars, and already folded. Folding a valid 100-scalar surface can lengthen it, so the limit is not
     /// §1.1's.
     public var isValid: Bool {
-        !scalars.isEmpty && scalars.count <= Self.maxScalars
-            && scalars.split(separator: " ", omittingEmptySubsequences: false).count <= Self.maxWords
-            && !scalars.contains(where: DictionaryText.isControl)
-            && DictionaryText.fold(scalars) == scalars
+        guard !scalars.isEmpty, scalars.count <= Self.maxScalars else { return false }
+        var spaces = 0
+        for scalar in scalars {
+            if scalar == " " {
+                spaces += 1
+                if spaces >= Self.maxWords { return false }
+            } else if DictionaryText.isControl(scalar) {
+                return false
+            }
+        }
+        return DictionaryText.isAlreadyFolded(scalars)
     }
 }

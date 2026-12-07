@@ -37,7 +37,8 @@ let package = Package(
         .target(name: "DesignCore", swiftSettings: strict),
         // Screen notes' rules, pure but for the Mac app only (ARCHITECTURE.md, section 14).
         .target(name: "ScreenNotes", swiftSettings: strict),
-        .target(name: "SpeechEngine", dependencies: ["DictationCore", "DictionaryKit"], swiftSettings: strict),
+        .target(name: "SpeechEngine", dependencies: ["DictationCore", "DictionaryKit"],
+                cSettings: [.define("ACCELERATE_NEW_LAPACK")], swiftSettings: strict),
         .target(name: "Persistence", dependencies: ["DictationCore", "TextRules"], swiftSettings: strict),
         .target(name: "FileTranscription", dependencies: ["SpeechEngine", "TextRules", "DictationCore"],
                 swiftSettings: strict),
