@@ -208,4 +208,32 @@ import Testing
         #expect(Self.near(settled.frame, PillScene(display: again, screen: screen).layout.body.frame))
         #expect(settled.opacity == 1 && !rested)
     }
+
+    /// Once the drop-in spring settles, stationary frames (in both hold and toggle mode) reuse the exact same
+    /// `CGPath` on the outline shape layer across 60 Hz ticks; moving or resizing updates it.
+    @Test func settledPillCachesOutlineAndSkipsRebuildsAcrossFrames() throws {
+        let screen = PillSnapshots.Housing.island.topology
+        let toggle = PillDisplay.listening(.init(trigger: .toggle, started: 0))
+        for display in [Self.hold, toggle] {
+            let view = Self.view(on: screen)
+            view.update(PillScene(display: display, screen: screen), appearance: PillAppearance(), animated: true)
+            // Settle body and cancel bud springs.
+            view.fixedMotionTime = 2.0
+            let shapeLayer = try #require(view.layer?.sublayers?.compactMap { $0 as? CAShapeLayer }.first)
+            let settledPathID = ObjectIdentifier(try #require(shapeLayer.path))
+            let settledBody = try #require(view.drawnBody)
+
+            // Advance 60 frames at 60 Hz while listening: the outline CGPath object stays identical.
+            for frame in 1 ... 60 {
+                view.fixedMotionTime = 2.0 + Double(frame) / 60.0
+            }
+            #expect(ObjectIdentifier(try #require(shapeLayer.path)) == settledPathID,
+                    "stationary frames must reuse the cached pill outline path")
+            #expect(Self.near(try #require(view.drawnBody).frame, settledBody.frame))
+
+            // Changing origin invalidates the geometry cache and builds a new outline path.
+            view.origin = CGPoint(x: 10, y: 5)
+            #expect(ObjectIdentifier(try #require(shapeLayer.path)) != settledPathID)
+        }
+    }
 }

@@ -39,6 +39,17 @@ final class PillView: NSView {
         didSet { if let fixedMotionTime, fixedMotionTime != oldValue { render(at: fixedMotionTime) } }
     }
 
+    private struct GeometryKey: Equatable {
+        var shape: PillBody
+        var budCentre: Double?
+        var budRadius: Double?
+        var budNeck: CancelBud.Neck?
+        var budY: Double
+        var ceiling: Double
+        var origin: CGPoint
+        var bounds: CGRect
+    }
+
     private var screen: ScreenTopology?
     private var look = PillAppearance()
     private var body: MovingBody?
@@ -50,6 +61,10 @@ final class PillView: NSView {
     /// The body's opacity: in as it drops down, out as it goes back up. Its target says whether it was last asked to
     /// show.
     private var bodyOpacity = Fade(0)
+    /// The geometry last written into the pill's outline and cancel-glyph shape layers. Once the drop-in spring
+    /// settles, frames with unchanged geometry skip `PillPath.outline` (and `CGPath.union` in toggle mode) and the
+    /// shape layer path reassignments, updating only the animated dots or shimmer.
+    private var cachedGeometry: GeometryKey?
 
     private let edge = CAShapeLayer()
     private let edgeMask = CAShapeLayer()
@@ -125,6 +140,7 @@ final class PillView: NSView {
         budDue = nil
         restReported = true
         bodyOpacity = Fade(0)
+        cachedGeometry = nil
     }
 
     // MARK: - What to show
@@ -335,19 +351,40 @@ final class PillView: NSView {
             budDue = nil
         }
         bud.advance(to: now)
-        let shape = body.body(at: now)
+        let shape = body.isSettled(at: now) ? body.body(at: .infinity) : body.body(at: now)
         let endRadius = Double(shape.frame.height) / 2
         let budY = Double(scene.layout.cancel?.midY ?? shape.frame.midY)
-        let budFrame = bud.frame(at: now, end: Double(shape.frame.maxX), endRadius: endRadius, y: budY)
-        var flip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: -origin.x, ty: bounds.height + origin.y)
-        let outline = PillPath.outline(shape, bud: budFrame, budY: budY, ceiling: body.ceiling).copy(using: &flip)
-        edge.path = outline
-        edgeMask.path = outline
-        fill.path = outline
-        contentMask.path = outline
-        for part in [edge, edgeMask, fill, contentHolder, contentMask, glyph] as [CALayer] { part.frame = bounds }
+        let budFrame = bud.frame(at: bud.needsFrames(at: now) ? now : .infinity,
+                                 end: Double(shape.frame.maxX), endRadius: endRadius, y: budY)
+        let geometryKey = GeometryKey(shape: shape, budCentre: budFrame?.centre, budRadius: budFrame?.radius,
+                                      budNeck: budFrame?.neck, budY: budY, ceiling: body.ceiling,
+                                      origin: origin, bounds: bounds)
+        if cachedGeometry != geometryKey {
+            let boundsChanged = cachedGeometry?.bounds != bounds
+            cachedGeometry = geometryKey
+            var flip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: -origin.x, ty: bounds.height + origin.y)
+            let outline = PillPath.outline(shape, bud: budFrame, budY: budY, ceiling: body.ceiling).copy(using: &flip)
+            edge.path = outline
+            edgeMask.path = outline
+            fill.path = outline
+            contentMask.path = outline
+            if boundsChanged {
+                for part in [edge, edgeMask, fill, contentHolder, contentMask, glyph] as [CALayer] { part.frame = bounds }
+            }
+            if let budFrame {
+                let centre = local(CGPoint(x: budFrame.centre, y: budY))
+                let arm = 3.6
+                let cross = CGMutablePath()
+                cross.move(to: CGPoint(x: centre.x - arm, y: centre.y - arm))
+                cross.addLine(to: CGPoint(x: centre.x + arm, y: centre.y + arm))
+                cross.move(to: CGPoint(x: centre.x - arm, y: centre.y + arm))
+                cross.addLine(to: CGPoint(x: centre.x + arm, y: centre.y - arm))
+                glyph.path = cross
+            }
+        }
         let area = contentArea
-        if contentPlane.bounds != area || contentPlane.position != CGPoint(x: bounds.midX, y: bounds.midY) {
+        let areaChanged = contentPlane.bounds != area || contentPlane.position != CGPoint(x: bounds.midX, y: bounds.midY)
+        if areaChanged {
             contentPlane.bounds = area
             contentPlane.position = CGPoint(x: bounds.midX, y: bounds.midY)
         }
@@ -358,25 +395,18 @@ final class PillView: NSView {
         }
 
         if let budFrame {
-            let centre = local(CGPoint(x: budFrame.centre, y: budY))
-            let arm = 3.6
-            let cross = CGMutablePath()
-            cross.move(to: CGPoint(x: centre.x - arm, y: centre.y - arm))
-            cross.addLine(to: CGPoint(x: centre.x + arm, y: centre.y + arm))
-            cross.move(to: CGPoint(x: centre.x - arm, y: centre.y + arm))
-            cross.addLine(to: CGPoint(x: centre.x + arm, y: centre.y - arm))
-            glyph.path = cross
             var cancelHeld = false
             if case .cancel = pressed { cancelHeld = true }
-            glyph.opacity = Float(budFrame.glyphAlpha * (cancelHeld ? 0.5 : 1)) * opacity
-            glyph.isHidden = false
-        } else {
+            let glyphOpacity = Float(budFrame.glyphAlpha * (cancelHeld ? 0.5 : 1)) * opacity
+            if glyph.opacity != glyphOpacity { glyph.opacity = glyphOpacity }
+            if glyph.isHidden { glyph.isHidden = false }
+        } else if !glyph.isHidden {
             glyph.isHidden = true
         }
 
         let sessionNow = fixedWave?.now ?? clock()
         if let current {
-            current.place(scene, view: self)
+            if areaChanged { current.place(scene, view: self) }
             if case .listening = current.key {
                 var trace = recorder.trace, level = recorder.level
                 if let fixedWave {
