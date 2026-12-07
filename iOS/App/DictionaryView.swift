@@ -400,7 +400,7 @@ struct StrengthProbeSheet: View {
                 .lineLimit(2)
                 .minimumScaleFactor(0.6)
                 .padding(.top, 4)
-            IslandWave(level: model.level, live: true, accent: Theme.coral)
+            IslandWave(level: { model.level }, live: true, accent: Theme.coral)
                 .frame(height: 24)
                 .padding(.horizontal, 20)
                 .frame(maxWidth: 300, minHeight: 56)

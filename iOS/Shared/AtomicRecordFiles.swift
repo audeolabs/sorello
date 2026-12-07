@@ -59,6 +59,11 @@ struct AtomicRecordFiles: Sendable {
     /// nil when it cannot be read.
     func sweepStagingFiles(keeping isInFlight: (_ name: String, _ modified: Date?) -> Bool) {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        sweepStagingFiles(in: names, keeping: isInFlight)
+    }
+
+    /// Sweeps staging files using an already-fetched directory listing so callers avoid redundant `readdir` scans.
+    func sweepStagingFiles(in names: [String], keeping isInFlight: (_ name: String, _ modified: Date?) -> Bool) {
         for name in names where name.hasPrefix(Self.stagingPrefix) && name.hasSuffix(stagingSuffix) {
             let url = directory.appendingPathComponent(name, isDirectory: false)
             let modified = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date

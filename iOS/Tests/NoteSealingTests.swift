@@ -13,6 +13,7 @@ enum NoteSealingTests {
             ("recordHoldsNothingReadable", testRecordHoldsNothingReadable),
             ("alteredRecordDoesNotOpen", testAlteredRecordDoesNotOpen),
             ("keyPairDerivesFromTheSecret", testKeyPairDerivesFromTheSecret),
+            ("openHandlesSlicedDataAndCachesRunKey", testOpenHandlesSlicedDataAndCachesRunKey),
         ]
     }
 
@@ -98,6 +99,33 @@ enum NoteSealingTests {
         TestSupport.expect(NoteVaultKeys.privateKey(for: NoteVaultKeys.makeSecret())!.publicKey.rawRepresentation
                            != NoteVaultKeys.privateKey(for: secret)!.publicKey.rawRepresentation, "two secrets, one key")
         TestSupport.expect(NoteVaultKeys.privateKey(for: secret.prefix(31)) == nil, "a short secret derived a key")
+    }
+
+    private static func testOpenHandlesSlicedDataAndCachesRunKey() {
+        let privateKey = keys()
+        let sealer = try! NoteRunSealer(publicKey: privateKey.publicKey)
+        let pieces = ["First slice", "Second slice", "Third slice"]
+        var keyCache: [Data: SymmetricKey] = [:]
+        for (idx, piece) in pieces.enumerated() {
+            let record = try! sealer.seal(Data(piece.utf8), as: .segment(noteA, run: runA, sequence: UInt32(idx + 1)))
+            // Wrap in a padded buffer so recordSlice has a non-zero startIndex.
+            var padded = Data([0xAA, 0xBB, 0xCC])
+            padded.append(record)
+            padded.append(Data([0xDD, 0xEE]))
+            let slice = padded[3 ..< (3 + record.count)]
+            let opened = NoteSealing.open(slice, as: .segment(noteA, run: runA, sequence: UInt32(idx + 1)),
+                                          with: privateKey, keyCache: &keyCache)
+            TestSupport.expectEqual(opened.map { String(decoding: $0, as: UTF8.self) }, piece)
+        }
+        // All segments in the run shared one encapsulated key.
+        TestSupport.expectEqual(keyCache.count, 1)
+        // A second run adds a distinct cached key.
+        let sealerB = try! NoteRunSealer(publicKey: privateKey.publicKey)
+        let recordB = try! sealerB.seal(Data("Other run".utf8), as: .segment(noteA, run: runB, sequence: 1))
+        let openedB = NoteSealing.open(recordB, as: .segment(noteA, run: runB, sequence: 1),
+                                       with: privateKey, keyCache: &keyCache)
+        TestSupport.expectEqual(openedB.map { String(decoding: $0, as: UTF8.self) }, "Other run")
+        TestSupport.expectEqual(keyCache.count, 2)
     }
 }
 

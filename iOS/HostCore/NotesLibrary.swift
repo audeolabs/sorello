@@ -33,6 +33,12 @@ final class NotesLibrary {
     private(set) var canMakeVault: Bool
     private(set) var hasRecoveryCode = false
     private(set) var isUnlocking = false
+    private(set) var isRestoring = false
+    private(set) var isErasing = false
+    private(set) var isSavingDraft = false
+    private var pendingMerges = 0
+    var isMerging: Bool { pendingMerges > 0 }
+    var hasPendingBackgroundWork: Bool { isUnlocking || isRestoring || isErasing || isMerging || isSavingDraft }
     /// The vault was just made: the recovery code is offered until it is made or skipped. In memory only.
     private(set) var offersRecoveryCode = false
     /// A recovery code just made, as it shows, until the user is done with it or the vault locks.
@@ -43,7 +49,9 @@ final class NotesLibrary {
     private(set) var unreadableCount = 0
     /// The note screen's note. Kept through a lock, which drops its text.
     private(set) var openNoteID: UUID?
-    private(set) var openNote: Note?
+    private(set) var openNote: Note? {
+        didSet { cachedLiveSplit = nil }
+    }
     /// The open note's text as it is edited; nil unless it is edited.
     private(set) var draft: String?
     /// The open note's provisional tail while it records with the vault unlocked.
@@ -58,12 +66,93 @@ final class NotesLibrary {
     var onChange: (@MainActor () -> Void)?
 
     private var index: NoteSearch.Index?
-    /// Counts this library's locks, so an unlock asked for before one ends locked.
-    private var locks = 0
+    /// Cached formatted `(before, after)` for `openNote`, invalidated whenever `openNote` changes.
+    private var cachedLiveSplit: NoteLiveText.Split?
+    /// Coordinates synchronous main-actor vault writes (`saveDraft`, `setPinned`, `delete`, `lock`) with off-main-actor
+    /// autosaves and post-recording merges so stale background work never overwrites a newer write or a deleted/locked note.
+    private final class WriteGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var locks = 0
+        private var versions: [UUID: UInt64] = [:]
+        private var deleted: Set<UUID> = []
+
+        func withLock<T>(_ body: () throws -> T) rethrows -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return try body()
+        }
+
+        func currentLocks() -> Int { withLock { locks } }
+
+        func version(of id: UUID) -> UInt64 { withLock { versions[id] ?? 0 } }
+
+        func versionLocked(of id: UUID) -> UInt64 { versions[id] ?? 0 }
+
+        func bumpLocksLocked() -> Int {
+            locks += 1
+            deleted.removeAll()
+            return locks
+        }
+
+        func bumpVersionLocked(of id: UUID) -> UInt64 {
+            let next = (versions[id] ?? 0) &+ 1
+            versions[id] = next
+            return next
+        }
+
+        func markDeletedLocked(_ id: UUID) -> UInt64 {
+            deleted.insert(id)
+            return bumpVersionLocked(of: id)
+        }
+
+        func clearDeleted(_ id: UUID) {
+            withLock { _ = deleted.remove(id) }
+        }
+
+        func resetDeleted() {
+            withLock { deleted.removeAll() }
+        }
+
+        func isCurrentLocked(id: UUID, issuedLocks: Int, expectedVersion: UInt64) -> Bool {
+            locks == issuedLocks && !deleted.contains(id) && (versions[id] ?? 0) == expectedVersion
+        }
+
+        func isAliveLocked(id: UUID, issuedLocks: Int) -> Bool {
+            locks == issuedLocks && !deleted.contains(id)
+        }
+    }
+
+    private enum AutosaveOutcome: Sendable {
+        case saved(Note, version: UInt64)
+        case stale
+        case failure(Error)
+    }
+
+    private struct MergeWorkResult: Sendable {
+        var mergeError: Error?
+        var note: Note?
+        var noteError: Error?
+        var version: UInt64
+        var stale: Bool
+    }
+
+    private let writeGate = WriteGate()
     private var draftNeedsSaving = false
     private var saveScheduled = false
+    private var draftRevision: UInt64 = 0
+    /// Counts `noteChanged` deliveries so an off-main-actor unlock/restore never installs a snapshot made before a note
+    /// started, wrote or ended while it was running.
+    private var noteEvents = 0
+    /// Serializes off-`@MainActor` vault work (autosaves, post-recording merges, restore, erase).
+    private var vaultTask: Task<Void, Never>?
     /// The entry of the Notes screen that showed last, so only an entry's first showing asks for the unlock.
     private var lastEntry: UUID?
+
+    private struct LoadedVault: Sendable {
+        var index: NoteSearch.Index
+        var unreadableCount: Int
+        var hasRecoveryCode: Bool
+    }
 
     /// `after` runs work on the main actor once a delay has passed.
     init(vault: NoteVault, host: NoteRecordingHost, format: @escaping NoteRunFormatter,
@@ -90,7 +179,9 @@ final class NotesLibrary {
     /// The open note as it records: its text with the provisional tail at the run's place.
     var liveText: NoteLiveText? {
         guard state == .unlocked, let openNote else { return nil }
-        return NoteLiveText(note: openNote, provisional: provisional, format: format)
+        let split = cachedLiveSplit ?? NoteLiveText.Split(note: openNote, format: format)
+        cachedLiveSplit = split
+        return NoteLiveText(split: split, provisional: provisional)
     }
 
     /// Whether the core's provisional tail is wanted: the open note records and the vault is unlocked.
@@ -110,34 +201,48 @@ final class NotesLibrary {
         refresh()
     }
 
-    /// Asks the user to authenticate, off the main thread. A lock meanwhile wins.
+    /// Asks the user to authenticate, off the main thread, and builds the initial search index there too.
+    /// A lock meanwhile wins.
     func unlock() {
         guard state == .locked, !isUnlocking else { return }
         isUnlocking = true
         onChange?()
-        let vault = vault, prompt = Self.unlockPrompt, issued = locks
+        let vault = vault, prompt = Self.unlockPrompt, issued = writeGate.currentLocks(), eventsAtStart = noteEvents
         Task { [weak self] in
-            let failure: Error? = await Task.detached {
+            let outcome: Result<LoadedVault, Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     try vault.unlock(prompt: prompt)
-                    return nil
+                    return .success(try Self.loadVault(vault))
                 } catch {
-                    return error
+                    return .failure(error)
                 }
             }.value
-            self?.unlockEnded(failure, issued: issued)
+            self?.unlockEnded(outcome, issued: issued, eventsAtStart: eventsAtStart)
         }
     }
 
-    private func unlockEnded(_ failure: Error?, issued: Int) {
+    private func unlockEnded(_ outcome: Result<LoadedVault, Error>, issued: Int, eventsAtStart: Int) {
         isUnlocking = false
         // A lock after the request, even one before the authentication began, wins.
-        if locks != issued { vault.lock() }
-        // The user's cancel and a lock that won need no sentence.
-        if let failure, failure as? NoteError != .authenticationCancelled, failure as? NoteError != .locked {
-            fail(failure)
+        if writeGate.currentLocks() != issued {
+            vault.lock()
+            refresh()
+            return
         }
-        refresh()
+        switch outcome {
+        case .success(let loaded):
+            if noteEvents != eventsAtStart {
+                refresh()
+            } else {
+                applyLoadedVault(loaded)
+            }
+        case .failure(let failure):
+            // The user's cancel and a lock that won need no sentence.
+            if failure as? NoteError != .authenticationCancelled, failure as? NoteError != .locked {
+                fail(failure)
+            }
+            refresh()
+        }
     }
 
     /// The Notes screen shows itself. `entry` is new each time it is entered from Home and the same at every showing
@@ -151,13 +256,27 @@ final class NotesLibrary {
     /// Saves the draft, locks the vault and drops every note's text. A recording goes on.
     func lock() {
         saveDraft()
-        locks += 1
-        vault.lock()
+        writeGate.withLock {
+            _ = writeGate.bumpLocksLocked()
+            vault.lock()
+        }
         refresh()
     }
 
     /// Reads the vault's state again, as when the app becomes active: a passcode set in Settings meanwhile counts.
+    /// When the vault stayed unlocked, updates metadata without rebuilding the search index.
     func refreshState() {
+        guard !isUnlocking, !isRestoring else { return }
+        let nextState = vault.state
+        let nextCanMake = vault.canMakeVault
+        if state == .unlocked, nextState == .unlocked, index != nil {
+            let nextRecovery = vault.hasRecoveryCode
+            let changed = canMakeVault != nextCanMake || hasRecoveryCode != nextRecovery
+            canMakeVault = nextCanMake
+            hasRecoveryCode = nextRecovery
+            if changed { onChange?() }
+            return
+        }
         refresh()
     }
 
@@ -165,10 +284,15 @@ final class NotesLibrary {
         do {
             recoveryCode = try vault.makeRecoveryCode().displayText
             offersRecoveryCode = false
+            hasRecoveryCode = true
         } catch {
             fail(error)
         }
-        refresh()
+        if state != vault.state {
+            refresh()
+        } else {
+            onChange?()
+        }
     }
 
     func skipRecoveryCode() {
@@ -181,23 +305,70 @@ final class NotesLibrary {
         onChange?()
     }
 
-    /// With notes but no secret: the recovery code puts the secret back and unlocks.
+    /// With notes but no secret: the recovery code puts the secret back and unlocks, off the main thread.
     func restore(recoveryCode text: String) {
-        do {
-            try vault.restore(recoveryCode: text)
-        } catch {
-            fail(error)
+        guard !isRestoring else { return }
+        isRestoring = true
+        onChange?()
+        let vault = vault, issued = writeGate.currentLocks(), eventsAtStart = noteEvents
+        enqueueVaultWork {
+            do {
+                try vault.restore(recoveryCode: text)
+                return Result<LoadedVault, Error>.success(try Self.loadVault(vault))
+            } catch {
+                return .failure(error)
+            }
+        } completion: { [weak self] outcome in
+            self?.restoreEnded(outcome, issued: issued, eventsAtStart: eventsAtStart)
         }
-        refresh()
     }
 
-    /// Erases every note. Refused while a note records.
+    private func restoreEnded(_ outcome: Result<LoadedVault, Error>, issued: Int, eventsAtStart: Int) {
+        isRestoring = false
+        if writeGate.currentLocks() != issued {
+            vault.lock()
+            refresh()
+            return
+        }
+        switch outcome {
+        case .success(let loaded):
+            if noteEvents != eventsAtStart {
+                refresh()
+            } else {
+                applyLoadedVault(loaded)
+            }
+        case .failure(let error):
+            fail(error)
+            refresh()
+        }
+    }
+
+    /// Erases every note off the main thread. Refused while a note records.
     func eraseAll() {
-        do {
-            try vault.eraseAll()
+        guard !isErasing else { return }
+        isErasing = true
+        onChange?()
+        let vault = vault
+        enqueueVaultWork {
+            do {
+                try vault.eraseAll()
+                return Result<Void, Error>.success(())
+            } catch {
+                return .failure(error)
+            }
+        } completion: { [weak self] outcome in
+            self?.eraseEnded(outcome)
+        }
+    }
+
+    private func eraseEnded(_ outcome: Result<Void, Error>) {
+        isErasing = false
+        switch outcome {
+        case .success:
+            writeGate.withLock { _ = writeGate.bumpLocksLocked() }
             openNoteID = nil
             offersRecoveryCode = false
-        } catch {
+        case .failure(let error):
             fail(error)
         }
         refresh()
@@ -222,11 +393,17 @@ final class NotesLibrary {
         guard state == .unlocked else { return }
         do {
             guard id != recordingNoteID else { throw NoteError.noteIsRecording }
-            try vault.setPinned(pinned, of: id)
+            let updated: Note = try writeGate.withLock {
+                try vault.setPinned(pinned, of: id)
+                _ = writeGate.bumpVersionLocked(of: id)
+                return try vault.note(id)
+            }
+            upsertIntoIndex(updated)
+            if openNoteID == id { openNote = updated }
         } catch {
             fail(error)
         }
-        refresh()
+        onChange?()
     }
 
     /// Deletes a note; the open note closes with it. Refused while it records.
@@ -234,12 +411,24 @@ final class NotesLibrary {
         guard state == .unlocked else { return }
         do {
             guard id != recordingNoteID else { throw NoteError.noteIsRecording }
-            try vault.deleteNote(id)
-            if openNoteID == id { openNoteID = nil }
+            try writeGate.withLock {
+                try vault.deleteNote(id)
+                _ = writeGate.markDeletedLocked(id)
+            }
+            index?.remove(id)
+            hits = index.map { listed(in: $0) } ?? []
+            if openNoteID == id {
+                openNoteID = nil
+                openNote = nil
+                draft = nil
+                draftNeedsSaving = false
+                openNoteEnding = nil
+            }
+            syncProvisionalObserver()
         } catch {
             fail(error)
         }
-        refresh()
+        onChange?()
     }
 
     /// Record from the Notes screen: a new note, opened when the vault is unlocked.
@@ -269,44 +458,125 @@ final class NotesLibrary {
         draft = nil
         draftNeedsSaving = false
         openNoteEnding = nil
-        refresh()
+        if state == .unlocked {
+            if let existing = index?.note(id) {
+                openNote = existing
+                draft = existing.isRecording ? nil : existing.text
+            } else {
+                refreshOpenNoteFromVault(id)
+            }
+        }
+        syncProvisionalObserver()
+        onChange?()
     }
 
     /// Leaves the note screen: the draft is saved first; one that cannot be saved stays open.
     func close() {
         guard openNoteID != nil, saveDraft() else { return }
         openNoteID = nil
-        refresh()
+        openNote = nil
+        draft = nil
+        draftNeedsSaving = false
+        openNoteEnding = nil
+        syncProvisionalObserver()
+        onChange?()
     }
 
-    /// An edit to the open note's text, saved within `draftSaveDelay`.
+    /// An edit to the open note's text, saved off the main thread within `draftSaveDelay`.
     func edit(_ text: String) {
         guard state == .unlocked, openNoteID != nil, let draft, text != draft else { return }
         self.draft = text
         draftNeedsSaving = true
-        if !saveScheduled {
-            saveScheduled = true
-            after(Self.draftSaveDelay) { [weak self] in
-                self?.saveScheduled = false
-                self?.saveDraft()
+        draftRevision &+= 1
+        scheduleDraftAutosave()
+        onChange?()
+    }
+
+    private func scheduleDraftAutosave() {
+        guard !saveScheduled else { return }
+        saveScheduled = true
+        after(Self.draftSaveDelay) { [weak self] in
+            self?.saveScheduled = false
+            self?.autosaveDraft()
+        }
+    }
+
+    /// Saves the current draft off the main thread (750 ms autosave).
+    private func autosaveDraft() {
+        guard draftNeedsSaving, !isSavingDraft, let id = openNoteID, let text = draft, state == .unlocked else { return }
+        isSavingDraft = true
+        let revision = draftRevision
+        let issued = writeGate.currentLocks()
+        let expectedVersion = writeGate.version(of: id)
+        let vault = self.vault, gate = self.writeGate
+        enqueueVaultWork {
+            gate.withLock {
+                guard gate.isCurrentLocked(id: id, issuedLocks: issued, expectedVersion: expectedVersion) else {
+                    return AutosaveOutcome.stale
+                }
+                do {
+                    try vault.replaceText(of: id, with: text)
+                    let version = gate.bumpVersionLocked(of: id)
+                    return .saved(try vault.note(id), version: version)
+                } catch {
+                    return .failure(error)
+                }
             }
+        } completion: { [weak self] outcome in
+            self?.autosaveEnded(outcome, id: id, revision: revision, issued: issued)
+        }
+    }
+
+    private func autosaveEnded(_ outcome: AutosaveOutcome, id: UUID, revision: UInt64, issued: Int) {
+        isSavingDraft = false
+        guard writeGate.currentLocks() == issued, state == .unlocked else { return }
+        switch outcome {
+        case .saved(let saved, let version):
+            if writeGate.version(of: id) == version {
+                upsertIntoIndex(saved)
+                if openNoteID == id {
+                    if draftRevision == revision {
+                        draftNeedsSaving = false
+                        openNote = saved
+                    } else if draftNeedsSaving {
+                        scheduleDraftAutosave()
+                    }
+                }
+            }
+        case .stale:
+            if openNoteID == id, draftNeedsSaving {
+                scheduleDraftAutosave()
+            }
+            return
+        case .failure(let error):
+            fail(error)
         }
         onChange?()
     }
 
-    /// Saves the draft if it changed. False if it could not be saved.
+    /// Saves the draft synchronously if it changed (leaving a note, opening another, Resume, or locking).
+    /// False if it could not be saved.
     @discardableResult
     func saveDraft() -> Bool {
         guard draftNeedsSaving, let id = openNoteID, let draft, state == .unlocked else { return true }
         do {
-            try vault.replaceText(of: id, with: draft)
+            let saved: Note? = try writeGate.withLock {
+                try vault.replaceText(of: id, with: draft)
+                _ = writeGate.bumpVersionLocked(of: id)
+                return try? vault.note(id)
+            }
             draftNeedsSaving = false
+            draftRevision &+= 1
+            if let saved {
+                upsertIntoIndex(saved)
+                openNote = saved
+            }
         } catch {
             fail(error)
             onChange?()
             return false
         }
-        refresh()
+        onChange?()
         return true
     }
 
@@ -327,36 +597,111 @@ final class NotesLibrary {
     // MARK: The core's note
 
     private func noteChanged(_ change: NoteChange) {
+        noteEvents &+= 1
         switch change {
         case .started(let id):
             recordingNoteID = id
+            writeGate.clearDeleted(id)
             if id == openNoteID {
                 draft = nil
                 draftNeedsSaving = false
                 openNoteEnding = nil
             }
+            if state == .unlocked {
+                refreshNote(id)
+            }
+            syncProvisionalObserver()
+            onChange?()
         case .wrote(let id):
             // The next report's tail follows at once.
             if id == openNoteID { provisional = "" }
+            if state == .unlocked {
+                refreshNote(id)
+            }
+            onChange?()
         case .ended(let id, let reason):
             if recordingNoteID == id { recordingNoteID = nil }
-            if id == openNoteID { openNoteEnding = reason.message == nil ? nil : reason }
-            if state == .unlocked {
-                do {
-                    try vault.mergePendingRuns()
-                } catch {
-                    fail(error)
-                }
+            if id == openNoteID {
+                openNoteEnding = reason.message == nil ? nil : reason
+                provisional = ""
             }
-            refresh()
+            syncProvisionalObserver()
+            if state == .unlocked {
+                // Read the ended note immediately (segments are cached in memory) so an open note never flashes an
+                // empty editor while `mergePendingRuns()` runs off the main thread.
+                refreshNote(id)
+                pendingMerges += 1
+                let issued = writeGate.currentLocks(), vault = self.vault, gate = self.writeGate
+                onChange?()
+                enqueueVaultWork {
+                    var mergeError: Error?
+                    do {
+                        try vault.mergePendingRuns()
+                    } catch {
+                        mergeError = error
+                    }
+                    return gate.withLock {
+                        guard gate.isAliveLocked(id: id, issuedLocks: issued) else {
+                            return MergeWorkResult(mergeError: mergeError, note: nil, noteError: nil, version: 0, stale: true)
+                        }
+                        let version = gate.versionLocked(of: id)
+                        do {
+                            return MergeWorkResult(mergeError: mergeError, note: try vault.note(id), noteError: nil,
+                                                   version: version, stale: false)
+                        } catch {
+                            return MergeWorkResult(mergeError: mergeError, note: nil, noteError: error,
+                                                   version: version, stale: false)
+                        }
+                    }
+                } completion: { [weak self] result in
+                    self?.mergeEnded(result, id: id, reason: reason, issued: issued)
+                }
+                return
+            }
             // The open note's screen says how it ended; otherwise Notes says it.
             if let sentence = reason.message, openNoteID != id {
                 message = sentence
-                onChange?()
             }
-            return
+            onChange?()
         }
-        refresh()
+    }
+
+    private func mergeEnded(_ result: MergeWorkResult, id: UUID, reason: NoteEndReason, issued: Int) {
+        pendingMerges -= 1
+        guard writeGate.currentLocks() == issued, state == .unlocked else { return }
+        if let mergeError = result.mergeError { fail(mergeError) }
+        if !result.stale, let merged = result.note {
+            if recordingNoteID != id, writeGate.version(of: id) == result.version {
+                upsertIntoIndex(merged)
+                if openNoteID == id {
+                    openNote = merged
+                    if merged.isRecording {
+                        draft = nil
+                    } else if draft == nil {
+                        draft = merged.text
+                    }
+                }
+            }
+        } else if result.stale || result.noteError as? NoteError == .noSuchNote {
+            index?.remove(id)
+            hits = index.map { listed(in: $0) } ?? []
+            if openNoteID == id {
+                if let sentence = openNoteEnding?.message { message = sentence }
+                openNoteEnding = nil
+                openNoteID = nil
+                openNote = nil
+                draft = nil
+                draftNeedsSaving = false
+            }
+        } else if let noteError = result.noteError {
+            fail(noteError)
+        }
+        // The open note's screen says how it ended; otherwise Notes says it.
+        if let sentence = reason.message, openNoteID != id {
+            message = sentence
+        }
+        syncProvisionalObserver()
+        onChange?()
     }
 
     private func noteProvisional(_ id: UUID, _ text: String) {
@@ -380,23 +725,52 @@ final class NotesLibrary {
             // Only an unlock opens the note again; with no secret or no vault there is none.
             if state != .locked { openNoteID = nil }
         }
-        if listensForProvisional {
-            if host.onNoteProvisional == nil {
-                host.onNoteProvisional = { [weak self] in self?.noteProvisional($0, $1) }
+        syncProvisionalObserver()
+        onChange?()
+    }
+
+    private func applyLoadedVault(_ loaded: LoadedVault) {
+        state = vault.state
+        canMakeVault = vault.canMakeVault
+        guard state == .unlocked else {
+            dropText()
+            if state != .locked { openNoteID = nil }
+            syncProvisionalObserver()
+            onChange?()
+            return
+        }
+        hasRecoveryCode = loaded.hasRecoveryCode
+        index = loaded.index
+        hits = listed(in: loaded.index)
+        unreadableCount = loaded.unreadableCount
+        writeGate.resetDeleted()
+        if let id = openNoteID {
+            if let note = loaded.index.note(id) {
+                openNote = note
+                if note.isRecording {
+                    draft = nil
+                } else if draft == nil {
+                    draft = note.text
+                }
+            } else {
+                closeMissingOpenNote()
             }
         } else {
-            host.onNoteProvisional = nil
-            provisional = ""
+            openNote = nil
+            draft = nil
         }
+        syncProvisionalObserver()
         onChange?()
     }
 
     private func reload() {
         do {
-            let index = try vault.searchIndex()
-            self.index = index
-            hits = listed(in: index)
-            unreadableCount = try vault.unreadableNoteCount()
+            let loaded = try Self.loadVault(vault)
+            index = loaded.index
+            hits = listed(in: loaded.index)
+            unreadableCount = loaded.unreadableCount
+            hasRecoveryCode = loaded.hasRecoveryCode
+            writeGate.resetDeleted()
         } catch {
             fail(error)
         }
@@ -405,24 +779,78 @@ final class NotesLibrary {
             draft = nil
             return
         }
-        do {
-            let note = try vault.note(id)
-            openNote = note
-            if note.isRecording {
+        if let existing = index?.note(id) {
+            openNote = existing
+            if existing.isRecording {
                 draft = nil
             } else if draft == nil {
-                draft = note.text
+                draft = existing.text
+            }
+        } else {
+            closeMissingOpenNote()
+        }
+    }
+
+    /// Reads one note from the vault and updates the search index and open note incrementally, without rebuilding
+    /// the entire vault index or reading `vault.note(id)` twice.
+    private func refreshNote(_ id: UUID) {
+        do {
+            let note = try vault.note(id)
+            upsertIntoIndex(note)
+            if openNoteID == id {
+                openNote = note
+                if note.isRecording {
+                    draft = nil
+                } else if draft == nil {
+                    draft = note.text
+                }
             }
         } catch NoteError.noSuchNote {
-            // Its screen goes, so how it ended is said on Notes.
-            if let sentence = openNoteEnding?.message { message = sentence }
-            openNoteEnding = nil
-            openNoteID = nil
-            openNote = nil
-            draft = nil
-            draftNeedsSaving = false
+            index?.remove(id)
+            hits = index.map { listed(in: $0) } ?? []
+            if openNoteID == id { closeMissingOpenNote() }
         } catch {
             fail(error)
+        }
+    }
+
+    private func refreshOpenNoteFromVault(_ id: UUID) {
+        do {
+            let note = try vault.note(id)
+            upsertIntoIndex(note)
+            openNote = note
+            draft = note.isRecording ? nil : note.text
+        } catch NoteError.noSuchNote {
+            closeMissingOpenNote()
+        } catch {
+            fail(error)
+        }
+    }
+
+    private func closeMissingOpenNote() {
+        // Its screen goes, so how it ended is said on Notes.
+        if let sentence = openNoteEnding?.message { message = sentence }
+        openNoteEnding = nil
+        openNoteID = nil
+        openNote = nil
+        draft = nil
+        draftNeedsSaving = false
+    }
+
+    private func upsertIntoIndex(_ note: Note) {
+        if index == nil { index = NoteSearch.Index([]) }
+        index?.upsert(note)
+        hits = index.map { listed(in: $0) } ?? []
+    }
+
+    private func syncProvisionalObserver() {
+        if listensForProvisional {
+            if host.onNoteProvisional == nil {
+                host.onNoteProvisional = { [weak self] in self?.noteProvisional($0, $1) }
+            }
+        } else {
+            host.onNoteProvisional = nil
+            provisional = ""
         }
     }
 
@@ -441,9 +869,28 @@ final class NotesLibrary {
         draftNeedsSaving = false
         provisional = ""
         recoveryCode = nil
+        writeGate.resetDeleted()
     }
 
     private func fail(_ error: Error) {
         message = (error as? NoteError ?? .storageFailed).message
+    }
+
+    private func enqueueVaultWork<T: Sendable>(
+        _ work: @escaping @Sendable () -> T,
+        completion: @escaping @MainActor (T) -> Void
+    ) {
+        let previous = vaultTask
+        vaultTask = Task { [weak self] in
+            await previous?.value
+            let result = await Task.detached(priority: .userInitiated) { work() }.value
+            guard self != nil else { return }
+            completion(result)
+        }
+    }
+
+    private nonisolated static func loadVault(_ vault: NoteVault) throws -> LoadedVault {
+        LoadedVault(index: try vault.searchIndex(), unreadableCount: try vault.unreadableNoteCount(),
+                    hasRecoveryCode: vault.hasRecoveryCode)
     }
 }

@@ -1,7 +1,7 @@
 import Foundation
 
 /// A note as the unlocked vault shows it (ARCHITECTURE.md, "Notes", Reading).
-struct Note: Equatable {
+struct Note: Equatable, Sendable {
     var id: UUID
     /// The body with the pending runs merged in: what the note shows.
     var text: String
@@ -27,7 +27,7 @@ struct Note: Equatable {
 }
 
 /// A run not yet merged into its note's body.
-struct NotePendingRun: Equatable {
+struct NotePendingRun: Equatable, Sendable {
     var id: UUID
     var place: NoteRunPlace
     /// Nil when the run's start record is missing or does not open.
@@ -41,7 +41,7 @@ struct NotePendingRun: Equatable {
 }
 
 /// A note a search matched, with the ranges of its text that matched.
-struct NoteSearchHit: Equatable {
+struct NoteSearchHit: Equatable, Sendable {
     var note: Note
     /// The matched characters, as offsets into the note's text counted in characters: sorted, and joined where they
     /// overlap or touch. Empty for a query with no terms.
@@ -75,8 +75,8 @@ enum NoteSearch {
 
     /// Notes made ready to be searched many times, as a search field does at every keystroke: each text is folded
     /// once, here, and a search only compares.
-    struct Index {
-        private struct Entry {
+    struct Index: Sendable {
+        private struct Entry: Sendable {
             var note: Note
             /// The text's characters folded, one after another.
             var folded: [Unicode.Scalar]
@@ -87,26 +87,67 @@ enum NoteSearch {
         }
 
         /// Newest first.
-        private let entries: [Entry]
+        private var entries: [Entry]
 
         init(_ notes: [Note]) {
-            entries = notes.sorted(by: Note.isNewer).map { note in
-                var folded: [Unicode.Scalar] = []
-                var starts: [Int32] = []
-                var wordStarts: [Int32] = []
-                folded.reserveCapacity(note.text.utf8.count)
-                var previous: Character?
-                var count: Int32 = 0
-                for character in note.text {
-                    starts.append(Int32(folded.count))
-                    if isWordStart(character, after: previous) { wordStarts.append(count) }
-                    NoteSearch.appendFolding(of: character, to: &folded)
-                    previous = character
-                    count += 1
+            entries = notes.sorted(by: Note.isNewer).map(Self.makeEntry)
+        }
+
+        /// The note with `id` in this index, if present.
+        func note(_ id: UUID) -> Note? {
+            entries.first(where: { $0.note.id == id })?.note
+        }
+
+        /// Inserts or updates a single note without re-folding the rest of the vault. Reuses the existing
+        /// folded tables when `note.text` is unchanged (for example a pin toggle).
+        mutating func upsert(_ note: Note) {
+            let entry: Entry
+            if let existingIndex = entries.firstIndex(where: { $0.note.id == note.id }) {
+                var existing = entries.remove(at: existingIndex)
+                if existing.note.text == note.text {
+                    existing.note = note
+                    entry = existing
+                } else {
+                    entry = Self.makeEntry(note)
                 }
-                starts.append(Int32(folded.count))
-                return Entry(note: note, folded: folded, starts: starts, wordStarts: wordStarts)
+            } else {
+                entry = Self.makeEntry(note)
             }
+            var low = 0, high = entries.count
+            while low < high {
+                let mid = low + (high - low) / 2
+                if Note.isNewer(entries[mid].note, than: entry.note) {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+            entries.insert(entry, at: low)
+        }
+
+        /// Removes the note with `id`, if present.
+        mutating func remove(_ id: UUID) {
+            if let existingIndex = entries.firstIndex(where: { $0.note.id == id }) {
+                entries.remove(at: existingIndex)
+            }
+        }
+
+        private static func makeEntry(_ note: Note) -> Entry {
+            var folded: [Unicode.Scalar] = []
+            var starts: [Int32] = []
+            var wordStarts: [Int32] = []
+            folded.reserveCapacity(note.text.utf8.count)
+            var previous: Character?
+            var count: Int32 = 0
+            for character in note.text {
+                starts.append(Int32(folded.count))
+                if isWordStart(character, after: previous) { wordStarts.append(count) }
+                NoteSearch.appendFolding(of: character, to: &folded)
+                previous = character
+                count += 1
+            }
+            starts.append(Int32(folded.count))
+            return Entry(note: note, folded: folded, starts: starts, wordStarts: wordStarts)
         }
 
         /// Every note as a list shows it without a query: the pinned first, then the rest, each newest first.

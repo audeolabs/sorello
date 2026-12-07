@@ -2,7 +2,7 @@ import Foundation
 
 /// Where a run goes in its note (ARCHITECTURE.md, "Notes", Place): at the end, or at a UTF-16 offset into the
 /// note's text as it was shown when the run began.
-enum NoteRunPlace: Equatable {
+enum NoteRunPlace: Equatable, Sendable {
     case end
     case offset(Int)
 }

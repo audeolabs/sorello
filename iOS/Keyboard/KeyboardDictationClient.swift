@@ -82,6 +82,7 @@ final class KeyboardDictationClient: ObservableObject {
 
     private let configuration = SorelloConfiguration.main
     private var store: SharedDictationStore?
+    private var levelReader: SharedLevelReader?
     private var ledger = KeyboardResultLedger()
     /// The result files as last read; most passes decide from it without touching the files.
     private var resultInbox = KeyboardResultInbox()
@@ -90,6 +91,8 @@ final class KeyboardDictationClient: ObservableObject {
     private var keyHapticsEnabled = false
     private var generators: (impact: UIImpactFeedbackGenerator, notification: UINotificationFeedbackGenerator)?
     private var timers: [Timer] = []
+    /// 10 Hz `mmap` level-slot sampler, active only while showing a host recording.
+    private var levelTimer: Timer?
     private var observations: [DarwinNotifier.Observation] = []
     /// The records behind `state`, so a tap acts on the request the user saw.
     private var shownIntent = StoreRead<KeyboardIntent>.absent
@@ -106,6 +109,7 @@ final class KeyboardDictationClient: ObservableObject {
     private var levelSerial = 0
     private var lastInsertedRequestID: UUID?
     private var levelSampledAt: Date?
+    private var lastLevelSequence: UInt64?
     /// The word handed to the app and the record's id, until its outcome arrives or the keyboard hides
     /// (ARCHITECTURE.md, "Dictation corrections", Accepting). In memory only.
     private var pendingWord: (id: UUID, word: String)?
@@ -157,6 +161,7 @@ final class KeyboardDictationClient: ObservableObject {
         guard !isVisible else { return }
         isVisible = true
         if store == nil, let configuration { store = SharedDictationStore(configuration: configuration) }
+        if levelReader == nil, let store { levelReader = store.makeLevelReader() }
         hapticsEnabled = false
         keyHapticsEnabled = false
         // Without Full Access the mode cannot change while visible, so nothing needs polling.
@@ -222,11 +227,15 @@ final class KeyboardDictationClient: ObservableObject {
         isVisible = false
         timers.forEach { $0.invalidate() }
         timers = []
+        levelTimer?.invalidate()
+        levelTimer = nil
+        levelReader?.close()
         observations.forEach { $0.cancel() }
         observations = []
         levels = []
         levelSerial = 0
         levelSampledAt = nil
+        lastLevelSequence = nil
         // Hiding forgets the word on its way, and every notice that names it; an outcome that arrives later shows
         // nothing.
         pendingWord = nil
@@ -722,14 +731,19 @@ final class KeyboardDictationClient: ObservableObject {
         ledger.documentChanged(to: documentID)
         var status = StoreRead<HostStatus>.absent
         var intent = StoreRead<KeyboardIntent>.absent
+        var liveLevel: SharedLevelSample?
         if access == .fullAccess, let store {
             status = store.readStatus()
             intent = store.readIntent()
+            if status.value?.dictation?.phase == .recording {
+                liveLevel = levelReader?.read(expectedHostRunID: status.value?.hostRunID)
+            }
         }
         // Displaying a request never binds it, so a new instance in another app cannot auto-insert it.
         #if SORELLO_KEYBOARD_DICTATION
-        var mode = KeyboardPresenter.shownMode(KeyboardPresenter.mode(access: access, status: status, intent: intent, now: now),
-                                               bouncedRequestID: bouncedRequestID, intent: intent, status: status)
+        var mode = KeyboardPresenter.shownMode(
+            KeyboardPresenter.mode(access: access, status: status, intent: intent, liveLevel: liveLevel, now: now),
+            bouncedRequestID: bouncedRequestID, intent: intent, status: status)
         var startDictatesInKeyboard = false
         if let local {
             local.focus(documentID)
@@ -759,8 +773,9 @@ final class KeyboardDictationClient: ObservableObject {
         }
         updateHeldMicrophone(tapDictatesInKeyboard: holdTapDictatesInKeyboard)
         #else
-        let mode = KeyboardPresenter.shownMode(KeyboardPresenter.mode(access: access, status: status, intent: intent, now: now),
-                                               bouncedRequestID: bouncedRequestID, intent: intent, status: status)
+        let mode = KeyboardPresenter.shownMode(
+            KeyboardPresenter.mode(access: access, status: status, intent: intent, liveLevel: liveLevel, now: now),
+            bouncedRequestID: bouncedRequestID, intent: intent, status: status)
         let startDictatesInKeyboard = false
         #endif
         ledger.prune(now: now, keeping: Set([intent.value?.requestID, shownIntent.value?.requestID].compactMap { $0 }))
@@ -770,10 +785,19 @@ final class KeyboardDictationClient: ObservableObject {
         showAddedWordOutcome(status)
         #if SORELLO_KEYBOARD_DICTATION
         // The in-keyboard recording's wave comes from its own chunks (`heardLocally`).
-        if local?.isRunning != true { sampleLevel(of: mode, status: status) }
+        let isHostRecording: Bool
+        if local?.isRunning != true {
+            sampleLevel(of: mode, status: status, liveLevel: liveLevel, now: now)
+            if case .recording = mode { isHostRecording = true } else { isHostRecording = false }
+        } else {
+            isHostRecording = false
+        }
         #else
-        sampleLevel(of: mode, status: status)
+        sampleLevel(of: mode, status: status, liveLevel: liveLevel, now: now)
+        let isHostRecording: Bool
+        if case .recording = mode { isHostRecording = true } else { isHostRecording = false }
         #endif
+        syncLevelTimer(active: isHostRecording)
         publish(mode, intent: intent, status: status, now: now, startDictatesInKeyboard: startDictatesInKeyboard)
     }
 
@@ -853,20 +877,70 @@ final class KeyboardDictationClient: ObservableObject {
         playHaptic(.success)
     }
 
-    private func sampleLevel(of mode: KeyboardMode, status: StoreRead<HostStatus>) {
+    private func sampleLevel(of mode: KeyboardMode, status: StoreRead<HostStatus>, liveLevel: SharedLevelSample?,
+                             now: Date) {
         guard case .recording(let level, _) = mode else {
             levels = []
             levelSerial = 0
             levelSampledAt = nil
+            lastLevelSequence = nil
             return
         }
-        // One bar per status the host publishes, not per read.
+        if let hostStatus = status.value, let dictation = hostStatus.dictation,
+           let sample = KeyboardPresenter.matchingLiveLevel(liveLevel, status: hostStatus, dictation: dictation, now: now) {
+            guard sample.sequence != lastLevelSequence else { return }
+            lastLevelSequence = sample.sequence
+            levels.append(sample.level)
+            levelSerial += 1
+            levels.removeFirst(max(0, levels.count - Self.levelHistoryCount))
+            return
+        }
+        // Fallback when `level.shm` has no matching sample: one bar per status heartbeat.
         let sampledAt = status.value?.heartbeatAt
         guard sampledAt != levelSampledAt else { return }
         levelSampledAt = sampledAt
         levels.append(level)
         levelSerial += 1
         levels.removeFirst(max(0, levels.count - Self.levelHistoryCount))
+    }
+
+    private func syncLevelTimer(active: Bool) {
+        if active && isVisible && access == .fullAccess {
+            guard levelTimer == nil else { return }
+            levelTimer = Timer.mainLoop(after: 0.1, repeats: true, tolerance: 0.01) { [weak self] timer in
+                guard let self else { return timer.invalidate() }
+                self.pollLiveLevel()
+            }
+        } else if let levelTimer {
+            levelTimer.invalidate()
+            self.levelTimer = nil
+        }
+    }
+
+    /// Reads the `mmap` shared-memory level slot at 10 Hz during host recording without touching `status.json`.
+    private func pollLiveLevel() {
+        guard isVisible, access == .fullAccess,
+              let hostStatus = shownStatus.value, let dictation = hostStatus.dictation, dictation.phase == .recording,
+              case .recording(_, let startedAt) = state.mode
+        else { return }
+        #if SORELLO_KEYBOARD_DICTATION
+        guard local?.isRunning != true else { return }
+        #endif
+        let now = Date()
+        guard let sample = KeyboardPresenter.matchingLiveLevel(
+            levelReader?.read(expectedHostRunID: hostStatus.hostRunID),
+            status: hostStatus, dictation: dictation, now: now),
+              sample.sequence != lastLevelSequence
+        else { return }
+        lastLevelSequence = sample.sequence
+        levels.append(sample.level)
+        levelSerial += 1
+        levels.removeFirst(max(0, levels.count - Self.levelHistoryCount))
+        var next = state
+        next.mode = .recording(level: sample.level, startedAt: startedAt)
+        next.levels = levels
+        next.levelSerial = levelSerial
+        state = next
     }
 
     private func publish(_ mode: KeyboardMode, intent: StoreRead<KeyboardIntent>, status: StoreRead<HostStatus>,

@@ -14,8 +14,10 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
     @Published private(set) var sessionExpiresAt: Date?
     @Published private(set) var sessionError: HostErrorCode?
     @Published private(set) var dictation: DictationStatus?
-    @Published private(set) var level: Float = 0
     @Published private(set) var isDictationInProgress = false
+    /// Live audio input level while recording (0...1), pulled directly inside `IslandWave`'s canvas rather than
+    /// `@Published` so 10 Hz level updates never invalidate the whole app's SwiftUI view tree.
+    var level: Float { core?.level ?? 0 }
     /// The current capture configuration, requested against granted, for Diagnostics. Content-free.
     @Published private(set) var captureConfiguration: CaptureConfiguration?
     /// The input in use while capturing, nil otherwise. Content-free; Home shows `currentInput?.label`.
@@ -57,6 +59,7 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
     /// The session's Live Activity (ARCHITECTURE.md, "Live Activity").
     private let activity = SessionActivityDriver(backend: LiveActivityBackend())
     private var timer: Timer?
+    private var timerSchedule: HostSessionPolicy.TickSchedule = .stopped
     private var intentObservation: DarwinNotifier.Observation?
     private var addedWordObservation: DarwinNotifier.Observation?
     private var lifecycleObservers: [NSObjectProtocol] = []
@@ -130,6 +133,7 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
         transcriber.onStateChange = { [weak core] in core?.modelStateChanged() }
         dictionary.onEdit = { [weak core] in core?.dictionaryEdited() }
         core.onChange = { [weak self] in self?.refresh() }
+        core.onScheduleChange = { [weak self] in self?.updateTimer() }
     }
 
     /// Call once UIKit has finished launching: run recovery, the launch reconciliation, then the timer
@@ -146,10 +150,14 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
         activity.onRemoved = { [weak self] in
             self?.core?.stopNote()
             self?.syncActivity()
+            self?.updateTimer()
+        }
+        activity.onEnablementChanged = { [weak self] in
+            self?.syncActivity()
+            self?.updateTimer()
         }
         activity.launch()
         core.launch()
-        timer = Timer.mainLoop(after: HostSessionPolicy.tickInterval, repeats: true) { [weak self] _ in self?.tick() }
         intentObservation = configuration.map(DarwinNotifier.init(configuration:))?.observe(.intent) { [weak self] in
             self?.core?.reconcile(.intentSignal)
         }
@@ -165,6 +173,7 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
     func refreshNoteVault() {
         set(\.noteVaultExists, noteRecorder?.hasVault == true)
         syncActivity()
+        updateTimer()
     }
 
     var isConfigured: Bool { core != nil }
@@ -338,8 +347,31 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
 
     private func tick() {
         core?.tick()
-        if dictation?.phase == .recording { refresh() }   // the level meter
         syncActivity()   // a change held for `SessionActivityPolicy.minimumWaitDisplay` lands on a tick
+        updateTimer()
+    }
+
+    /// Reconfigures or stops the main-loop timer to match the core and Live Activity's current cadence needs.
+    private func updateTimer() {
+        guard let core, core.isLaunched else {
+            timer?.invalidate()
+            timer = nil
+            timerSchedule = .stopped
+            return
+        }
+        let previous = timerSchedule
+        let next = core.preferredTickSchedule(activityNeedsFastTick: activity.needsFastTick,
+                                              activityNeedsSlowTick: activity.needsSlowTick)
+        guard next != previous else { return }
+        timer?.invalidate()
+        timer = nil
+        timerSchedule = next
+        if let interval = next.interval {
+            timer = Timer.mainLoop(after: interval, repeats: true, tolerance: next.tolerance) { [weak self] _ in
+                self?.tick()
+            }
+        }
+        core.tickScheduleChanged(from: previous, to: next)
     }
 
     /// Only an active app may start an activity, one that is merely inactive is still on its way, unless a control's
@@ -358,7 +390,6 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
         set(\.sessionExpiresAt, core.sessionExpiresAt)
         set(\.sessionError, core.sessionError)
         set(\.dictation, core.current)
-        set(\.level, core.level)
         set(\.isDictationInProgress, core.isDictationInProgress)
         set(\.voiceNote, core.voiceNote)
         set(\.lastNote, core.lastNote)
@@ -382,6 +413,7 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
             if bounceVisible, settings.hapticsEnabled { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
         }
         syncActivity()
+        updateTimer()
     }
 
     private func set<Value: Equatable>(_ keyPath: ReferenceWritableKeyPath<HostSessionController, Value>, _ value: Value) {
@@ -407,6 +439,7 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
         // make the app inactive without leaving.
         on(UIApplication.didBecomeActiveNotification) {
             if $0.activeSince == nil { $0.activeSince = Date() }
+            $0.activity.refreshEnablement()
             $0.core?.appDidBecomeActive()
         }
         // Also hides the bounce once nothing is in progress (`refresh`, `HostSessionPolicy.keepsBounce`).

@@ -7,13 +7,23 @@ enum NoteStoredFile: Equatable {
     case data(Data)
 }
 
+/// Identifies one immutable segment of a run for caching.
+struct NoteSegmentKey: Hashable {
+    var runID: UUID
+    var sequence: UInt32
+}
+
 /// A run's files as they lie in its note's directory, still sealed.
 struct NoteStoredRun {
     var id: UUID
     var order: Int
     var start: Data?
-    /// By sequence number, ascending.
-    var segments: [(sequence: UInt32, record: Data)]
+    /// True when the start file is present and readable on disk, even if its bytes were skipped because the
+    /// caller already cached its decrypted payload.
+    var hasStart = false
+    /// By sequence number, ascending. `record` is nil when the segment file is present and readable on disk
+    /// and its bytes were skipped because the caller already cached its decrypted payload.
+    var segments: [(sequence: UInt32, record: Data?)]
     var isRecording: Bool
     /// Whether every file of the run could be read. One that could not (protected while the iPhone is locked, or an
     /// I/O error) may be readable later.
@@ -27,6 +37,9 @@ final class NoteStorage: @unchecked Sendable {
     let directory: URL
     private let lock = NSLock()
     private var recordingRuns: [UUID: UUID] = [:]   // run ID: note ID
+    /// Monotonic counter bumped on every `beginRun`, with the generation at which each note last began a run.
+    private var runGeneration: UInt64 = 0
+    private var runTouchedNotes: [UUID: UInt64] = [:]
     /// While set, no run begins.
     private var erasing = false
 
@@ -67,6 +80,14 @@ final class NoteStorage: @unchecked Sendable {
     }
 
     func readRecoveryWrap() -> NoteStoredFile { read(directory.appendingPathComponent(NoteStoredNames.recoveryWrap)) }
+
+    /// Whether the recovery wrap file exists (or cannot be confirmed absent), without reading its bytes.
+    var hasRecoveryWrap: Bool {
+        let path = directory.appendingPathComponent(NoteStoredNames.recoveryWrap).path
+        var info = stat()
+        if stat(path, &info) == 0 { return true }
+        return errno != ENOENT && errno != ENOTDIR
+    }
 
     func writeRecoveryWrap(_ data: Data) throws {
         try write(data, to: directory.appendingPathComponent(NoteStoredNames.recoveryWrap),
@@ -120,27 +141,77 @@ final class NoteStorage: @unchecked Sendable {
         try write(record, to: directory.appendingPathComponent(NoteStoredNames.body), protection: Self.lockedAwayProtection)
     }
 
-    /// The note's runs that have a directory, by order.
-    func runs(of noteID: UUID) -> [NoteStoredRun] {
+    /// Snapshot of the run-creation generation before scanning the directory on unlock.
+    func runSnapshot() -> UInt64 {
+        lock.withLock { runGeneration }
+    }
+
+    /// Notes that began a run after `generation`, plus the current generation. Fast-path O(1) when unchanged.
+    func notesWithRunsTouched(after generation: UInt64) -> (noteIDs: [UUID], generation: UInt64) {
+        lock.withLock {
+            let current = runGeneration
+            guard current != generation else { return ([], current) }
+            let ids = runTouchedNotes.compactMap { $0.value > generation ? $0.key : nil }
+            return (ids, current)
+        }
+    }
+
+    /// Whether any run of `noteID` is currently recording in this process.
+    func isRecording(noteID: UUID) -> Bool {
+        lock.withLock { recordingRuns.values.contains(noteID) }
+    }
+
+    /// The run IDs present in `noteID`'s directory, without reading any run files.
+    func runIDs(of noteID: UUID) -> [UUID] {
+        names(in: noteDirectory(noteID)).compactMap { run(fromDirectory: $0)?.id }
+    }
+
+    /// The note's runs that have a directory, by order. Files whose decrypted payloads are already cached in
+    /// `cachedStarts` or `cachedSegments` are checked for readability without re-reading their bytes.
+    func runs(of noteID: UUID, skippingRuns: Set<UUID> = [], cachedStarts: Set<UUID> = [],
+              cachedSegments: Set<NoteSegmentKey> = []) -> [NoteStoredRun] {
         let directory = noteDirectory(noteID)
         // Runs begin under the lock, so a run listed here is never one that records but shows as ended.
         let (listed, recording) = lock.withLock { (names(in: directory), Set(recordingRuns.keys)) }
         return listed.compactMap { name -> NoteStoredRun? in
             guard let (order, id) = run(fromDirectory: name) else { return nil }
+            let isRecording = recording.contains(id)
+            if skippingRuns.contains(id) {
+                return NoteStoredRun(id: id, order: order, start: nil, hasStart: false, segments: [],
+                                     isRecording: isRecording, isReadable: true)
+            }
             let runDirectory = directory.appendingPathComponent(name, isDirectory: true)
             var start: Data?
-            var segments: [(sequence: UInt32, record: Data)] = []
+            var hasStart = false
+            var segments: [(sequence: UInt32, record: Data?)] = []
             // A directory that cannot be listed may hold anything.
             let files = try? FileManager.default.contentsOfDirectory(atPath: runDirectory.path)
             var isReadable = files != nil
+            let startCached = cachedStarts.contains(id)
             for file in files ?? [] {
                 let url = runDirectory.appendingPathComponent(file)
                 if file == NoteStoredNames.runStart {
-                    start = try? Data(contentsOf: url)
-                    isReadable = isReadable && start != nil
+                    if startCached {
+                        if access(url.path, R_OK) == 0 {
+                            hasStart = true
+                        } else {
+                            isReadable = false
+                        }
+                    } else if let data = try? Data(contentsOf: url) {
+                        start = data
+                        hasStart = true
+                    } else {
+                        isReadable = false
+                    }
                 } else if file.hasPrefix(NoteStoredNames.segmentPrefix),
                           let sequence = UInt32(file.dropFirst(NoteStoredNames.segmentPrefix.count)), sequence > 0 {
-                    if let record = try? Data(contentsOf: url) {
+                    if cachedSegments.contains(NoteSegmentKey(runID: id, sequence: sequence)) {
+                        if access(url.path, R_OK) == 0 {
+                            segments.append((sequence, nil))
+                        } else {
+                            isReadable = false
+                        }
+                    } else if let record = try? Data(contentsOf: url) {
                         segments.append((sequence, record))
                     } else {
                         isReadable = false
@@ -148,17 +219,26 @@ final class NoteStorage: @unchecked Sendable {
                 }
             }
             segments.sort { $0.sequence < $1.sequence }
-            return NoteStoredRun(id: id, order: order, start: start, segments: segments, isRecording: recording.contains(id),
-                                 isReadable: isReadable)
+            return NoteStoredRun(id: id, order: order, start: start, hasStart: hasStart, segments: segments,
+                                 isRecording: isRecording, isReadable: isReadable)
         }
         .sorted { $0.order < $1.order }
     }
 
-    /// Removes a run's files; never one that records.
-    func removeRun(_ runID: UUID, order: Int, of noteID: UUID) {
+    /// Removes a run's files; never one that records. Returns true if the run directory is gone afterwards.
+    @discardableResult
+    func removeRun(_ runID: UUID, order: Int, of noteID: UUID) -> Bool {
         lock.withLock {
-            guard recordingRuns[runID] == nil else { return }
-            try? FileManager.default.removeItem(at: runDirectory(runID, order: order, of: noteID))
+            guard recordingRuns[runID] == nil else { return false }
+            let url = runDirectory(runID, order: order, of: noteID)
+            do {
+                try FileManager.default.removeItem(at: url)
+                return true
+            } catch CocoaError.fileNoSuchFile {
+                return true
+            } catch {
+                return !FileManager.default.fileExists(atPath: url.path)
+            }
         }
     }
 
@@ -241,6 +321,8 @@ final class NoteStorage: @unchecked Sendable {
                 throw NoteError.storageFailed
             }
             recordingRuns[runID] = noteID
+            runGeneration &+= 1
+            runTouchedNotes[noteID] = runGeneration
             return (noteID, runID, order, publicKey)
         }
     }

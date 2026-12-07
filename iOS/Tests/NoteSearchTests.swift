@@ -13,6 +13,7 @@ enum NoteSearchTests {
             ("aQueryWithNoTermsMatchesEveryNote", testAQueryWithNoTermsMatchesEveryNote),
             ("theVaultSearchesWhatTheNotesShow", testTheVaultSearchesWhatTheNotesShow),
             ("theListingPutsPinnedNotesFirstAndSearchIgnoresPins", testTheListingPutsPinnedNotesFirstAndSearchIgnoresPins),
+            ("incrementalUpsertAndRemoveMatchFullRebuild", testIncrementalUpsertAndRemoveMatchFullRebuild),
         ]
     }
 
@@ -117,5 +118,56 @@ enum NoteSearchTests {
                                 ["An invented soup still recording", "Invented recipe for lentil soup"])
         TestSupport.expectEqual(try! fixture.vault.searchIndex().search("lentil").map(\.note.text), ["Invented recipe for lentil soup"])
         writer.end()
+    }
+
+    private static func testIncrementalUpsertAndRemoveMatchFullRebuild() {
+        var truth: [UUID: Note] = [:]
+        var index = NoteSearch.Index([])
+        func verify(_ step: String) {
+            let expected = NoteSearch.Index(Array(truth.values))
+            TestSupport.expect(index.listing == expected.listing, "\(step): listing diverged")
+            for query in ["", "cafe", "harbour", "kite", "cafe harbour"] {
+                TestSupport.expect(index.search(query) == expected.search(query), "\(step): query '\(query)' diverged")
+            }
+            for (id, expectedNote) in truth {
+                TestSupport.expect(index.note(id) == expectedNote, "\(step): note lookup diverged")
+            }
+        }
+        // Insert out of timestamp order, including pinned notes and diacritics.
+        let initial = [
+            note("Café by the harbour", modified: 10, id: 1, pinned: false),
+            note("Kite strings tangled", modified: 30, id: 2, pinned: true),
+            note("Harbour ferry schedule", modified: 20, id: 3, pinned: false),
+            note("Older café note", modified: 10, id: 4, pinned: false),   // same timestamp as id 1 (UUID tie-break)
+        ]
+        for item in initial {
+            truth[item.id] = item
+            index.upsert(item)
+            verify("insert \(item.id)")
+        }
+        // Pin toggle without changing text (reuses folded entry, updates listing order).
+        var pinned = initial[0]
+        pinned.isPinned = true
+        truth[pinned.id] = pinned
+        index.upsert(pinned)
+        verify("pin toggle")
+        // Text & modified timestamp update (re-folds and repositions).
+        let edited = note("Kite over the café harbour", modified: 50, id: 1, pinned: true)
+        truth[edited.id] = edited
+        index.upsert(edited)
+        verify("edit text+time")
+        // Remove existing and missing IDs.
+        truth[initial[2].id] = nil
+        index.remove(initial[2].id)
+        verify("remove id 3")
+        index.remove(UUID())
+        verify("remove missing")
+        // Remove remaining notes down to empty.
+        for id in Array(truth.keys) {
+            truth[id] = nil
+            index.remove(id)
+            verify("remove \(id)")
+        }
+        TestSupport.expectEqual(index.listing, [])
     }
 }

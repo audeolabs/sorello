@@ -35,9 +35,16 @@ enum HostSessionCoreTests {
             ("staleIntentAtForegroundArrivalIsNotAdmitted", isolated(testStaleIntentAtForegroundArrivalIsNotAdmitted)),
             ("missingModelFailsAtAdmission", isolated(testMissingModelFailsAtAdmission)),
             ("statusCadence", isolated(testStatusCadence)),
+            ("slowTickJitterDoesNotStretchHeartbeat", isolated(testSlowTickJitterDoesNotStretchHeartbeat)),
+            ("fastToSlowActivityHoldTransitionDoesNotStretchHeartbeat",
+             isolated(testFastToSlowActivityHoldTransitionDoesNotStretchHeartbeat)),
+            ("presenceReadGatedToBackgroundAtOneHz", isolated(testPresenceReadGatedToBackgroundAtOneHz)),
             ("heartbeatPurgesExpiredResults", isolated(testHeartbeatPurgesExpiredResults)),
+            ("multipleResultsPurgeAtTheirOwnTTLAfterSessionEnds", isolated(testMultipleResultsPurgeAtTheirOwnTTLAfterSessionEnds)),
+            ("keptDictationAndResultExpiryKeepSlowTickUntilCleaned", isolated(testKeptDictationAndResultExpiryKeepSlowTickUntilCleaned)),
             ("memoryWarningReleasesOnlyWhenIdle", isolated(testMemoryWarningReleasesOnlyWhenIdle)),
             ("memoryWarningDuringPreparationIsRemembered", isolated(testMemoryWarningDuringPreparationIsRemembered)),
+            ("memoryWarningPendingReleaseKeepsSlowTick", isolated(testMemoryWarningPendingReleaseKeepsSlowTick)),
             ("admissionPreparesAReleasedModel", isolated(testAdmissionPreparesAReleasedModel)),
             ("backingOffModelFailsAdmissionAtOnce", isolated(testBackingOffModelFailsAdmissionAtOnce)),
             ("endedRequestsReleaseTheirSamples", isolated(testEndedRequestsReleaseTheirSamples)),
@@ -550,6 +557,7 @@ enum HostSessionCoreTests {
     private static func testStatusCadence() {
         let h = CoreHarness()
         defer { h.cleanup() }
+        let levelReader = h.store.makeLevelReader()
         h.core.userStartSession()
         func publishes(over seconds: Double) -> Int {
             let before = h.published.count
@@ -563,13 +571,66 @@ enum HostSessionCoreTests {
         let idle = publishes(over: 3)
         TestSupport.expect(idle >= 3 && idle <= 4, "idle heartbeat \(idle) in 3 s")
         h.record(R)
-        let recording = publishes(over: 1)
-        TestSupport.expect(recording >= 9, "recording status \(recording) in 1 s")
+        // Recording keeps `status.json` at the 1 Hz heartbeat cadence while updating the `mmap` level slot at 10 Hz.
+        let beforeSeq = levelReader.read(expectedHostRunID: Fixture.hostRunID)?.sequence ?? 0
+        var seenSequences = Set<UInt64>()
+        let beforePublishes = h.published.count
+        for _ in 0..<10 {
+            h.clock.now += 0.1
+            h.deliver(loud: true)
+            h.core.tick()
+            if let sample = levelReader.read(expectedHostRunID: Fixture.hostRunID) {
+                seenSequences.insert(sample.sequence)
+                TestSupport.expectEqual(sample.requestID, R)
+                TestSupport.expect(sample.level > 0, "expected non-zero level in mmap slot")
+            }
+        }
+        let recordingPublishes = h.published.count - beforePublishes
+        TestSupport.expect(recordingPublishes >= 1 && recordingPublishes <= 2,
+                           "recording status.json writes \(recordingPublishes) in 1 s (expected 1 Hz)")
+        TestSupport.expect(seenSequences.count >= 9, "mmap level slot updates \(seenSequences.count) in 1 s")
+        TestSupport.expect((seenSequences.max() ?? 0) > beforeSeq, "mmap sequence did not advance")
         TestSupport.expect(h.status.map { $0.heartbeatAt == h.clock.now } == true, "heartbeat stale")
-        // In the background with no session and nothing in progress, nothing is published.
+        // Ending the session clears the level slot, and inactive foreground/background ticks publish nothing.
         h.core.userEndSession()
+        TestSupport.expectEqual(levelReader.read(expectedHostRunID: Fixture.hostRunID), nil)
+        TestSupport.expectEqual(publishes(over: 2), 0)   // inactive in foreground: no 1 Hz churn
         h.clock.isForeground = false
-        TestSupport.expectEqual(publishes(over: 2), 0)
+        TestSupport.expectEqual(publishes(over: 2), 0)   // inactive in background: no churn
+    }
+
+    @MainActor
+    private static func testPresenceReadGatedToBackgroundAtOneHz() {
+        let h = CoreHarness()
+        defer { h.cleanup() }
+        h.record(R)
+        // Foreground recording never needs presence.json.
+        for _ in 0..<20 {
+            h.clock.now += 0.1
+            h.feed()
+            h.core.tick()
+        }
+        TestSupport.expectEqual(h.core.current?.phase, .recording)
+
+        // In the background, presence.json is cached for up to `keyboardPresenceInterval` (1 s).
+        h.clock.isForeground = false
+        try! h.store.writePresence(Fixture.presence(seenAt: h.clock.now))
+        h.clock.now += DictationProtocol.keyboardPresenceTimeout - 2
+        h.feed()
+        h.core.tick()   // reads fresh presence (fresh for 2 more seconds)
+        TestSupport.expectEqual(h.core.current?.phase, .recording)
+        // Remove presence.json: within the 1 s cache window, cached fresh presence keeps recording alive.
+        try! FileManager.default.removeItem(at: h.store.presenceURL)
+        h.clock.now += 0.5
+        h.feed()
+        h.core.tick()
+        TestSupport.expectEqual(h.core.current?.phase, .recording)
+        // Once past the presence timeout (even if still inside cache or past 1 s), fresh re-read confirms dismissal.
+        h.clock.now += 2.0
+        h.feed()
+        h.core.tick()
+        TestSupport.expectEqual(h.status?.dictation?.phase, .cancelled)
+        TestSupport.expectEqual(h.status?.dictation?.error, .keyboardDismissed)
     }
 
     @MainActor
@@ -578,7 +639,14 @@ enum HostSessionCoreTests {
         defer { h.cleanup() }
         try! h.store.writeResult(Fixture.result(R, createdAt: Fixture.now - DictationProtocol.resultTTL + 0.5))
         try! h.store.writeResult(Fixture.result(S, createdAt: Fixture.now))
+        // While inactive in foreground, ticks do not churn disk with periodic purges.
         h.clock.now += 1
+        h.core.tick()
+        TestSupport.expectEqual(Set(h.store.resultRequestIDs()), [R, S])
+        // During a live session, the 1 Hz heartbeat purges expired results.
+        h.core.userStartSession()
+        h.clock.now += 1
+        h.keepCaptureFresh()
         h.core.tick()
         TestSupport.expectEqual(h.store.resultRequestIDs(), [S])
     }
@@ -846,6 +914,233 @@ enum HostSessionCoreTests {
         h.clock.now += 1
         h.core.tick()
         TestSupport.expectEqual(h.transcriber.releaseCount, 1)
+    }
+
+    @MainActor
+    private static func testMemoryWarningPendingReleaseKeepsSlowTick() {
+        let h = CoreHarness()
+        defer { h.cleanup() }
+        h.transcriber.modelState = .ready
+        h.transcriber.busy = true
+        var scheduleChanges = 0
+        h.core.onScheduleChange = { scheduleChanges += 1 }
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .stopped)
+        h.core.memoryWarning()
+        TestSupport.expectEqual(h.transcriber.releaseCount, 0)
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .slowDefault)
+        TestSupport.expect(scheduleChanges >= 1, "memoryWarning did not signal schedule change")
+        // Once the non-session caller finishes using the model, the slow tick releases it and stops the timer.
+        h.transcriber.busy = false
+        h.clock.now += 1
+        h.core.tick()
+        TestSupport.expectEqual(h.transcriber.releaseCount, 1)
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .stopped)
+    }
+
+    @MainActor
+    private static func testSlowTickJitterDoesNotStretchHeartbeat() {
+        let h = CoreHarness()
+        defer { h.cleanup() }
+        h.core.userStartSession()
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .slowDefault)
+        let base = h.clock.now
+        h.published = []
+        // Simulate 1 Hz timer jitter (+0.1 s late, then on time): every tick must still publish a heartbeat.
+        let offsets: [TimeInterval] = [1.10, 2.00, 3.00, 4.10, 5.00, 6.00]
+        for offset in offsets {
+            h.clock.now = base + offset
+            h.core.tick()
+        }
+        TestSupport.expectEqual(h.published.count, offsets.count)
+        let times = [base] + h.published.map(\.heartbeatAt)
+        for index in 1 ..< times.count {
+            let gap = times[index].timeIntervalSince(times[index - 1])
+            TestSupport.expect(gap <= 1.15, "heartbeat gap stretched to \(gap) s")
+        }
+        // A between-ticks status write (0.26 s after a tick) must still publish on the next 1 s tick instead of
+        // leaving a 1.74 s gap until the tick after that.
+        h.published = []
+        h.clock.now = base + 6.26
+        h.core.foregroundChanged()
+        TestSupport.expectEqual(h.published.count, 1)
+        h.clock.now = base + 7.00
+        h.core.tick()
+        TestSupport.expectEqual(h.published.count, 2)
+        h.clock.now = base + 8.00
+        h.core.tick()
+        TestSupport.expectEqual(h.published.count, 3)
+        for index in 1 ..< h.published.count {
+            let gap = h.published[index].heartbeatAt.timeIntervalSince(h.published[index - 1].heartbeatAt)
+            TestSupport.expect(gap <= 1.05, "between-ticks write stretched heartbeat gap to \(gap) s")
+        }
+    }
+
+    /// Stepping down from the 10 Hz fast tick to the 1 Hz slow tick after a Live Activity `minimumWaitDisplay` hold
+    /// must not stretch the heartbeat gap past 1.15 s (even with 0.1 s slow-timer lateness).
+    @MainActor
+    private static func testFastToSlowActivityHoldTransitionDoesNotStretchHeartbeat() {
+        for (transcriptDelay, slowLateness) in [(0.15, 0.0), (0.30, 0.0), (0.30, 0.10), (0.50, 0.0)] {
+            let h = CoreHarness()
+            defer { h.cleanup() }
+            let backend = FakeActivityBackend()
+            let activity = SessionActivityDriver(backend: backend)
+            var schedule: HostSessionPolicy.TickSchedule = .stopped
+            func updateTimer() {
+                let previous = schedule
+                let next = h.core.preferredTickSchedule(activityNeedsFastTick: activity.needsFastTick,
+                                                        activityNeedsSlowTick: activity.needsSlowTick)
+                guard next != previous else { return }
+                schedule = next
+                h.core.tickScheduleChanged(from: previous, to: next)
+            }
+            func syncAll() {
+                activity.sync(h.core.activityInput(noteVault: false), mayStart: true, now: h.clock.now)
+                updateTimer()
+            }
+            h.core.onChange = { [weak h] in
+                guard let h else { return }
+                if let status = h.store.readStatus().value { h.published.append(status) }
+                syncAll()
+            }
+            h.core.onScheduleChange = { updateTimer() }
+
+            h.transcriber.modelState = .ready
+            h.record(R)
+            syncAll()
+            h.writeIntent(.finish, R)
+            h.core.reconcile(.intentSignal)
+            h.completeTail()
+            TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.transcriber.pendingCount == 1 }, "not transcribing")
+            syncAll()
+
+            // Transcript lands inside the 0.5 s Live Activity hold window; hold keeps timer at 10 Hz.
+            h.published = []
+            let finishAt = h.clock.now
+            h.clock.now = finishAt + transcriptDelay
+            h.keepCaptureFresh()
+            h.transcriber.complete(.success("invented fast transcript"))
+            TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.core.current?.phase == .completed }, "not completed")
+            syncAll()
+
+            // Step through fast ticks until the hold expires and timer drops from fast to slow.
+            while case .fast = schedule {
+                h.clock.now += HostSessionPolicy.tickInterval
+                h.keepCaptureFresh()
+                h.core.tick()
+                syncAll()
+            }
+            TestSupport.expectEqual(schedule, .slowDefault)
+
+            // Two slow ticks (first one delayed by `slowLateness`).
+            h.clock.now += DictationProtocol.heartbeatInterval + slowLateness
+            h.keepCaptureFresh()
+            h.core.tick()
+            syncAll()
+            h.clock.now += DictationProtocol.heartbeatInterval
+            h.keepCaptureFresh()
+            h.core.tick()
+            syncAll()
+
+            TestSupport.expect(h.published.count >= 2, "too few heartbeats for delay \(transcriptDelay)")
+            for index in 1 ..< h.published.count {
+                let gap = h.published[index].heartbeatAt.timeIntervalSince(h.published[index - 1].heartbeatAt)
+                TestSupport.expect(gap <= 1.15,
+                                   "fast->slow gap stretched to \(gap) s (delay=\(transcriptDelay), lateness=\(slowLateness))")
+            }
+        }
+    }
+
+    @MainActor
+    private static func testMultipleResultsPurgeAtTheirOwnTTLAfterSessionEnds() {
+        let h = CoreHarness()
+        defer { h.cleanup() }
+        h.transcriber.modelState = .ready
+        // Result 1 written at t = 0 s.
+        h.record(R)
+        h.writeIntent(.finish, R)
+        h.core.reconcile(.intentSignal)
+        h.completeTail()
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.transcriber.pendingCount == 1 }, "R did not start")
+        h.transcriber.complete(.success("first invented phrase"))
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.core.current?.phase == .completed }, "R did not complete")
+        // Result 2 written at t = 30 s.
+        h.clock.now += 30
+        h.keepCaptureFresh()
+        h.record(S)
+        h.writeIntent(.finish, S)
+        h.core.reconcile(.intentSignal)
+        h.completeTail()
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.transcriber.pendingCount == 1 }, "S did not start")
+        h.transcriber.complete(.success("second invented phrase"))
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.core.current?.phase == .completed }, "S did not complete")
+        TestSupport.expectEqual(Set(h.store.resultRequestIDs()), [R, S])
+
+        // Session ends at t = 40 s: slow tick stays active so each result purges at its own TTL.
+        h.clock.now += 10
+        h.core.userEndSession()
+        TestSupport.expectEqual(h.core.session, .inactive)
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .slowDefault)
+
+        // Tick at 1 Hz through t = 61 s: result 1 (t = 0) must already be gone while result 2 (t = 30) stays fresh.
+        for _ in 0 ..< 21 {
+            h.clock.now += 1
+            h.core.tick()
+        }
+        TestSupport.expectEqual(h.store.resultRequestIDs(), [S])
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .slowDefault)
+
+        // Tick at 1 Hz through t = 91 s: result 2 expires, is purged, and the timer stops.
+        for _ in 0 ..< 30 {
+            h.clock.now += 1
+            h.core.tick()
+        }
+        TestSupport.expectEqual(h.store.resultRequestIDs(), [])
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .stopped)
+    }
+
+    @MainActor
+    private static func testKeptDictationAndResultExpiryKeepSlowTickUntilCleaned() {
+        let suite = "sorello-test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let dictionary = DictionaryLibrary(defaults: defaults, encoder: AddedWordInboxTests.encoder)
+        let h = CoreHarness(dictionary: dictionary)
+        defer {
+            h.cleanup()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        h.transcriber.modelState = .ready
+        h.transcriber.streams = true
+        h.record(R)
+        h.writeIntent(.finish, R)
+        h.core.reconcile(.intentSignal)
+        h.completeTail()
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.transcriber.pendingCount == 1 }, "transcription did not start")
+        // End the session while transcription is still running, then finish transcription while inactive.
+        h.core.userEndSession()
+        TestSupport.expectEqual(h.core.session, .inactive)
+        h.transcriber.complete(.success("invented phrase"), correctionID: 7)
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.core.current?.phase == .completed }, "did not complete")
+        TestSupport.expectEqual(h.store.resultRequestIDs(), [R])
+        TestSupport.expect(h.addedWords?.hasKept == true, "dictation text was not kept")
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .slowDefault)
+
+        // Past resultTTL (60 s): the host purges the expired result file even while inactive, keeping slow tick for kept text.
+        h.clock.now += DictationProtocol.resultTTL + 1
+        h.uptime += DictationProtocol.resultTTL + 1
+        h.core.tick()
+        TestSupport.expectEqual(h.store.resultRequestIDs(), [])
+        TestSupport.expect(h.addedWords?.hasKept == true, "kept text expired early")
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .slowDefault)
+
+        // Past keptLifetime (90 s): kept text expires and timer returns to stopped.
+        var scheduleChanges = 0
+        h.core.onScheduleChange = { scheduleChanges += 1 }
+        h.clock.now += AddedWordInbox.keptLifetime
+        h.uptime += AddedWordInbox.keptLifetime
+        h.core.tick()
+        TestSupport.expect(h.addedWords?.hasKept == false, "kept text outlived 90 s limit")
+        TestSupport.expectEqual(h.core.preferredTickSchedule(), .stopped)
+        TestSupport.expect(scheduleChanges >= 1, "schedule change not signalled when timer stopped")
     }
 
     /// A memory warning while idle releases the model, and nothing prepares it again while idle; the next

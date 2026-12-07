@@ -7,17 +7,47 @@ import Foundation
 /// made them, and each acts on the activity as it is when its turn comes.
 @MainActor
 final class LiveActivityBackend: SessionActivityBackend {
+    private let authorizationInfo = ActivityAuthorizationInfo()
+    private var cachedActivitiesEnabled: Bool
+    private var enablementTask: Task<Void, Never>?
     private var activity: Activity<SessionActivityAttributes>?
     private var queue: Task<Void, Never>?
     /// Calls queued and not yet finished.
     private var pending = 0
     var onRemoved: (@MainActor () -> Void)?
+    var onEnablementChanged: (@MainActor () -> Void)?
     /// Counts the driver's starts and ends, as they are asked for, not as their queued calls run. An activity reports
     /// its removal only while the count is still the one its start was asked under: once the driver has asked to end
     /// it, or started another, it is on its way out and never reports.
     private var epoch = 0
 
-    var areActivitiesEnabled: Bool { ActivityAuthorizationInfo().areActivitiesEnabled }
+    /// Cached from `ActivityAuthorizationInfo` and updated asynchronously via `activityEnablementUpdates`, avoiding
+    /// repeated synchronous ActivityKit XPC queries when Live Activities are disabled.
+    var areActivitiesEnabled: Bool { cachedActivitiesEnabled }
+
+    init() {
+        cachedActivitiesEnabled = authorizationInfo.areActivitiesEnabled
+        let updates = authorizationInfo.activityEnablementUpdates
+        enablementTask = Task { @MainActor [weak self] in
+            for await enabled in updates {
+                guard let self else { return }
+                guard self.cachedActivitiesEnabled != enabled else { continue }
+                self.cachedActivitiesEnabled = enabled
+                self.onEnablementChanged?()
+            }
+        }
+    }
+
+    deinit {
+        enablementTask?.cancel()
+    }
+
+    func refreshEnablement() {
+        let enabled = authorizationInfo.areActivitiesEnabled
+        guard cachedActivitiesEnabled != enabled else { return }
+        cachedActivitiesEnabled = enabled
+        onEnablementChanged?()
+    }
 
     func endLeftovers() {
         // Taken now, so an activity this run starts later is never among them.

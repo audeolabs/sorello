@@ -105,10 +105,13 @@ struct SharedDictationStore: Sendable {
 
     /// Deletes results whose age is outside `[-clockSkewTolerance, resultTTL]`. A result that cannot
     /// be decoded (for example while the device is locked) is judged by its file's modification date.
-    /// Also sweeps staging files abandoned for as long, so either process cleans up after a crash.
+    /// Also sweeps staging files abandoned for as long in the same directory scan, so either process
+    /// cleans up after a crash.
     func purgeExpiredResults(now: Date) {
-        defer { purgeStagingFiles(olderThan: DictationProtocol.resultTTL, now: now) }
-        for (requestID, url) in resultFiles() {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        guard !names.isEmpty else { return }
+        sweepStagingNames(names, olderThan: DictationProtocol.resultTTL, now: now)
+        for (requestID, url) in Self.resultFiles(named: names, in: directory) {
             let timestamp: Date?
             if let result = readResult(requestID: requestID).value {
                 timestamp = result.createdAt
@@ -119,6 +122,49 @@ struct SharedDictationStore: Sendable {
             else { continue }
             _ = removeResultFile(at: url)
         }
+    }
+
+    /// Single-scan result inbox pass: lists `directory` once, sweeps abandoned staging files, purges
+    /// `added-word.json` if present and expired, decodes each `result-<UUID>.json` once, removes expired
+    /// results, and returns the remaining (or failed-to-purge) result reads. Returns nil when the directory
+    /// exists and could not be listed; an absent directory (`ENOENT`) returns `[]`.
+    func readAndPurgeResults(now: Date) -> [(requestID: UUID, read: StoreRead<DictationResult>)]? {
+        let names: [String]
+        do {
+            names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        } catch {
+            var info = stat()
+            return stat(directory.path, &info) != 0 && errno == ENOENT ? [] : nil
+        }
+        guard !names.isEmpty else { return [] }
+        sweepStagingNames(names, olderThan: DictationProtocol.resultTTL, now: now)
+        if names.contains("added-word.json") {
+            purgeExpiredAddedWord(now: now)
+        }
+        var kept: [(requestID: UUID, read: StoreRead<DictationResult>)] = []
+        for (requestID, url) in Self.resultFiles(named: names, in: directory) {
+            let read = readResult(requestID: requestID)
+            let timestamp: Date?
+            switch read {
+            case .absent:
+                continue
+            case .value(let result):
+                timestamp = result.createdAt
+            case .unreadable, .incompatible:
+                timestamp = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+            }
+            if let timestamp, !DictationProtocol.isFresh(timestamp, ttl: DictationProtocol.resultTTL, now: now) {
+                switch removeResultFile(at: url) {
+                case .removed, .alreadyAbsent:
+                    continue
+                case .failed:
+                    kept.append((requestID: requestID, read: read))
+                }
+            } else {
+                kept.append((requestID: requestID, read: read))
+            }
+        }
+        return kept
     }
 
     /// Deletes every result for which `shouldDelete` returns true. Used for run recovery and session end.
@@ -136,7 +182,12 @@ struct SharedDictationStore: Sendable {
     /// than `resultTTL` (the host's launch sweep) leaves them all, and the age sweep removes one only once its date is
     /// known to be past `resultTTL` (one dated ahead, or undated, stays) ("Files", Staging sweeps).
     func purgeStagingFiles(olderThan age: TimeInterval, now: Date) {
-        files.sweepStagingFiles { name, modified in
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        sweepStagingNames(names, olderThan: age, now: now)
+    }
+
+    private func sweepStagingNames(_ names: [String], olderThan age: TimeInterval, now: Date) {
+        files.sweepStagingFiles(in: names) { name, modified in
             if name.hasPrefix(Self.stagingPrefix + Self.keyboardDictationStagingTag) {
                 // Removed only when it is known to be past `resultTTL`, and only by a sweep at least that long.
                 guard age >= DictationProtocol.resultTTL, let modified else { return true }
@@ -256,6 +307,20 @@ struct SharedDictationStore: Sendable {
     }
     #endif
 
+    // MARK: Live audio level slot (ARCHITECTURE.md, "Files", Shared-memory level slot)
+
+    var levelURL: URL { directory.appendingPathComponent(SharedLevelSlotLayout.fileName, isDirectory: false) }
+
+    /// Host-side writer for the `mmap` shared-memory audio level slot.
+    func makeLevelWriter() -> SharedLevelWriter {
+        SharedLevelWriter(directory: directory, stagingSuffix: Self.stagingSuffix)
+    }
+
+    /// Keyboard-side read-only reader for the `mmap` shared-memory audio level slot.
+    func makeLevelReader() -> SharedLevelReader {
+        SharedLevelReader(directory: directory)
+    }
+
     // MARK: Files
 
     var intentURL: URL { directory.appendingPathComponent("intent.json", isDirectory: false) }
@@ -288,7 +353,7 @@ struct SharedDictationStore: Sendable {
         var schema: Int
     }
 
-    private func read<Record: Decodable>(at url: URL) -> StoreRead<Record> {
+    private func read<Record: SchemaVersionedRecord>(at url: URL) -> StoreRead<Record> {
         let data: Data
         do {
             data = try Data(contentsOf: url)
@@ -299,11 +364,15 @@ struct SharedDictationStore: Sendable {
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
-        // Check the schema first: a future version may change the other fields entirely.
-        guard let probe = try? decoder.decode(SchemaProbe.self, from: data) else { return .unreadable }
-        guard probe.schema == DictationProtocol.schema else { return .incompatible }
-        guard let record = try? decoder.decode(Record.self, from: data) else { return .unreadable }
-        return .value(record)
+        // Single-pass decode on the hot path; fall back to `SchemaProbe` only on failure so a future schema
+        // with incompatible fields still reports `.incompatible` instead of `.unreadable`.
+        if let record = try? decoder.decode(Record.self, from: data) {
+            return record.schema == DictationProtocol.schema ? .value(record) : .incompatible
+        }
+        if let probe = try? decoder.decode(SchemaProbe.self, from: data), probe.schema != DictationProtocol.schema {
+            return .incompatible
+        }
+        return .unreadable
     }
 
     static let stagingPrefix = AtomicRecordFiles.stagingPrefix

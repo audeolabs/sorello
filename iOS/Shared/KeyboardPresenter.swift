@@ -29,7 +29,7 @@ enum KeyboardPresenter {
     static let errorDisplayDuration: TimeInterval = 5
 
     static func mode(access: KeyboardAccess, status: StoreRead<HostStatus>, intent: StoreRead<KeyboardIntent>,
-                     now: Date) -> KeyboardMode {
+                     liveLevel: SharedLevelSample? = nil, now: Date) -> KeyboardMode {
         switch access {
         case .noFullAccess: return .needsFullAccess
         case .containerUnavailable: return .configurationError
@@ -48,8 +48,8 @@ enum KeyboardPresenter {
             switch dictation.phase {
             case .starting: return .starting
             case .recording:
-                let level = status?.level ?? 0
-                return .recording(level: level.isFinite ? min(max(level, 0), 1) : 0, startedAt: dictation.startedAt)
+                let level = resolvedLevel(status: status, dictation: dictation, liveLevel: liveLevel, now: now)
+                return .recording(level: level, startedAt: dictation.startedAt)
             case .transcribing:
                 // The model is not ready yet: the recording waits for its preparation.
                 switch status?.model {
@@ -109,6 +109,27 @@ enum KeyboardPresenter {
     /// An active session with a heartbeat fresh within `livenessTimeout`.
     private static func isAlive(_ status: HostStatus, now: Date) -> Bool {
         status.session == .active && DictationProtocol.isFresh(status.heartbeatAt, ttl: DictationProtocol.livenessTimeout, now: now)
+    }
+
+    /// Uses the `mmap` shared-memory level sample when it matches the live host run and request and is fresh,
+    /// falling back to `status.level` otherwise.
+    static func matchingLiveLevel(_ sample: SharedLevelSample?, status: HostStatus?, dictation: DictationStatus,
+                                  now: Date) -> SharedLevelSample? {
+        guard let sample, let status,
+              sample.hostRunID == status.hostRunID,
+              sample.requestID == dictation.requestID,
+              DictationProtocol.isFresh(sample.updatedAt, ttl: DictationProtocol.livenessTimeout, now: now)
+        else { return nil }
+        return sample
+    }
+
+    private static func resolvedLevel(status: HostStatus?, dictation: DictationStatus, liveLevel: SharedLevelSample?,
+                                      now: Date) -> Float {
+        if let sample = matchingLiveLevel(liveLevel, status: status, dictation: dictation, now: now) {
+            return SharedLevelSlotLayout.sanitize(sample.level)
+        }
+        let level = status?.level ?? 0
+        return SharedLevelSlotLayout.sanitize(level)
     }
 
     /// The stale-writer guard: re-read the intent right before writing `finish` or `cancel`, and

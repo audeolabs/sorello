@@ -136,21 +136,18 @@ struct KeyboardResultInbox: Equatable, Sendable {
         listingFailedAt = now
     }
 
-    /// One pass: drops results that are no longer fresh, then, if a read is due, purges expired
-    /// results and lists and decodes every result file. Returns why it read, or nil if it decided
-    /// from memory.
+    /// One pass: drops results that are no longer fresh, then, if a read is due, sweeps expired results,
+    /// staging files and `added-word.json` and decodes remaining result files in a single directory scan.
+    /// Returns why it read, or nil if it decided from memory.
     @discardableResult
     mutating func update(from store: SharedDictationStore, status: StoreRead<HostStatus>, now: Date) -> ReadReason? {
         results.removeAll { !Self.isFresh($0, now: now) }
         guard let reason = readReason(status: status, now: now) else { return nil }
-        store.purgeExpiredResults(now: now)
-        // The added word too, on every result read (ARCHITECTURE.md, "Files", One added word).
-        store.purgeExpiredAddedWord(now: now)
-        guard let requestIDs = store.listResultRequestIDs() else {
+        guard let files = store.readAndPurgeResults(now: now) else {
             listingFailed(now: now)
             return reason
         }
-        didRead(requestIDs.map { (requestID: $0, read: store.readResult(requestID: $0)) }, status: status, now: now)
+        didRead(files, status: status, now: now)
         return reason
     }
 

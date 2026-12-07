@@ -76,13 +76,46 @@ struct NoteBody: Codable, Equatable {
 /// The vault and, while it is unlocked, the library (ARCHITECTURE.md, "Notes", Vault and Library and search).
 /// Thread-safe; `unlock` blocks while the user authenticates, so it is called off the main thread.
 final class NoteVault: @unchecked Sendable {
-    private struct Unlocked {
+    /// Reference type owned exclusively under `mutex` and released on `lock()`, avoiding CoW copies of `bodies`
+    /// and caches on every mutation while guaranteeing locking drops every opened note and cache from memory.
+    private final class Unlocked {
         var privateKey: Curve25519.KeyAgreement.PrivateKey
         var secret: Data
         /// Every note whose body opened.
-        var bodies: [UUID: NoteBody]
+        var bodies: [UUID: NoteBody] = [:]
         /// Notes whose body did not open: left as they are.
-        var unreadable: Set<UUID>
+        var unreadable: Set<UUID> = []
+        /// Notes that may have unmerged or recording run directories on disk.
+        var notesWithPendingRuns: Set<UUID> = []
+        /// Last `NoteStorage.runGeneration` incorporated into `notesWithPendingRuns`.
+        var syncedRunGeneration: UInt64 = 0
+        /// Per-run HPKE-derived symmetric keys keyed by encapsulated key (1 X25519 DH per run).
+        var runKeys: [UUID: [Data: SymmetricKey]] = [:]
+        /// Decrypted run starts keyed by run ID.
+        var cachedStarts: [UUID: NoteRunStart] = [:]
+        /// Decrypted immutable segment plaintexts keyed by `(runID, sequence)`.
+        var cachedSegments: [NoteSegmentKey: String] = [:]
+        /// Keys of `cachedSegments`, grouped by run ID for O(segments-in-run) eviction when a run is removed.
+        var cachedSegmentKeysByRun: [UUID: [NoteSegmentKey]] = [:]
+
+        init(privateKey: Curve25519.KeyAgreement.PrivateKey, secret: Data, syncedRunGeneration: UInt64 = 0) {
+            self.privateKey = privateKey
+            self.secret = secret
+            self.syncedRunGeneration = syncedRunGeneration
+        }
+
+        func evictRunCaches(for runID: UUID) {
+            runKeys[runID] = nil
+            cachedStarts[runID] = nil
+            if let keys = cachedSegmentKeysByRun.removeValue(forKey: runID) {
+                for key in keys { cachedSegments[key] = nil }
+            }
+        }
+    }
+
+    private struct MergeOutcome {
+        var hasRecordingRun: Bool
+        var hasPendingRuns: Bool
     }
 
     private let storage: NoteStorage
@@ -124,7 +157,7 @@ final class NoteVault: @unchecked Sendable {
                 throw NoteError.keyStoreFailed
             }
             try storage.writePublicKey(privateKey.publicKey.rawRepresentation)
-            unlocked = Unlocked(privateKey: privateKey, secret: secret, bodies: [:], unreadable: [])
+            unlocked = Unlocked(privateKey: privateKey, secret: secret, syncedRunGeneration: storage.runSnapshot())
         }
     }
 
@@ -157,7 +190,7 @@ final class NoteVault: @unchecked Sendable {
 
     // MARK: Recovery code
 
-    var hasRecoveryCode: Bool { storage.readRecoveryWrap() != .absent }
+    var hasRecoveryCode: Bool { storage.hasRecoveryWrap }
 
     /// Makes a new recovery code, which replaces any earlier one. Needs the vault unlocked.
     func makeRecoveryCode() throws -> NoteRecoveryCode {
@@ -231,13 +264,25 @@ final class NoteVault: @unchecked Sendable {
     /// Every note, newest first.
     func notes() throws -> [Note] {
         try withUnlocked { unlocked in
-            storage.noteIDs().compactMap { note($0, in: unlocked) }.sorted(by: Note.isNewer)
+            syncPendingRuns(in: unlocked)
+            var result: [Note] = []
+            result.reserveCapacity(unlocked.bodies.count + unlocked.notesWithPendingRuns.count)
+            for (id, body) in unlocked.bodies where !unlocked.notesWithPendingRuns.contains(id) {
+                result.append(Self.cleanNote(id: id, body: body))
+            }
+            for id in Array(unlocked.notesWithPendingRuns) {
+                if let note = noteWithRuns(id, in: unlocked) {
+                    result.append(note)
+                }
+            }
+            return result.sorted(by: Note.isNewer)
         }
     }
 
     /// One note.
     func note(_ id: UUID) throws -> Note {
         try withUnlocked { unlocked in
+            syncPendingRuns(in: unlocked)
             guard let note = note(id, in: unlocked) else { throw NoteError.noSuchNote }
             return note
         }
@@ -257,38 +302,70 @@ final class NoteVault: @unchecked Sendable {
     func mergePendingRuns() throws {
         mutex.lock()
         defer { mutex.unlock() }
-        guard var unlocked else { return }
-        defer { self.unlocked = unlocked }
-        for id in storage.noteIDs() {
-            try merge(id, in: &unlocked)
+        guard let unlocked else { return }
+        syncPendingRuns(in: unlocked)
+        for id in Array(unlocked.notesWithPendingRuns) {
+            _ = try merge(id, in: unlocked)
         }
     }
 
     /// Replaces a note's text; its pending runs count as replaced. Refused while it records.
     func replaceText(of id: UUID, with text: String) throws {
-        try withUnlockedMutating { unlocked in
-            guard let current = note(id, in: unlocked) else { throw NoteError.noSuchNote }
-            // One listing decides both: a run that begins after it is not counted as replaced.
-            let runs = storage.runs(of: id)
-            guard !runs.contains(where: \.isRecording) else { throw NoteError.noteIsRecording }
-            let body = NoteBody(text: text, created: current.created, modified: now(), mergedRuns: runs.map(\.id),
-                                pinned: unlocked.bodies[id]?.pinned)
-            try write(body, of: id, with: unlocked.privateKey.publicKey)
-            unlocked.bodies[id] = body
-            for run in runs { storage.removeRun(run.id, order: run.order, of: id) }
+        try withUnlocked { unlocked in
+            syncPendingRuns(in: unlocked)
+            guard !unlocked.unreadable.contains(id) else { throw NoteError.noSuchNote }
+            if unlocked.notesWithPendingRuns.contains(id) {
+                // One listing decides both: a run that begins after it is not counted as replaced.
+                let body = unlocked.bodies[id]
+                let stored = storage.runs(of: id, skippingRuns: Set(body?.mergedRuns ?? []),
+                                          cachedStarts: Set(unlocked.cachedStarts.keys),
+                                          cachedSegments: Set(unlocked.cachedSegments.keys))
+                guard !stored.contains(where: \.isRecording) else { throw NoteError.noteIsRecording }
+                let pending = pendingRuns(of: id, from: stored, mergedInto: body, in: unlocked)
+                guard body != nil || !pending.isEmpty else { throw NoteError.noSuchNote }
+                let created = body?.created ?? pending.compactMap(\.startedAt).min() ?? now()
+                let updated = NoteBody(text: text, created: created, modified: now(), mergedRuns: stored.map(\.id),
+                                       pinned: body?.pinned)
+                try write(updated, of: id, with: unlocked.privateKey.publicKey)
+                unlocked.bodies[id] = updated
+                var allRemoved = true
+                for run in stored {
+                    if storage.removeRun(run.id, order: run.order, of: id) {
+                        unlocked.evictRunCaches(for: run.id)
+                    } else {
+                        allRemoved = false
+                    }
+                }
+                if allRemoved { unlocked.notesWithPendingRuns.remove(id) }
+            } else {
+                guard let current = unlocked.bodies[id] else { throw NoteError.noSuchNote }
+                guard !storage.isRecording(noteID: id) else { throw NoteError.noteIsRecording }
+                let updated = NoteBody(text: text, created: current.created, modified: now(), mergedRuns: [],
+                                       pinned: current.pinned)
+                try write(updated, of: id, with: unlocked.privateKey.publicKey)
+                unlocked.bodies[id] = updated
+            }
         }
     }
 
     /// Pins or unpins a note, rewriting only the pin: its text and dates stay. Its ended runs are merged first; refused
     /// while it records, or while a run of it cannot be merged now.
     func setPinned(_ pinned: Bool, of id: UUID) throws {
-        try withUnlockedMutating { unlocked in
-            guard let shown = note(id, in: unlocked) else { throw NoteError.noSuchNote }
-            guard !shown.isRecording else { throw NoteError.noteIsRecording }
-            try merge(id, in: &unlocked)
-            guard let merged = note(id, in: unlocked) else { throw NoteError.noSuchNote }
-            guard !merged.isRecording else { throw NoteError.noteIsRecording }
-            guard merged.pendingRuns.isEmpty, var body = unlocked.bodies[id] else { throw NoteError.unavailable }
+        try withUnlocked { unlocked in
+            syncPendingRuns(in: unlocked)
+            guard !unlocked.unreadable.contains(id) else { throw NoteError.noSuchNote }
+            let hasPending = unlocked.notesWithPendingRuns.contains(id)
+            guard unlocked.bodies[id] != nil || hasPending else { throw NoteError.noSuchNote }
+            if hasPending {
+                // Refuse before merging if any run of this note is actively recording.
+                guard !storage.isRecording(noteID: id) else { throw NoteError.noteIsRecording }
+                let outcome = try merge(id, in: unlocked)
+                guard !outcome.hasRecordingRun else { throw NoteError.noteIsRecording }
+                guard !outcome.hasPendingRuns else { throw NoteError.unavailable }
+            } else if storage.isRecording(noteID: id) {
+                throw NoteError.noteIsRecording
+            }
+            guard var body = unlocked.bodies[id] else { throw NoteError.noSuchNote }
             guard body.isPinned != pinned else { return }
             body.isPinned = pinned
             try write(body, of: id, with: unlocked.privateKey.publicKey)
@@ -298,10 +375,17 @@ final class NoteVault: @unchecked Sendable {
 
     /// Deletes a note. Refused while it records.
     func deleteNote(_ id: UUID) throws {
-        try withUnlockedMutating { unlocked in
-            guard note(id, in: unlocked) != nil else { throw NoteError.noSuchNote }
+        try withUnlocked { unlocked in
+            syncPendingRuns(in: unlocked)
+            guard !unlocked.unreadable.contains(id) else { throw NoteError.noSuchNote }
+            let hasPending = unlocked.notesWithPendingRuns.contains(id)
+            guard unlocked.bodies[id] != nil || hasPending else { throw NoteError.noSuchNote }
+            let runIDs = hasPending ? storage.runIDs(of: id) : []
+            if unlocked.bodies[id] == nil && runIDs.isEmpty { throw NoteError.noSuchNote }
             try storage.deleteNote(id)
             unlocked.bodies[id] = nil
+            unlocked.notesWithPendingRuns.remove(id)
+            for runID in runIDs { unlocked.evictRunCaches(for: runID) }
         }
     }
 
@@ -316,8 +400,10 @@ final class NoteVault: @unchecked Sendable {
             try storage.writePublicKey(publicKey)
         }
         storage.removeLeftovers()
-        var opened = Unlocked(privateKey: privateKey, secret: secret, bodies: [:], unreadable: [])
-        for id in storage.noteIDs() {
+        let startGeneration = storage.runSnapshot()
+        let opened = Unlocked(privateKey: privateKey, secret: secret, syncedRunGeneration: startGeneration)
+        let ids = storage.noteIDs()
+        for id in ids {
             switch storage.readBody(of: id) {
             case .absent: break
             case .unreadable: opened.unreadable.insert(id)
@@ -329,8 +415,12 @@ final class NoteVault: @unchecked Sendable {
                 }
             }
         }
-        for id in storage.noteIDs() {
-            try? merge(id, in: &opened)
+        for id in ids where !opened.unreadable.contains(id) {
+            do {
+                _ = try merge(id, in: opened)
+            } catch {
+                opened.notesWithPendingRuns.insert(id)
+            }
         }
         unlocked = opened
     }
@@ -354,18 +444,53 @@ final class NoteVault: @unchecked Sendable {
 
     // MARK: Runs
 
-    private func pendingRuns(of id: UUID, mergedInto body: NoteBody?,
-                             with privateKey: Curve25519.KeyAgreement.PrivateKey) -> [NotePendingRun] {
+    private func syncPendingRuns(in unlocked: Unlocked) {
+        let (touched, generation) = storage.notesWithRunsTouched(after: unlocked.syncedRunGeneration)
+        unlocked.syncedRunGeneration = generation
+        for id in touched where !unlocked.unreadable.contains(id) {
+            unlocked.notesWithPendingRuns.insert(id)
+        }
+    }
+
+    private static func cleanNote(id: UUID, body: NoteBody) -> Note {
+        Note(id: id, text: body.text, body: body.text, created: body.created, modified: body.modified, pendingRuns: [],
+             isPinned: body.isPinned)
+    }
+
+    private func pendingRuns(of id: UUID, from stored: [NoteStoredRun], mergedInto body: NoteBody?,
+                             in unlocked: Unlocked) -> [NotePendingRun] {
         let merged = Set(body?.mergedRuns ?? [])
-        return storage.runs(of: id).filter { !merged.contains($0.id) }.map { run in
-            let start = run.start
-                .flatMap { NoteSealing.open($0, as: .runStart(id, run: run.id), with: privateKey) }
-                .flatMap { NoteCoding.decode(NoteRunStart.self, from: $0) }
-                .flatMap { $0.schema == NoteRunStart.schema ? $0 : nil }
-            let pieces = run.segments.compactMap { segment in
-                NoteSealing.open(segment.record, as: .segment(id, run: run.id, sequence: segment.sequence), with: privateKey)
-                    .map { String(decoding: $0, as: UTF8.self) }
+        return stored.filter { !merged.contains($0.id) }.map { run in
+            var keyCache = unlocked.runKeys[run.id] ?? [:]
+            let start: NoteRunStart?
+            if run.hasStart, let cached = unlocked.cachedStarts[run.id] {
+                start = cached
+            } else if let startRecord = run.start,
+                      let plaintext = NoteSealing.open(startRecord, as: .runStart(id, run: run.id),
+                                                       with: unlocked.privateKey, keyCache: &keyCache),
+                      let decoded = NoteCoding.decode(NoteRunStart.self, from: plaintext),
+                      decoded.schema == NoteRunStart.schema {
+                unlocked.cachedStarts[run.id] = decoded
+                start = decoded
+            } else {
+                start = nil
             }
+            var pieces: [String] = []
+            pieces.reserveCapacity(run.segments.count)
+            for segment in run.segments {
+                let segKey = NoteSegmentKey(runID: run.id, sequence: segment.sequence)
+                if let cached = unlocked.cachedSegments[segKey] {
+                    pieces.append(cached)
+                } else if let record = segment.record,
+                          let plaintext = NoteSealing.open(record, as: .segment(id, run: run.id, sequence: segment.sequence),
+                                                           with: unlocked.privateKey, keyCache: &keyCache) {
+                    let piece = String(decoding: plaintext, as: UTF8.self)
+                    unlocked.cachedSegments[segKey] = piece
+                    unlocked.cachedSegmentKeysByRun[run.id, default: []].append(segKey)
+                    pieces.append(piece)
+                }
+            }
+            if !keyCache.isEmpty { unlocked.runKeys[run.id] = keyCache }
             return NotePendingRun(id: run.id, place: start?.place ?? .end, startedAt: start?.startedAt, pieces: pieces,
                                   isRecording: run.isRecording, isReadable: run.isReadable)
         }
@@ -374,8 +499,23 @@ final class NoteVault: @unchecked Sendable {
     /// The note as it shows, or nil if it has no body and no pending run, or its body does not open.
     private func note(_ id: UUID, in unlocked: Unlocked) -> Note? {
         guard !unlocked.unreadable.contains(id) else { return nil }
+        if !unlocked.notesWithPendingRuns.contains(id) {
+            return unlocked.bodies[id].map { Self.cleanNote(id: id, body: $0) }
+        }
+        return noteWithRuns(id, in: unlocked)
+    }
+
+    private func noteWithRuns(_ id: UUID, in unlocked: Unlocked) -> Note? {
+        guard !unlocked.unreadable.contains(id) else { return nil }
         let body = unlocked.bodies[id]
-        let runs = pendingRuns(of: id, mergedInto: body, with: unlocked.privateKey)
+        let stored = storage.runs(of: id, skippingRuns: Set(body?.mergedRuns ?? []),
+                                  cachedStarts: Set(unlocked.cachedStarts.keys),
+                                  cachedSegments: Set(unlocked.cachedSegments.keys))
+        if stored.isEmpty {
+            unlocked.notesWithPendingRuns.remove(id)
+            return body.map { Self.cleanNote(id: id, body: $0) }
+        }
+        let runs = pendingRuns(of: id, from: stored, mergedInto: body, in: unlocked)
         guard body != nil || !runs.isEmpty else { return nil }
         let starts = runs.compactMap(\.startedAt)
         let created = body?.created ?? starts.min() ?? now()
@@ -388,15 +528,24 @@ final class NoteVault: @unchecked Sendable {
 
     /// Merges the runs of note `id` that have ended, up to the first that records or has a file that cannot be read,
     /// into its body, then removes their files. A run already named by the body is only removed. A new note whose runs hold no text is removed.
-    private func merge(_ id: UUID, in unlocked: inout Unlocked) throws {
-        guard !unlocked.unreadable.contains(id) else { return }
-        let stored = storage.runs(of: id)
+    private func merge(_ id: UUID, in unlocked: Unlocked) throws -> MergeOutcome {
+        guard !unlocked.unreadable.contains(id) else {
+            return MergeOutcome(hasRecordingRun: false, hasPendingRuns: false)
+        }
         let body = unlocked.bodies[id]
         let alreadyMerged = Set(body?.mergedRuns ?? [])
+        let stored = storage.runs(of: id, skippingRuns: alreadyMerged,
+                                  cachedStarts: Set(unlocked.cachedStarts.keys),
+                                  cachedSegments: Set(unlocked.cachedSegments.keys))
+        guard !stored.isEmpty else {
+            unlocked.notesWithPendingRuns.remove(id)
+            if unlocked.bodies[id] == nil { storage.removeNoteIfEmpty(id) }
+            return MergeOutcome(hasRecordingRun: false, hasPendingRuns: false)
+        }
+        let allPending = pendingRuns(of: id, from: stored, mergedInto: body, in: unlocked)
         // The ended runs before the first that records or cannot all be read, so the order of the runs never changes
         // and nothing is merged as missing that is only out of reach for now.
-        let pending = Array(pendingRuns(of: id, mergedInto: body, with: unlocked.privateKey)
-            .prefix { !$0.isRecording && $0.isReadable })
+        let pending = Array(allPending.prefix { !$0.isRecording && $0.isReadable })
         if !pending.isEmpty {
             let text = NoteMerge.merge(pending.map { NoteRunContent(place: $0.place, pieces: $0.pieces) },
                                        into: body?.text ?? "", format: format)
@@ -412,12 +561,29 @@ final class NoteVault: @unchecked Sendable {
             }
         }
         let removable = Set(pending.map(\.id)).union(alreadyMerged)
-        for run in stored where removable.contains(run.id) && !run.isRecording {
-            storage.removeRun(run.id, order: run.order, of: id)
+        var remainingStored = false
+        for run in stored {
+            if removable.contains(run.id) && !run.isRecording {
+                if storage.removeRun(run.id, order: run.order, of: id) {
+                    unlocked.evictRunCaches(for: run.id)
+                } else {
+                    remainingStored = true
+                }
+            } else {
+                remainingStored = true
+            }
         }
         if unlocked.bodies[id] == nil {
             storage.removeNoteIfEmpty(id)
         }
+        if remainingStored {
+            unlocked.notesWithPendingRuns.insert(id)
+        } else {
+            unlocked.notesWithPendingRuns.remove(id)
+        }
+        let remainingPending = allPending.dropFirst(pending.count)
+        return MergeOutcome(hasRecordingRun: remainingPending.contains(where: \.isRecording),
+                            hasPendingRuns: !remainingPending.isEmpty)
     }
 
     // MARK: Locking
@@ -427,13 +593,5 @@ final class NoteVault: @unchecked Sendable {
         defer { mutex.unlock() }
         guard let unlocked else { throw NoteError.locked }
         return try body(unlocked)
-    }
-
-    private func withUnlockedMutating<T>(_ body: (inout Unlocked) throws -> T) throws -> T {
-        mutex.lock()
-        defer { mutex.unlock() }
-        guard var unlocked else { throw NoteError.locked }
-        defer { self.unlocked = unlocked }
-        return try body(&unlocked)
     }
 }

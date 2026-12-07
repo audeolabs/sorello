@@ -54,11 +54,36 @@ enum NoteSealing {
     static func open(_ record: Data, as identity: NoteRecordIdentity,
                      with privateKey: Curve25519.KeyAgreement.PrivateKey) -> Data? {
         guard identity.kind != .recoveryWrap, let parts = parse(record, kind: identity.kind),
-              let recipient = try? HPKE.Recipient(privateKey: privateKey, ciphersuite: ciphersuite, info: hpkeInfo,
-                                                  encapsulatedKey: parts.keyMaterial),
-              let key = try? recipient.exportSecret(context: contentKeyContext, outputByteCount: 32)
+              let key = contentKey(for: parts.keyMaterial, with: privateKey)
         else { return nil }
         return openBox(parts.box, key: key, identity: identity)
+    }
+
+    /// Opens `record` as `identity` with `privateKey`, caching the HPKE-derived content key by its encapsulated
+    /// key in `keyCache` so a run's start and segments share one X25519 decapsulation.
+    static func open(_ record: Data, as identity: NoteRecordIdentity,
+                     with privateKey: Curve25519.KeyAgreement.PrivateKey,
+                     keyCache: inout [Data: SymmetricKey]) -> Data? {
+        guard identity.kind != .recoveryWrap, let parts = parse(record, kind: identity.kind) else { return nil }
+        let key: SymmetricKey
+        if let cached = keyCache[parts.keyMaterial] {
+            key = cached
+        } else {
+            guard let derived = contentKey(for: parts.keyMaterial, with: privateKey) else { return nil }
+            // Copy only the small encapsulated key bytes so the cache never retains the full record buffer.
+            keyCache[Data(parts.keyMaterial)] = derived
+            key = derived
+        }
+        return openBox(parts.box, key: key, identity: identity)
+    }
+
+    /// Derives the symmetric content key for `encapsulatedKey` using `privateKey`.
+    static func contentKey(for encapsulatedKey: Data,
+                           with privateKey: Curve25519.KeyAgreement.PrivateKey) -> SymmetricKey? {
+        guard let recipient = try? HPKE.Recipient(privateKey: privateKey, ciphersuite: ciphersuite, info: hpkeInfo,
+                                                  encapsulatedKey: encapsulatedKey)
+        else { return nil }
+        return try? recipient.exportSecret(context: contentKeyContext, outputByteCount: 32)
     }
 
     /// The content key and encapsulated key of a new HPKE context to `publicKey`.
@@ -72,7 +97,11 @@ enum NoteSealing {
     static func record(_ plaintext: Data, as identity: NoteRecordIdentity, key: SymmetricKey,
                        keyMaterial: Data) throws -> Data {
         let box = try ChaChaPoly.seal(plaintext, using: key, authenticating: associatedData(identity)).combined
-        var record = header(identity.kind)
+        var record = Data()
+        record.reserveCapacity(magic.count + 4 + keyMaterial.count + box.count)
+        record.append(magic)
+        record.append(version)
+        record.append(identity.kind.rawValue)
         record.append(UInt8(keyMaterial.count >> 8))
         record.append(UInt8(keyMaterial.count & 0xFF))
         record.append(keyMaterial)
@@ -80,15 +109,23 @@ enum NoteSealing {
         return record
     }
 
-    /// The key material and the box of `record` if it is a record of `kind`.
+    /// The key material and the box of `record` if it is a record of `kind`, returned as zero-copy slices.
     static func parse(_ record: Data, kind: NoteRecordKind) -> (keyMaterial: Data, box: Data)? {
-        let bytes = [UInt8](record)
         let headerLength = magic.count + 2
-        guard bytes.count >= headerLength + 2, Data(bytes[0 ..< headerLength]) == header(kind) else { return nil }
-        let length = Int(bytes[headerLength]) << 8 | Int(bytes[headerLength + 1])
-        let start = headerLength + 2
-        guard bytes.count >= start + length else { return nil }
-        return (Data(bytes[start ..< start + length]), Data(bytes[(start + length)...]))
+        guard record.count >= headerLength + 2 else { return nil }
+        let base = record.startIndex
+        guard record[base] == 0x53,          // 'S'
+              record[base + 1] == 0x52,      // 'R'
+              record[base + 2] == 0x4E,      // 'N'
+              record[base + 3] == 0x54,      // 'T'
+              record[base + 4] == version,
+              record[base + 5] == kind.rawValue
+        else { return nil }
+        let length = Int(record[base + headerLength]) << 8 | Int(record[base + headerLength + 1])
+        let keyStart = base + headerLength + 2
+        let boxStart = keyStart + length
+        guard boxStart <= record.endIndex else { return nil }
+        return (record[keyStart ..< boxStart], record[boxStart ..< record.endIndex])
     }
 
     static func openBox(_ box: Data, key: SymmetricKey, identity: NoteRecordIdentity) -> Data? {
@@ -96,24 +133,17 @@ enum NoteSealing {
         return try? ChaChaPoly.open(sealed, using: key, authenticating: associatedData(identity))
     }
 
-    private static func header(_ kind: NoteRecordKind) -> Data {
-        var header = magic
-        header.append(version)
-        header.append(kind.rawValue)
-        return header
-    }
-
     /// The header, the note's ID, the run's ID (zero for none) and the sequence number, big-endian.
     private static func associatedData(_ identity: NoteRecordIdentity) -> Data {
-        var data = header(identity.kind)
-        data.append(bytes(of: identity.noteID))
-        data.append(bytes(of: identity.runID ?? zeroID))
+        var data = Data()
+        data.reserveCapacity(magic.count + 2 + 16 + 16 + 4)
+        data.append(magic)
+        data.append(version)
+        data.append(identity.kind.rawValue)
+        withUnsafeBytes(of: identity.noteID.uuid) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: (identity.runID ?? zeroID).uuid) { data.append(contentsOf: $0) }
         withUnsafeBytes(of: identity.sequence.bigEndian) { data.append(contentsOf: $0) }
         return data
-    }
-
-    private static func bytes(of id: UUID) -> Data {
-        withUnsafeBytes(of: id.uuid) { Data($0) }
     }
 }
 

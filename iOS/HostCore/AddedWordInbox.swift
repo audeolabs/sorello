@@ -45,6 +45,10 @@ final class AddedWordInbox {
     private var queue: [AddedWord] = []
     /// A word is being decided (its check may take a while).
     private(set) var isDeciding = false
+    /// Whether a taken copy could not be read yet (device locked) and needs periodic retry/expiry.
+    var hasHeld: Bool { held != nil }
+    /// Whether a dictation's transcript is kept in memory for correction verification (expires after `keptLifetime`).
+    var hasKept: Bool { kept != nil }
     /// An outcome was decided: the status should be published again.
     var onOutcome: (@MainActor () -> Void)?
 

@@ -63,7 +63,7 @@ struct BounceView: View {
             case .starting, .listening:
                 // One view from starting to listening: the dimmed row brightens and the time arrives, nothing blinks.
                 HStack(spacing: 12) {
-                    IslandWave(level: host.level, live: phase == .listening, accent: Theme.coral)
+                    IslandWave(level: { host.level }, live: phase == .listening, accent: Theme.coral)
                         .frame(height: 26)
                     Group {
                         if phase == .listening, let startedAt = host.dictation?.startedAt {
