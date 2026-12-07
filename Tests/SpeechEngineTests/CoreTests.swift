@@ -1,3 +1,5 @@
+import Accelerate
+import CoreML
 import DictionaryKit
 import Foundation
 import Testing
@@ -80,7 +82,7 @@ struct CoreTests {
                     let row = table[calls % table.count]
                     calls += 1
                     for (index, value) in row.enumerated() { buffer.pointer[index] = value }
-                    return (UnsafePointer(buffer.pointer), argmax(row[1025..<1030]))
+                    return (UnsafePointer(buffer.pointer), argmax(row[0..<1025]), argmax(row[1025..<1030]))
                 }, check: {})
             }
             return try SpeechCore.decode(length: frames, predict: { _ in }, joint: { _ in
@@ -107,17 +109,18 @@ struct CoreTests {
             for (index, value) in scripted[step] { row[index] = value }
             step += 1
             for (index, value) in row.enumerated() { buffer.pointer[index] = value }
-            return (UnsafePointer(buffer.pointer), 1)
+            return (UnsafePointer(buffer.pointer), argmax(row[0..<1025]), 1)
         }, check: {})
         // Frame 2: 0 + 1.414 * (1 + 3 ln 2) = 4.35 beats the blank's 4.
         #expect(tokens == [DecodedToken(id: 1, frame: 0), DecodedToken(id: 2, frame: 2)])
         #expect(predicted == [1024, 1, 2])
         #expect(throws: TranscriptionError.invalidModelOutput) {
-            try SpeechCore.decode(length: 1, bias: graph, predict: { _ in }, joint: { _ in (UnsafePointer(buffer.pointer), 5) },
-                                  check: {})
+            try SpeechCore.decode(length: 1, bias: graph, predict: { _ in },
+                                  joint: { _ in (UnsafePointer(buffer.pointer), 1024, 5) }, check: {})
         }
         #expect(throws: CancellationError.self) {
-            try SpeechCore.decode(length: 1, bias: graph, predict: { _ in }, joint: { _ in (UnsafePointer(buffer.pointer), 1) },
+            try SpeechCore.decode(length: 1, bias: graph, predict: { _ in },
+                                  joint: { _ in (UnsafePointer(buffer.pointer), 1024, 1) },
                                   check: { throw CancellationError() })
         }
     }
@@ -128,6 +131,279 @@ struct CoreTests {
         let silence = frontend.compute([Float](repeating: 0, count: 480))
         #expect(silence.valid == 3 && silence.frames == 4)
         #expect(silence.features.allSatisfy { $0.isFinite && $0 == 0 }, "Silence features must remain zero")
+    }
+
+    /// Front end must stay bit-identical to the reference implementation across tones, noise, lengths from 480 to
+    /// 240,000 samples, repeated calls (proving scratch reuse never leaks stale data), and strided output buffers.
+    @Test func frontEndNumericalParityAndScratchReuse() throws {
+        var window = [Float](repeating: 0, count: 400)
+        for i in 0..<400 { window[i] = Float(0.5 - 0.5 * cos(2 * Double.pi * Double(i) / 400)) }
+        var fb = [Float](repeating: 0, count: 128 * 257)
+        for m in 0..<128 {
+            let bin = (m * 255) / 127
+            fb[m * 257 + bin] = 0.6
+            if bin + 1 < 257 { fb[m * 257 + bin + 1] = 0.4 }
+        }
+        let frontend = try VDSPFrontEnd(window: window, fb: fb)
+
+        // Independent reference matching the original pre-optimization implementation (separate DFT setup + vDSP_mmul).
+        let refDFT = try #require(vDSP_DFT_zrop_CreateSetup(nil, vDSP_Length(512), .FORWARD))
+        defer { vDSP_DFT_DestroySetup(refDFT) }
+        var impRe = [Float](repeating: 0, count: 256), impIm = impRe, impOutR = impRe, impOutI = impRe
+        impRe[0] = 1
+        vDSP_DFT_Execute(refDFT, &impRe, &impIm, &impOutR, &impOutI)
+        let refScale = 1 / impOutR[1]
+        var w512 = [Float](repeating: 0, count: 512)
+        for i in 0..<400 { w512[56 + i] = window[i] }
+
+        func reference(_ pcm: [Float]) -> [Float] {
+            let n = pcm.count, nFFT = 512, half = 256, pad = 256, hop = 160, bins = 257, features = 128
+            let valid = n / hop, frames = valid + 1
+            var padded = [Float](repeating: 0, count: n + 2 * pad)
+            if n > 0 {
+                padded[pad] = pcm[0]
+                for i in 1..<n { padded[pad + i] = pcm[i] - 0.97 * pcm[i - 1] }
+            }
+            var power = [Float](repeating: 0, count: bins * frames)
+            var fr = [Float](repeating: 0, count: nFFT)
+            var even = [Float](repeating: 0, count: half), odd = even, outR = even, outI = even
+            var re = [Float](repeating: 0, count: bins), im = re
+            padded.withUnsafeBufferPointer { p in
+                guard let base = p.baseAddress else { return }
+                for f in 0..<frames {
+                    vDSP_vmul(base + f * hop, 1, w512, 1, &fr, 1, vDSP_Length(nFFT))
+                    for k in 0..<half { even[k] = fr[2 * k]; odd[k] = fr[2 * k + 1] }
+                    vDSP_DFT_Execute(refDFT, &even, &odd, &outR, &outI)
+                    re[0] = outR[0] * refScale; im[0] = 0
+                    re[half] = outI[0] * refScale; im[half] = 0
+                    for k in 1..<half { re[k] = outR[k] * refScale; im[k] = outI[k] * refScale }
+                    for k in 0..<bins {
+                        let mag = (re[k] * re[k] + im[k] * im[k]).squareRoot()
+                        power[k * frames + f] = mag * mag
+                    }
+                }
+            }
+            var mel = [Float](repeating: 0, count: features * frames)
+            vDSP_mmul(fb, 1, power, 1, &mel, 1, vDSP_Length(features), vDSP_Length(frames), vDSP_Length(bins))
+            let logGuard = Float(pow(2.0, -24.0))
+            for i in 0..<mel.count { mel[i] = log(mel[i] + logGuard) }
+            for c in 0..<features {
+                let row = c * frames
+                var sum = 0.0
+                for f in 0..<valid { sum += Double(mel[row + f]) }
+                let mean = Float(sum / Double(valid))
+                var sq = 0.0
+                for f in 0..<valid { let d = Double(mel[row + f] - mean); sq += d * d }
+                var std = Float((sq / Double(valid - 1)).squareRoot())
+                if std.isNaN { std = 0 }
+                std += 1e-5
+                for f in 0..<frames { mel[row + f] = f < valid ? (mel[row + f] - mean) / std : 0 }
+            }
+            return mel
+        }
+
+        // Order tests long -> short -> full 15 s -> shortest (480) to prove scratch reuse never leaks stale tail frames.
+        let signals: [(String, [Float])] = [
+            ("tone 440 Hz", Signals.tone(0.15, level: -18, frequency: 440)),
+            ("tone 880 Hz", Signals.tone(0.05, level: -22, frequency: 880)),
+            ("tone 3700 Hz quiet", Signals.tone(0.1, level: -60, frequency: 3700)),
+            ("noise -20 dB", Array(Signals.noise(1, level: -20, seed: 7).prefix(4800))),
+            ("noise -75 dB", Array(Signals.noise(1, level: -75, seed: 11).prefix(4800))),
+            ("full 15 s chunk", Signals.tone(15.0, level: -20, frequency: 523)),
+            ("min 480 samples", Array(Signals.tone(0.05, level: -12, frequency: 1200).prefix(480))),
+        ]
+        for (label, pcm) in signals {
+            let actual = frontend.compute(pcm)
+            let expected = reference(pcm)
+            #expect(actual.features.count == expected.count, "\(label)")
+            let exact = zip(actual.features, expected).allSatisfy { $0.bitPattern == $1.bitPattern }
+            #expect(exact, "Front end must be bit-identical to reference on \(label)")
+
+            // Strided write into a pre-filled buffer must match bit-for-bit and zero trailing columns.
+            let stride = actual.frames + 17
+            var strided = [Float](repeating: 99, count: 128 * stride)
+            strided.withUnsafeMutableBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                let info = frontend.compute(pcm, into: base, stride: stride)
+                #expect(info.frames == actual.frames && info.valid == actual.valid)
+            }
+            for c in 0..<128 {
+                for f in 0..<actual.frames {
+                    #expect(strided[c * stride + f].bitPattern == actual.features[c * actual.frames + f].bitPattern,
+                            "Strided output mismatch on \(label)")
+                }
+                for f in actual.valid..<stride {
+                    #expect(strided[c * stride + f] == 0, "Padding column must be zeroed on \(label)")
+                }
+            }
+        }
+    }
+
+    /// BLAS/vForce NativeWeights and NativeMath must match scalar reference math across all EncoderFrames layouts,
+    /// LSTM prediction steps, and joint logits.
+    @Test func nativeMathNumericalParity() throws {
+        let h = NativeWeights.hidden, g = 4 * h, d = NativeWeights.dModel
+        let v = NativeWeights.vocabPlusBlank, o = NativeWeights.outputs
+        func fill(_ count: Int, scale: Float, salt: Int) -> [Float] {
+            var a = [Float](repeating: 0, count: count)
+            for i in 0..<count {
+                let bits = ((i &+ salt) &* 2654435761) & 0xFF
+                a[i] = Float(bits - 128) * scale
+            }
+            return a
+        }
+        var embed = fill(v * h, scale: 1e-3, salt: 1)
+        for i in ((v - 1) * h)..<(v * h) { embed[i] = 0 }
+        let wih0 = fill(g * h, scale: 1e-3, salt: 2)
+        let whh0 = fill(g * h, scale: 1e-3, salt: 3)
+        let bih0 = fill(g, scale: 1e-3, salt: 4)
+        let bhh0 = fill(g, scale: 1e-3, salt: 5)
+        let wih1 = fill(g * h, scale: 1e-3, salt: 6)
+        let whh1 = fill(g * h, scale: 1e-3, salt: 7)
+        let bih1 = fill(g, scale: 1e-3, salt: 8)
+        let bhh1 = fill(g, scale: 1e-3, salt: 9)
+        let encW = fill(h * d, scale: 1e-3, salt: 10)
+        let encB = fill(h, scale: 1e-3, salt: 11)
+        let predW = fill(h * h, scale: 1e-3, salt: 12)
+        let predB = fill(h, scale: 1e-3, salt: 13)
+        let outW = fill(o * h, scale: 1e-3, salt: 14)
+        let outB = fill(o, scale: 1e-3, salt: 15)
+
+        let weights = try NativeWeights(tensors: [
+            "decoder.prediction.embed.weight": embed,
+            "decoder.prediction.dec_rnn.lstm.weight_ih_l0": wih0,
+            "decoder.prediction.dec_rnn.lstm.weight_hh_l0": whh0,
+            "decoder.prediction.dec_rnn.lstm.bias_ih_l0": bih0,
+            "decoder.prediction.dec_rnn.lstm.bias_hh_l0": bhh0,
+            "decoder.prediction.dec_rnn.lstm.weight_ih_l1": wih1,
+            "decoder.prediction.dec_rnn.lstm.weight_hh_l1": whh1,
+            "decoder.prediction.dec_rnn.lstm.bias_ih_l1": bih1,
+            "decoder.prediction.dec_rnn.lstm.bias_hh_l1": bhh1,
+            "joint.enc.weight": encW, "joint.enc.bias": encB,
+            "joint.pred.weight": predW, "joint.pred.bias": predB,
+            "joint.joint_net.2.weight": outW, "joint.joint_net.2.bias": outB,
+        ])
+        let math = NativeMath(weights)
+
+        // Independent reference dot product via vDSP_dotpr (avoids 10+ s debug loops while testing BLAS/table0/w1cat/vForce).
+        func dot(_ a: UnsafePointer<Float>, _ b: UnsafePointer<Float>, _ n: Int) -> Float {
+            var result: Float = 0
+            vDSP_dotpr(a, 1, b, 1, &result, vDSP_Length(n))
+            return result
+        }
+
+        // Test project() across [1, T, 1024] (row-major), [1, 1024, T] (channel-first), and non-unit-stride fallback.
+        let framesCount = 5
+        var rawFrames = [Float](repeating: 0, count: framesCount * d)
+        for i in 0..<rawFrames.count { rawFrames[i] = Float((i % 53) - 26) * 0.02 }
+
+        let rowMajor = try MLMultiArray(shape: [1, NSNumber(value: framesCount), NSNumber(value: d)], dataType: .float32)
+        let rmPtr = rowMajor.dataPointer.bindMemory(to: Float.self, capacity: rowMajor.count)
+        for t in 0..<framesCount { for k in 0..<d { rmPtr[t * d + k] = rawFrames[t * d + k] } }
+
+        let chanFirst = try MLMultiArray(shape: [1, NSNumber(value: d), NSNumber(value: framesCount)], dataType: .float32)
+        let cfPtr = chanFirst.dataPointer.bindMemory(to: Float.self, capacity: chanFirst.count)
+        for t in 0..<framesCount { for k in 0..<d { cfPtr[k * framesCount + t] = rawFrames[t * d + k] } }
+
+        let stridedStorage = FloatBuffer(count: framesCount * 2 * d)
+        for t in 0..<framesCount { for k in 0..<d { stridedStorage.pointer[t * 2 * d + k * 2] = rawFrames[t * d + k] } }
+        let nonUnit = EncoderFrames(count: framesCount, hiddenStride: 2, timeStride: 2 * d,
+                                    base: stridedStorage.pointer, owner: stridedStorage)
+
+        let projRM = FloatBuffer(count: framesCount * h)
+        let projCF = FloatBuffer(count: framesCount * h)
+        let projNU = FloatBuffer(count: framesCount * h)
+        math.project(try EncoderFrames(rowMajor, validLength: framesCount), length: framesCount, into: projRM.pointer)
+        math.project(try EncoderFrames(chanFirst, validLength: framesCount), length: framesCount, into: projCF.pointer)
+        math.project(nonUnit, length: framesCount, into: projNU.pointer)
+
+        var maxProjDiff: Float = 0
+        rawFrames.withUnsafeBufferPointer { rf in
+            encW.withUnsafeBufferPointer { ew in
+                let rfBase = rf.baseAddress!, ewBase = ew.baseAddress!
+                for t in 0..<framesCount {
+                    for j in 0..<h {
+                        let ref = encB[j] + dot(rfBase + t * d, ewBase + j * d, d)
+                        maxProjDiff = max(maxProjDiff, abs(projRM.pointer[t * h + j] - ref))
+                        maxProjDiff = max(maxProjDiff, abs(projCF.pointer[t * h + j] - ref))
+                        maxProjDiff = max(maxProjDiff, abs(projNU.pointer[t * h + j] - ref))
+                    }
+                }
+            }
+        }
+        #expect(maxProjDiff < 1e-4, "project() max diff \(maxProjDiff)")
+
+        // Test predict() and joint() over 3 tokens against independent reference.
+        func sigmoid(_ x: Float) -> Float { 1 / (1 + exp(-x)) }
+        var hRef = [Float](repeating: 0, count: 2 * h), cRef = hRef
+        var hAct = [Float](repeating: 0, count: 2 * h), cAct = hAct
+        var gAct = [Float](repeating: 0, count: h), zAct = gAct
+        let logitsAct = FloatBuffer(count: o)
+
+        for (step, token) in [1024, 7, 42].enumerated() {
+            math.predict(token, h: &hAct, c: &cAct, g: &gAct)
+            var gates0 = [Float](repeating: 0, count: g)
+            embed.withUnsafeBufferPointer { em in
+                wih0.withUnsafeBufferPointer { wi in
+                    whh0.withUnsafeBufferPointer { wh in
+                        hRef.withUnsafeBufferPointer { hr in
+                            for r in 0..<g {
+                                gates0[r] = bih0[r] + bhh0[r]
+                                    + dot(wi.baseAddress! + r * h, em.baseAddress! + token * h, h)
+                                    + dot(wh.baseAddress! + r * h, hr.baseAddress!, h)
+                            }
+                        }
+                    }
+                }
+            }
+            for k in 0..<h {
+                let i = sigmoid(gates0[k]), f = sigmoid(gates0[h + k]), gv = tanh(gates0[2 * h + k]), ov = sigmoid(gates0[3 * h + k])
+                cRef[k] = f * cRef[k] + i * gv
+                hRef[k] = ov * tanh(cRef[k])
+            }
+            var gates1 = [Float](repeating: 0, count: g)
+            wih1.withUnsafeBufferPointer { wi in
+                whh1.withUnsafeBufferPointer { wh in
+                    hRef.withUnsafeBufferPointer { hr in
+                        for r in 0..<g {
+                            gates1[r] = bih1[r] + bhh1[r]
+                                + dot(wi.baseAddress! + r * h, hr.baseAddress!, h)
+                                + dot(wh.baseAddress! + r * h, hr.baseAddress! + h, h)
+                        }
+                    }
+                }
+            }
+            for k in 0..<h {
+                let i = sigmoid(gates1[k]), f = sigmoid(gates1[h + k]), gv = tanh(gates1[2 * h + k]), ov = sigmoid(gates1[3 * h + k])
+                cRef[h + k] = f * cRef[h + k] + i * gv
+                hRef[h + k] = ov * tanh(cRef[h + k])
+            }
+            var gRef = [Float](repeating: 0, count: h)
+            predW.withUnsafeBufferPointer { pw in
+                hRef.withUnsafeBufferPointer { hr in
+                    for r in 0..<h { gRef[r] = predB[r] + dot(pw.baseAddress! + r * h, hr.baseAddress! + h, h) }
+                }
+            }
+            var maxPredDiff: Float = 0
+            for k in 0..<h { maxPredDiff = max(maxPredDiff, abs(gAct[k] - gRef[k])) }
+            #expect(maxPredDiff < 1e-4, "predict() step \(step) max diff \(maxPredDiff)")
+
+            let decision = math.joint(f: projCF.pointer + step * h, g: &gAct, z: &zAct, logits: logitsAct.pointer)
+            var zRef = [Float](repeating: 0, count: h)
+            for k in 0..<h { zRef[k] = max(0, projCF.pointer[step * h + k] + gRef[k]) }
+            var logitsRef = [Float](repeating: 0, count: o)
+            outW.withUnsafeBufferPointer { ow in
+                zRef.withUnsafeBufferPointer { zr in
+                    for r in 0..<o { logitsRef[r] = outB[r] + dot(ow.baseAddress! + r * h, zr.baseAddress!, h) }
+                }
+            }
+            var maxLogitDiff: Float = 0
+            for r in 0..<o { maxLogitDiff = max(maxLogitDiff, abs(logitsAct.pointer[r] - logitsRef[r])) }
+            #expect(maxLogitDiff < 1e-4, "joint() step \(step) max diff \(maxLogitDiff)")
+            let expectedTok = (0..<1025).max(by: { logitsRef[$0] < logitsRef[$1] }) ?? 0
+            let expectedDur = (0..<5).max(by: { logitsRef[1025 + $0] < logitsRef[1025 + $1] }) ?? 0
+            #expect(decision.0 == expectedTok && decision.1 == expectedDur)
+        }
     }
 
     /// Model verification hashes files in bounded reads; the digest must match hashing the whole file at once.
@@ -146,6 +422,7 @@ struct CoreTests {
         try Data().write(to: url)
         #expect(try SpeechCore.sha256(fileURL: url, chunkSize: 4096) == SpeechCore.sha256(Data()))
         #expect(throws: (any Error).self) { try SpeechCore.sha256(fileURL: directory.appendingPathComponent("missing.bin")) }
+        #expect(throws: (any Error).self) { try SpeechCore.sha256(fileURL: directory) }
     }
 
     @Test func blobBounds() throws {
@@ -162,6 +439,15 @@ struct CoreTests {
         }
         try manifest()
         #expect(try NativeBlob(directory: directory, stem: "synthetic").tensor("synthetic", [1]) == [1])
+        // Preloaded single-pass verification uses the verified blob without re-reading disk, and rejects SHA mismatch.
+        let jsonBytes = try Data(contentsOf: directory.appendingPathComponent("synthetic.json"))
+        let preloaded = try NativeBlob(json: jsonBytes, preloadedBlob: data, preloadedFile: "synthetic.f32bin",
+                                       verifiedSHA256: SpeechCore.sha256(data), directory: directory)
+        #expect(try preloaded.tensor("synthetic", [1]) == [1])
+        #expect(throws: TranscriptionError.invalidModelFile) {
+            try NativeBlob(json: jsonBytes, preloadedBlob: data, preloadedFile: "synthetic.f32bin",
+                           verifiedSHA256: String(repeating: "0", count: 64), directory: directory)
+        }
         for bad in [{ try manifest(offset: -4) }, { try manifest(offset: 2) }, { try manifest(shape: [Int.max, Int.max]) },
                     { try manifest(file: "../synthetic.f32bin") }, { try manifest(sha: String(repeating: "0", count: 64)) }] {
             try bad()

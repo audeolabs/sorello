@@ -40,15 +40,25 @@ enum SpeechCore {
 
     /// Bounded reads keep a large encoder out of memory while it is verified.
     static func sha256(fileURL: URL, chunkSize: Int = 1 << 20) throws -> String {
-        let handle = try FileHandle(forReadingFrom: fileURL)
-        defer { try? handle.close() }
+        let bufferSize = max(chunkSize, 1)
+        let fd = open(fileURL.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        defer { close(fd) }
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 16)
+        defer { buffer.deallocate() }
         var hasher = SHA256()
-        // Drain each chunk's autoreleased buffer before reading the next.
-        while try autoreleasepool(invoking: {
-            guard let data = try handle.read(upToCount: chunkSize), !data.isEmpty else { return false }
-            hasher.update(data: data)
-            return true
-        }) {}
+        while true {
+            let count = Darwin.read(fd, buffer, bufferSize)
+            if count > 0 {
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: count))
+            } else if count == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
         return hex(hasher.finalize())
     }
 
@@ -95,12 +105,13 @@ enum SpeechCore {
     /// Biased greedy TDT decoding (DESIGN §3.1): the same loop and limits as the unbiased decode, but the token is the
     /// f64 biased argmax over the exposed logits, and the bias state follows non-blank emissions.
     static func decode(length: Int, bias: BiasGraph, predict: (Int) throws -> Void,
-                       joint: (Int) throws -> (logits: UnsafePointer<Float>, duration: Int),
+                       joint: (Int) throws -> (logits: UnsafePointer<Float>, unbiasedToken: Int, duration: Int),
                        check: () throws -> Void) throws -> [DecodedToken] {
         precondition(bias.tokens == blank, "The bias graph must cover the model vocabulary")
         return try decode(length: length, predict: predict, decide: { frame, state in
-            let (logits, duration) = try joint(frame)
-            return (bias.biasedArgmax(state: state, logits: logits), duration)
+            let (logits, unbiasedToken, duration) = try joint(frame)
+            guard (0...blank).contains(unbiasedToken) else { throw TranscriptionError.invalidModelOutput }
+            return (bias.biasedArgmax(state: state, logits: logits, unbiasedBest: unbiasedToken), duration)
         }, advance: { bias.step($0, $1).state }, check: check)
     }
 

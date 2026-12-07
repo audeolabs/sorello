@@ -32,17 +32,49 @@ struct NativeBlob {
     let tensors: [String: (shape: [Int], values: [Float])]
 
     init(directory: URL, stem: String) throws(TranscriptionError) {
-        guard let json = try? Data(contentsOf: directory.appendingPathComponent("\(stem).json")),
-              let manifest = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
-              let file = manifest["file"] as? String, !file.isEmpty, !file.contains("/"), file != "..",
-              let sha = manifest["sha256"] as? String,
-              let list = manifest["tensors"] as? [[String: Any]],
-              let data = try? Data(contentsOf: directory.appendingPathComponent(file)),
-              SpeechCore.sha256(data) == sha else {
+        guard let json = try? Data(contentsOf: directory.appendingPathComponent("\(stem).json")) else {
             throw .invalidModelFile
         }
+        try self.init(json: json) { file, sha throws(TranscriptionError) in
+            guard let data = try? Data(contentsOf: directory.appendingPathComponent(file)),
+                  SpeechCore.sha256(data) == sha else {
+                throw .invalidModelFile
+            }
+            return data
+        }
+    }
+
+    /// Parses `json` using an already-read and SHA-256-verified blob when `manifest["file"]` matches `preloadedFile`,
+    /// avoiding a second read and hash during model load.
+    init(json: Data, preloadedBlob: Data, preloadedFile: String, verifiedSHA256: String,
+         directory: URL) throws(TranscriptionError) {
+        try self.init(json: json) { file, sha throws(TranscriptionError) in
+            if file == preloadedFile {
+                guard sha == verifiedSHA256 else { throw .invalidModelFile }
+                return preloadedBlob
+            }
+            guard let data = try? Data(contentsOf: directory.appendingPathComponent(file)),
+                  SpeechCore.sha256(data) == sha else {
+                throw .invalidModelFile
+            }
+            return data
+        }
+    }
+
+    private init(json: Data,
+                 loadBlob: (_ file: String, _ expectedSHA: String) throws(TranscriptionError) -> Data)
+        throws(TranscriptionError) {
+        guard let manifest = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
+              let file = manifest["file"] as? String, !file.isEmpty, !file.contains("/"), file != "..",
+              let sha = manifest["sha256"] as? String,
+              let list = manifest["tensors"] as? [[String: Any]] else {
+            throw .invalidModelFile
+        }
+        let data = try loadBlob(file, sha)
         var out: [String: (shape: [Int], values: [Float])] = [:]
+        out.reserveCapacity(list.count)
         let parsed: Bool = data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return list.isEmpty }
             for tensor in list {
                 guard let name = tensor["name"] as? String, let shape = tensor["shape"] as? [Int],
                       !shape.isEmpty, shape.allSatisfy({ $0 > 0 }),
@@ -58,9 +90,12 @@ struct NativeBlob {
                     count = product.partialValue
                 }
                 guard count == bytes / 4, out[name] == nil else { return false }
-                out[name] = (shape, stride(from: offset, to: offset + bytes, by: 4).map {
-                    raw.loadUnaligned(fromByteOffset: $0, as: Float.self)
-                })
+                let values = Array<Float>(unsafeUninitializedCapacity: count) { buffer, initializedCount in
+                    guard let destination = buffer.baseAddress else { preconditionFailure("Non-empty buffer has no base") }
+                    memcpy(destination, base.advanced(by: offset), bytes)
+                    initializedCount = count
+                }
+                out[name] = (shape, values)
             }
             return true
         }
@@ -76,9 +111,9 @@ struct NativeBlob {
 
 /// NeMo's FilterbankFeatures at inference on the CPU with Accelerate: dither off; pre-emphasis 0.97 within the valid
 /// samples; centred STFT (n_fft 512, hop 160, zero padding of 256 each side, the stored symmetric Hann window of 400
-/// centred in 512); |X|² as sqrt then square; the stored Slaney mel filterbank [128, 257]; log(x + 2⁻²⁴);
-/// per-feature normalization over the valid frames M = N // 160 (mean, unbiased std + 1e-5); frames ≥ M set to 0.
-/// Output [128, N // 160 + 1] feature-major. The window and filterbank are the model's stored values.
+/// centred in 512); |X|²; the stored Slaney mel filterbank [128, 257]; log(x + 2⁻²⁴); per-feature normalization over
+/// the valid frames M = N // 160 (mean, unbiased std + 1e-5); frames ≥ M set to 0. Output [128, N // 160 + 1]
+/// feature-major. Holds scratch buffers, so it is used from one isolation domain only.
 final class VDSPFrontEnd {
     static let nFFT = 512, hop = 160, winLength = 400, features = 128, bins = 257
     /// The stored window centred in n_fft (zeros outside).
@@ -91,8 +126,20 @@ final class VDSPFrontEnd {
     let dft: vDSP_DFT_Setup
     let dftScale: Float
 
+    // Reusable scratch buffers (one isolation domain only).
+    private var even = [Float](repeating: 0, count: nFFT / 2)
+    private var odd = [Float](repeating: 0, count: nFFT / 2)
+    private var outR = [Float](repeating: 0, count: nFFT / 2)
+    private var outI = [Float](repeating: 0, count: nFFT / 2)
+    private var frame = [Float](repeating: 0, count: nFFT)
+    private var padded: [Float] = []
+    private var powerT: [Float] = []
+
     convenience init(constantsDirectory: URL) throws(TranscriptionError) {
-        let blob = try NativeBlob(directory: constantsDirectory, stem: "frontend")
+        try self.init(blob: try NativeBlob(directory: constantsDirectory, stem: "frontend"))
+    }
+
+    convenience init(blob: NativeBlob) throws(TranscriptionError) {
         try self.init(window: try blob.tensor("window", [Self.winLength]), fb: try blob.tensor("fb", [Self.features, Self.bins]))
     }
 
@@ -116,71 +163,140 @@ final class VDSPFrontEnd {
 
     deinit { vDSP_DFT_DestroySetup(dft) }
 
-    /// Real DFT of 512 samples → re[257], im[257] (true DFT values; vDSP packs DC and Nyquist into element 0).
-    func dft512(_ x: UnsafePointer<Float>, re: UnsafeMutablePointer<Float>, im: UnsafeMutablePointer<Float>) {
-        let half = Self.nFFT / 2
-        var even = [Float](repeating: 0, count: half), odd = even, outR = even, outI = even
-        for k in 0..<half { even[k] = x[2 * k]; odd[k] = x[2 * k + 1] }
-        vDSP_DFT_Execute(dft, &even, &odd, &outR, &outI)
-        re[0] = outR[0] * dftScale; im[0] = 0
-        re[half] = outI[0] * dftScale; im[half] = 0
-        for k in 1..<half { re[k] = outR[k] * dftScale; im[k] = outI[k] * dftScale }
-    }
-
     /// Features [128, T] (T = N // 160 + 1) and the valid frame count M = N // 160.
     func compute(_ pcm: [Float]) -> (features: [Float], frames: Int, valid: Int) {
-        let n = pcm.count, nFFT = Self.nFFT, pad = nFFT / 2
-        let valid = n / Self.hop, frames = n / Self.hop + 1
-        // Pre-emphasis within the valid samples, then zero padding of n_fft / 2 on both sides.
-        var padded = [Float](repeating: 0, count: n + 2 * pad)
-        if n > 0 {
-            padded[pad] = pcm[0]
-            for i in 1..<n { padded[pad + i] = pcm[i] - preemph * pcm[i - 1] }
+        let frames = pcm.count / Self.hop + 1
+        var valid = 0
+        let mel = Array<Float>(unsafeUninitializedCapacity: Self.features * frames) { buffer, initializedCount in
+            guard let base = buffer.baseAddress else { preconditionFailure("Non-empty mel buffer has no base") }
+            valid = compute(pcm, into: base, stride: frames).valid
+            initializedCount = Self.features * frames
         }
-        var power = [Float](repeating: 0, count: Self.bins * frames)   // [257, T]
-        var frame = [Float](repeating: 0, count: nFFT)
-        var re = [Float](repeating: 0, count: Self.bins), im = re
-        padded.withUnsafeBufferPointer { p in
-            guard let base = p.baseAddress else { return }
-            for f in 0..<frames {
-                vDSP_vmul(base + f * Self.hop, 1, window512, 1, &frame, 1, vDSP_Length(nFFT))
-                frame.withUnsafeBufferPointer { fr in
-                    if let start = fr.baseAddress { dft512(start, re: &re, im: &im) }
-                }
-                for k in 0..<Self.bins {
-                    let mag = (re[k] * re[k] + im[k] * im[k]).squareRoot()
-                    power[k * frames + f] = mag * mag
+        return (mel, frames, valid)
+    }
+
+    /// Computes normalized log-mel features [128, frames] directly into `destination` with row stride `stride`
+    /// (`stride >= frames`), zeroing frames `valid..<stride` in every channel. Keeps exact pre-emphasis, `|X|²`,
+    /// `log` and normalization arithmetic so 1-bit encoder decisions stay bit-identical to the reference front end.
+    @discardableResult
+    func compute(_ pcm: [Float], into destination: UnsafeMutablePointer<Float>,
+                 stride: Int) -> (frames: Int, valid: Int) {
+        let n = pcm.count, nFFT = Self.nFFT, half = nFFT / 2, pad = half
+        let valid = n / Self.hop, frames = valid + 1
+        precondition(stride >= frames, "Destination row stride must hold all frames")
+
+        // Pre-emphasis within the valid samples, with zero padding of n_fft / 2 on both sides.
+        let paddedCount = n + 2 * pad
+        if padded.count < paddedCount { padded = [Float](repeating: 0, count: paddedCount) }
+        padded.withUnsafeMutableBufferPointer { pp in
+            guard let paddedBase = pp.baseAddress else { return }
+            vDSP_vclr(paddedBase, 1, vDSP_Length(pad))
+            vDSP_vclr(paddedBase + pad + n, 1, vDSP_Length(pad))
+            if n > 0 {
+                pcm.withUnsafeBufferPointer { source in
+                    guard let src = source.baseAddress else { return }
+                    paddedBase[pad] = src[0]
+                    for i in 1..<n { paddedBase[pad + i] = src[i] - preemph * src[i - 1] }
                 }
             }
         }
-        var mel = [Float](repeating: 0, count: Self.features * frames)   // [128, T] = fb [128, 257] × power [257, T]
-        vDSP_mmul(fb, 1, power, 1, &mel, 1, vDSP_Length(Self.features), vDSP_Length(frames), vDSP_Length(Self.bins))
-        for i in 0..<mel.count { mel[i] = log(mel[i] + logGuard) }
-        for c in 0..<Self.features {
-            let row = c * frames
-            var sum = 0.0
-            for f in 0..<valid { sum += Double(mel[row + f]) }
-            let mean = Float(sum / Double(valid))
-            var sq = 0.0
-            for f in 0..<valid { let d = Double(mel[row + f] - mean); sq += d * d }
-            var std = Float((sq / Double(valid - 1)).squareRoot())
-            if std.isNaN { std = 0 }
-            std += normConstant
-            for f in 0..<frames { mel[row + f] = f < valid ? (mel[row + f] - mean) / std : 0 }
+
+        // STFT power spectrum written contiguously as powerT [frames, 257].
+        let powerCount = frames * Self.bins
+        if powerT.count < powerCount { powerT = [Float](repeating: 0, count: powerCount) }
+        let scale = dftScale
+        padded.withUnsafeBufferPointer { pp in
+            window512.withUnsafeBufferPointer { wp in
+                frame.withUnsafeMutableBufferPointer { fp in
+                    even.withUnsafeMutableBufferPointer { ep in
+                        odd.withUnsafeMutableBufferPointer { op in
+                            outR.withUnsafeMutableBufferPointer { rp in
+                                outI.withUnsafeMutableBufferPointer { ip in
+                                    powerT.withUnsafeMutableBufferPointer { powPtr in
+                                        guard let paddedBase = pp.baseAddress, let winBase = wp.baseAddress,
+                                              let frameBase = fp.baseAddress, let evenBase = ep.baseAddress,
+                                              let oddBase = op.baseAddress, let outRBase = rp.baseAddress,
+                                              let outIBase = ip.baseAddress, let powerBase = powPtr.baseAddress else { return }
+                                        var splitIn = DSPSplitComplex(realp: evenBase, imagp: oddBase)
+                                        for f in 0..<frames {
+                                            vDSP_vmul(paddedBase + f * Self.hop, 1, winBase, 1, frameBase, 1,
+                                                      vDSP_Length(nFFT))
+                                            frameBase.withMemoryRebound(to: DSPComplex.self, capacity: half) { complex in
+                                                vDSP_ctoz(complex, 2, &splitIn, 1, vDSP_Length(half))
+                                            }
+                                            vDSP_DFT_Execute(dft, evenBase, oddBase, outRBase, outIBase)
+                                            let row = powerBase + f * Self.bins
+                                            let r0 = outRBase[0] * scale
+                                            let m0 = (r0 * r0).squareRoot()
+                                            row[0] = m0 * m0
+                                            let rh = outIBase[0] * scale
+                                            let mh = (rh * rh).squareRoot()
+                                            row[half] = mh * mh
+                                            for k in 1..<half {
+                                                let rk = outRBase[k] * scale
+                                                let ik = outIBase[k] * scale
+                                                let mag = (rk * rk + ik * ik).squareRoot()
+                                                row[k] = mag * mag
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        return (mel, frames, valid)
+
+        // mel [128, frames] = fb [128, 257] × (powerT [frames, 257])ᵀ, written with row stride `stride`.
+        fb.withUnsafeBufferPointer { fbp in
+            powerT.withUnsafeBufferPointer { pp in
+                guard let fbBase = fbp.baseAddress, let powerBase = pp.baseAddress else { return }
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            Int32(Self.features), Int32(frames), Int32(Self.bins),
+                            1.0, fbBase, Int32(Self.bins),
+                            powerBase, Int32(Self.bins),
+                            0.0, destination, Int32(stride))
+            }
+        }
+
+        // log(mel + logGuard) and per-feature normalization over 0..<valid; frames valid..<stride set to 0.
+        for c in 0..<Self.features {
+            let row = destination + c * stride
+            if valid > 0 {
+                for f in 0..<valid { row[f] = log(row[f] + logGuard) }
+                var sum = 0.0
+                for f in 0..<valid { sum += Double(row[f]) }
+                let mean = Float(sum / Double(valid))
+                var sq = 0.0
+                for f in 0..<valid { let d = Double(row[f] - mean); sq += d * d }
+                var std = valid > 1 ? Float((sq / Double(valid - 1)).squareRoot()) : 0
+                if std.isNaN { std = 0 }
+                std += normConstant
+                for f in 0..<valid { row[f] = (row[f] - mean) / std }
+            }
+            if valid < stride {
+                vDSP_vclr(row + valid, 1, vDSP_Length(stride - valid))
+            }
+        }
+        return (frames, valid)
     }
 }
 
 /// The decoder and joint weights (`decoder_joint.json` and its blob), checked against their expected shapes.
+/// Init-only tensors (`embed`, `wih0`, `bias0`) are folded into `table0` at load and not retained afterwards, and
+/// `encW` is multiplied directly with `CblasTrans` so no transposed copy is kept (~11.8 MB steady-state RAM saved).
 final class NativeWeights {
     static let hidden = 640, dModel = 1024, outputs = 1030, vocabPlusBlank = 1025
-    let embed, wih0, whh0, bias0, w1cat, bias1, encW, encB, predW, predB, outW, outB: [Float]
-    /// W_encᵀ [1024, 640], so the projection is one plain matrix product.
-    let encWT: [Float]
+    /// Layer-0 input contribution per token: embed[token] W_ih0ᵀ + b_ih0 + b_hh0, [1025, 2560].
+    let table0: [Float]
+    let whh0, w1cat, bias1, encW, encB, predW, predB, outW, outB: [Float]
 
     convenience init(directory: URL) throws(TranscriptionError) {
-        let blob = try NativeBlob(directory: directory, stem: "decoder_joint")
+        try self.init(blob: try NativeBlob(directory: directory, stem: "decoder_joint"))
+    }
+
+    convenience init(blob: NativeBlob) throws(TranscriptionError) {
         try self.init(tensors: blob.tensors.mapValues { $0.values })
     }
 
@@ -190,46 +306,78 @@ final class NativeWeights {
             guard let values = tensors[name], values.count == shape.reduce(1, *) else { throw .invalidModelFile }
             return values
         }
-        let h = Self.hidden, g = 4 * h
+        let h = Self.hidden, g = 4 * h, v = Self.vocabPlusBlank
         let p = "decoder.prediction."
-        embed = try tensor(p + "embed.weight", [Self.vocabPlusBlank, h])
-        wih0 = try tensor(p + "dec_rnn.lstm.weight_ih_l0", [g, h])
+        let embed = try tensor(p + "embed.weight", [v, h])
+        let wih0 = try tensor(p + "dec_rnn.lstm.weight_ih_l0", [g, h])
         whh0 = try tensor(p + "dec_rnn.lstm.weight_hh_l0", [g, h])
         let bih0 = try tensor(p + "dec_rnn.lstm.bias_ih_l0", [g]), bhh0 = try tensor(p + "dec_rnn.lstm.bias_hh_l0", [g])
         let wih1 = try tensor(p + "dec_rnn.lstm.weight_ih_l1", [g, h])
         let whh1 = try tensor(p + "dec_rnn.lstm.weight_hh_l1", [g, h])
         let bih1 = try tensor(p + "dec_rnn.lstm.bias_ih_l1", [g]), bhh1 = try tensor(p + "dec_rnn.lstm.bias_hh_l1", [g])
-        bias0 = zip(bih0, bhh0).map { $0 + $1 }
-        bias1 = zip(bih1, bhh1).map { $0 + $1 }
-        var cat = [Float](repeating: 0, count: g * 2 * h)  // [W_ih1 | W_hh1], [2560, 1280]
-        for r in 0..<g {
-            for c in 0..<h { cat[r * 2 * h + c] = wih1[r * h + c]; cat[r * 2 * h + h + c] = whh1[r * h + c] }
+        // The blank embedding row is the start symbol, and must be zero.
+        guard embed[(v - 1) * h..<v * h].allSatisfy({ $0 == 0 }) else {
+            throw .invalidModelFile
         }
-        w1cat = cat
+
+        let bias0 = Self.addVectors(bih0, bhh0)
+        bias1 = Self.addVectors(bih1, bhh1)
+
+        // Precompute table0 [1025, 2560] = embed [1025, 640] × wih0ᵀ [640, 2560] + bias0, then release embed/wih0/bias0.
+        table0 = Array<Float>(unsafeUninitializedCapacity: v * g) { buffer, initializedCount in
+            embed.withUnsafeBufferPointer { ep in
+                wih0.withUnsafeBufferPointer { wp in
+                    bias0.withUnsafeBufferPointer { bp in
+                        guard let dst = buffer.baseAddress, let eb = ep.baseAddress,
+                              let wb = wp.baseAddress, let bb = bp.baseAddress else {
+                            preconditionFailure("Non-empty weight buffer has no base")
+                        }
+                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                                    Int32(v), Int32(g), Int32(h),
+                                    1.0, eb, Int32(h),
+                                    wb, Int32(h),
+                                    0.0, dst, Int32(g))
+                        for row in 0..<v {
+                            vDSP_vadd(dst + row * g, 1, bb, 1, dst + row * g, 1, vDSP_Length(g))
+                        }
+                    }
+                }
+            }
+            initializedCount = v * g
+        }
+
+        let rowBytes = h * MemoryLayout<Float>.size
+        w1cat = Array<Float>(unsafeUninitializedCapacity: g * 2 * h) { buffer, initializedCount in
+            wih1.withUnsafeBufferPointer { ih in
+                whh1.withUnsafeBufferPointer { hh in
+                    guard let dst = buffer.baseAddress, let ihBase = ih.baseAddress,
+                          let hhBase = hh.baseAddress else {
+                        preconditionFailure("Non-empty LSTM weight buffer has no base")
+                    }
+                    for r in 0..<g {
+                        memcpy(dst + r * 2 * h, ihBase + r * h, rowBytes)
+                        memcpy(dst + r * 2 * h + h, hhBase + r * h, rowBytes)
+                    }
+                }
+            }
+            initializedCount = g * 2 * h
+        }
+
         encW = try tensor("joint.enc.weight", [h, Self.dModel]); encB = try tensor("joint.enc.bias", [h])
-        encWT = Self.transpose(encW, rows: h, columns: Self.dModel)
         predW = try tensor("joint.pred.weight", [h, h]); predB = try tensor("joint.pred.bias", [h])
         outW = try tensor("joint.joint_net.2.weight", [Self.outputs, h])
         outB = try tensor("joint.joint_net.2.bias", [Self.outputs])
-        // The blank embedding row is the start symbol, and must be zero.
-        guard embed[(Self.vocabPlusBlank - 1) * h..<Self.vocabPlusBlank * h].allSatisfy({ $0 == 0 }) else {
-            throw .invalidModelFile
+    }
+
+    private static func addVectors(_ a: [Float], _ b: [Float]) -> [Float] {
+        precondition(a.count == b.count)
+        guard !a.isEmpty else { return [] }
+        return Array<Float>(unsafeUninitializedCapacity: a.count) { buffer, initializedCount in
+            guard let dst = buffer.baseAddress else { preconditionFailure("Non-empty bias buffer has no base") }
+            vDSP_vadd(a, 1, b, 1, dst, 1, vDSP_Length(a.count))
+            initializedCount = a.count
         }
     }
-
-    /// `matrix` [rows, columns] as [columns, rows].
-    static func transpose(_ matrix: [Float], rows: Int, columns: Int) -> [Float] {
-        var result = [Float](repeating: 0, count: matrix.count)
-        vDSP_mtrans(matrix, 1, &result, 1, vDSP_Length(columns), vDSP_Length(rows))
-        return result
-    }
-}
-
-/// C [m, n] = A [m, p] × B [p, n], all row-major and contiguous.
-@inline(__always)
-func multiply(_ a: UnsafePointer<Float>, _ b: UnsafePointer<Float>, into c: UnsafeMutablePointer<Float>,
-              m: Int, n: Int, p: Int) {
-    vDSP_mmul(a, 1, b, 1, c, 1, vDSP_Length(m), vDSP_Length(n), vDSP_Length(p))
 }
 
 /// The decoder's math: the 2-layer LSTM step (PyTorch gate order i, f, g, o), the prediction projection and the
@@ -237,41 +385,37 @@ func multiply(_ a: UnsafePointer<Float>, _ b: UnsafePointer<Float>, into c: Unsa
 final class NativeMath {
     let w: NativeWeights
     let h = NativeWeights.hidden
-    /// Layer-0 input contribution per token: embed[token] W_ih0ᵀ + b_ih0 + b_hh0, [1025, 2560] (one sgemm at load).
-    let table0: [Float]
     var gates = [Float](repeating: 0, count: 2560)
-    var xcat = [Float](repeating: 0, count: 1280)
-    /// A matrix-vector product before it is added in.
-    var product = [Float](repeating: 0, count: 2560)
-    /// Encoder frames copied time-major and contiguous when Core ML lays them out otherwise.
+    /// Encoder frames copied time-major and contiguous only when Core ML lays them out with non-unit strides in both axes.
     private var frameScratch: [Float] = []
 
     init(_ w: NativeWeights) {
         self.w = w
-        let g = 4 * NativeWeights.hidden, v = NativeWeights.vocabPlusBlank, h = NativeWeights.hidden
-        var t = [Float](repeating: 0, count: v * g)
-        let wih0T = NativeWeights.transpose(w.wih0, rows: g, columns: h)
-        multiply(w.embed, wih0T, into: &t, m: v, n: g, p: h)
-        for row in 0..<v {
-            t.withUnsafeMutableBufferPointer { table in
-                guard let base = table.baseAddress else { return }
-                vDSP_vadd(base + row * g, 1, w.bias0, 1, base + row * g, 1, vDSP_Length(g))
-            }
-        }
-        table0 = t
     }
-
-    @inline(__always) static func sigmoid(_ x: Float) -> Float { 1 / (1 + exp(-x)) }
 
     /// One LSTM cell update in place: h, c [640] with gates [2560] (already holding the input and bias part).
     func cell(_ gates: UnsafeMutablePointer<Float>, h hidden: UnsafeMutablePointer<Float>, c: UnsafeMutablePointer<Float>) {
-        for k in 0..<h {
-            let i = Self.sigmoid(gates[k]), f = Self.sigmoid(gates[h + k])
-            let g = tanh(gates[2 * h + k]), o = Self.sigmoid(gates[3 * h + k])
-            let cn = f * c[k] + i * g
-            c[k] = cn
-            hidden[k] = o * tanh(cn)
-        }
+        var nh = Int32(h)
+        var n2h = Int32(2 * h)
+        var one: Float = 1
+        // i and f gates: sigmoid(x) = 1 / (1 + exp(-x)) over gates[0..<2*h].
+        vDSP_vneg(gates, 1, gates, 1, vDSP_Length(2 * h))
+        vvexpf(gates, gates, &n2h)
+        vDSP_vsadd(gates, 1, &one, gates, 1, vDSP_Length(2 * h))
+        vDSP_svdiv(&one, gates, 1, gates, 1, vDSP_Length(2 * h))
+        // g gate: tanh over gates[2*h..<3*h].
+        vvtanhf(gates + 2 * h, gates + 2 * h, &nh)
+        // o gate: sigmoid over gates[3*h..<4*h].
+        vDSP_vneg(gates + 3 * h, 1, gates + 3 * h, 1, vDSP_Length(h))
+        vvexpf(gates + 3 * h, gates + 3 * h, &nh)
+        vDSP_vsadd(gates + 3 * h, 1, &one, gates + 3 * h, 1, vDSP_Length(h))
+        vDSP_svdiv(&one, gates + 3 * h, 1, gates + 3 * h, 1, vDSP_Length(h))
+        // c = f * c + i * g.
+        vDSP_vmul(gates + h, 1, c, 1, c, 1, vDSP_Length(h))
+        vDSP_vma(gates, 1, gates + 2 * h, 1, c, 1, c, 1, vDSP_Length(h))
+        // h = o * tanh(c).
+        vvtanhf(hidden, c, &nh)
+        vDSP_vmul(gates + 3 * h, 1, hidden, 1, hidden, 1, vDSP_Length(h))
     }
 
     /// The prediction network on `token` from state (h, c) [2, 640] each, updated in place; writes the projected
@@ -279,60 +423,71 @@ final class NativeMath {
     func predict(_ token: Int, h hidden: UnsafeMutablePointer<Float>, c: UnsafeMutablePointer<Float>,
                  g output: UnsafeMutablePointer<Float>) {
         let g = 4 * h
+        let gateBytes = g * MemoryLayout<Float>.size
         gates.withUnsafeMutableBufferPointer { gp in
-            product.withUnsafeMutableBufferPointer { pp in
-                guard let gates = gp.baseAddress, let product = pp.baseAddress else { return }
-                // Layer 0: gates = table0[token] + W_hh0 h0.
-                multiply(w.whh0, hidden, into: product, m: g, n: 1, p: h)
-                table0.withUnsafeBufferPointer { table in
-                    if let base = table.baseAddress { vDSP_vadd(base + token * g, 1, product, 1, gates, 1, vDSP_Length(g)) }
-                }
-                cell(gates, h: hidden, c: c)
-                // Layer 1: gates = [W_ih1 | W_hh1] [h0'; h1] + b_ih1 + b_hh1.
-                xcat.withUnsafeMutableBufferPointer { xp in
-                    guard let x = xp.baseAddress else { return }
-                    x.update(from: hidden, count: h)
-                    (x + h).update(from: hidden + h, count: h)
-                    multiply(w.w1cat, x, into: product, m: g, n: 1, p: 2 * h)
-                }
-                vDSP_vadd(w.bias1, 1, product, 1, gates, 1, vDSP_Length(g))
-                cell(gates, h: hidden + h, c: c + h)
-                // g = W_pred h_top + b_pred.
-                multiply(w.predW, hidden + h, into: product, m: h, n: 1, p: h)
-                vDSP_vadd(w.predB, 1, product, 1, output, 1, vDSP_Length(h))
+            guard let gates = gp.baseAddress else { return }
+            // Layer 0: gates = table0[token] + W_hh0 h0.
+            w.table0.withUnsafeBufferPointer { table in
+                if let base = table.baseAddress { memcpy(gates, base + token * g, gateBytes) }
             }
+            cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(g), Int32(h),
+                        1.0, w.whh0, Int32(h), hidden, 1, 1.0, gates, 1)
+            cell(gates, h: hidden, c: c)
+            // Layer 1: hidden[0..<2*h] is already [h0'; h1], so gates = [W_ih1 | W_hh1] hidden + bias1.
+            w.bias1.withUnsafeBufferPointer { b1 in
+                if let base = b1.baseAddress { memcpy(gates, base, gateBytes) }
+            }
+            cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(g), Int32(2 * h),
+                        1.0, w.w1cat, Int32(2 * h), hidden, 1, 1.0, gates, 1)
+            cell(gates, h: hidden + h, c: c + h)
+            // g = W_pred h_top + b_pred.
+            w.predB.withUnsafeBufferPointer { pb in
+                if let base = pb.baseAddress { memcpy(output, base, h * MemoryLayout<Float>.size) }
+            }
+            cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(h), Int32(h),
+                        1.0, w.predW, Int32(h), hidden + h, 1, 1.0, output, 1)
         }
     }
 
     /// The encoder-side joint projection of frames 0..<length: f [length, 640] = E W_encᵀ + b_enc (one sgemm).
     func project(_ frames: EncoderFrames, length: Int, into f: UnsafeMutablePointer<Float>) {
+        guard length > 0 else { return }
         let d = NativeWeights.dModel
-        let contiguous = frames.hiddenStride == 1 && frames.timeStride == d
-        if !contiguous {
-            frameScratch = [Float](repeating: 0, count: length * d)
+        if frames.hiddenStride == 1 && frames.timeStride >= d {
+            // Row-major [T, 1024] (possibly padded between frames).
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                        Int32(length), Int32(h), Int32(d),
+                        1.0, frames.base, Int32(frames.timeStride),
+                        w.encW, Int32(d),
+                        0.0, f, Int32(h))
+        } else if frames.timeStride == 1 && frames.hiddenStride >= length {
+            // Channel-first [1024, T] (Core ML's default layout): pass directly with CblasTrans.
+            cblas_sgemm(CblasRowMajor, CblasTrans, CblasTrans,
+                        Int32(length), Int32(h), Int32(d),
+                        1.0, frames.base, Int32(frames.hiddenStride),
+                        w.encW, Int32(d),
+                        0.0, f, Int32(h))
+        } else {
+            let needed = length * d
+            if frameScratch.count < needed { frameScratch = [Float](repeating: 0, count: needed) }
             frameScratch.withUnsafeMutableBufferPointer { scratch in
                 guard let base = scratch.baseAddress else { return }
                 for t in 0..<length {
-                    gather(frames.base + t * frames.timeStride, stride: frames.hiddenStride, into: base + t * d,
-                                  count: d)
+                    let src = frames.base + t * frames.timeStride
+                    let dst = base + t * d
+                    for k in 0..<d { dst[k] = src[k * frames.hiddenStride] }
                 }
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            Int32(length), Int32(h), Int32(d),
+                            1.0, base, Int32(d),
+                            w.encW, Int32(d),
+                            0.0, f, Int32(h))
             }
         }
-        let multiplyFrames = { (e: UnsafePointer<Float>) in multiply(e, self.w.encWT, into: f, m: length, n: self.h, p: d) }
-        if contiguous {
-            multiplyFrames(frames.base)
-        } else {
-            frameScratch.withUnsafeBufferPointer { scratch in
-                if let base = scratch.baseAddress { multiplyFrames(base) }
-            }
+        w.encB.withUnsafeBufferPointer { eb in
+            guard let bias = eb.baseAddress else { return }
+            for t in 0..<length { vDSP_vadd(f + t * h, 1, bias, 1, f + t * h, 1, vDSP_Length(h)) }
         }
-        for t in 0..<length { vDSP_vadd(f + t * h, 1, w.encB, 1, f + t * h, 1, vDSP_Length(h)) }
-    }
-
-    /// Copies `count` floats `stride` apart into consecutive memory.
-    private func gather(_ source: UnsafePointer<Float>, stride: Int, into destination: UnsafeMutablePointer<Float>,
-                               count: Int) {
-        for k in 0..<count { destination[k] = source[k * stride] }
     }
 
     /// Joint logits [1030] = W_out relu(f_t + g) + b_out; returns (argmax token over 1025, argmax duration bin).
@@ -341,8 +496,11 @@ final class NativeMath {
         vDSP_vadd(f, 1, g, 1, z, 1, vDSP_Length(h))
         var zero: Float = 0
         vDSP_vthr(z, 1, &zero, z, 1, vDSP_Length(h))
-        multiply(w.outW, z, into: logits, m: NativeWeights.outputs, n: 1, p: h)
-        vDSP_vadd(w.outB, 1, logits, 1, logits, 1, vDSP_Length(NativeWeights.outputs))
+        w.outB.withUnsafeBufferPointer { ob in
+            if let base = ob.baseAddress { memcpy(logits, base, NativeWeights.outputs * MemoryLayout<Float>.size) }
+        }
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(NativeWeights.outputs), Int32(h),
+                    1.0, w.outW, Int32(h), z, 1, 1.0, logits, 1)
         return (argmax(logits, 1025), argmax(logits + 1025, 5))
     }
 
@@ -362,6 +520,14 @@ struct EncoderFrames {
     let base: UnsafeMutablePointer<Float>
     /// Keeps the memory `base` points into alive.
     let owner: AnyObject
+
+    init(count: Int, hiddenStride: Int, timeStride: Int, base: UnsafeMutablePointer<Float>, owner: AnyObject) {
+        self.count = count
+        self.hiddenStride = hiddenStride
+        self.timeStride = timeStride
+        self.base = base
+        self.owner = owner
+    }
 
     init(_ output: MLMultiArray, validLength: Int) throws(TranscriptionError) {
         let shape = output.shape.map(\.intValue), strides = output.strides.map(\.intValue)
