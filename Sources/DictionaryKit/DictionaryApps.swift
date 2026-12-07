@@ -43,10 +43,18 @@ public struct DictionaryAppScopes: Equatable, Sendable {
     public private(set) var apps: [DictionaryApp] = []
     /// By identity key; never an empty set.
     private(set) var limits: [DictionaryKey: Set<String>] = [:]
+    private var knownAppIDs: Set<String> = []
 
     public init() {}
 
-    public func app(id: String) -> DictionaryApp? { apps.first { $0.id == id } }
+    public static func == (lhs: DictionaryAppScopes, rhs: DictionaryAppScopes) -> Bool {
+        lhs.apps == rhs.apps && lhs.limits == rhs.limits
+    }
+
+    public func app(id: String) -> DictionaryApp? {
+        guard knownAppIDs.contains(id) else { return nil }
+        return apps.first { $0.id == id }
+    }
 
     /// The bundle identifiers `key` is limited to; empty when it applies everywhere.
     public func apps(for key: DictionaryKey) -> Set<String> { limits[key] ?? [] }
@@ -56,18 +64,19 @@ public struct DictionaryAppScopes: Equatable, Sendable {
 
     /// Adds an app, or updates the name of a known one in place.
     mutating func register(_ app: DictionaryApp) -> DictionaryChangeError? {
-        if let index = apps.firstIndex(where: { $0.id == app.id }) {
+        if knownAppIDs.contains(app.id), let index = apps.firstIndex(where: { $0.id == app.id }) {
             apps[index] = app
             return nil
         }
         guard apps.count < Self.appCapacity else { return .appsFull }
         apps.append(app)
+        knownAppIDs.insert(app.id)
         return nil
     }
 
     /// No apps: everywhere.
     mutating func setApps(_ ids: Set<String>, for key: DictionaryKey) -> DictionaryChangeError? {
-        guard ids.allSatisfy({ app(id: $0) != nil }) else { return .unknownApp }
+        guard ids.allSatisfy({ knownAppIDs.contains($0) }) else { return .unknownApp }
         limits[key] = ids.isEmpty ? nil : ids
         return nil
     }
@@ -75,7 +84,7 @@ public struct DictionaryAppScopes: Equatable, Sendable {
     /// Forgets the app. Returns the words whose only app it was, which the caller removes: they must never become
     /// global. nil if it was not known.
     mutating func removeApp(id: String) -> [DictionaryKey]? {
-        guard let index = apps.firstIndex(where: { $0.id == id }) else { return nil }
+        guard knownAppIDs.remove(id) != nil, let index = apps.firstIndex(where: { $0.id == id }) else { return nil }
         apps.remove(at: index)
         var orphaned: [DictionaryKey] = []
         for (key, ids) in limits where ids.contains(id) {
@@ -103,16 +112,27 @@ public struct ScopedDictionary: Equatable, Sendable {
     /// Whether the entry `key` is boosted in a dictation into `appID` (nil: no app).
     public func applies(_ key: DictionaryKey, in appID: String?) -> Bool {
         guard dictionary.contains(key) else { return false }
-        let ids = scopes.apps(for: key)
-        return ids.isEmpty || appID.map(ids.contains) == true
+        guard let ids = scopes.limits[key] else { return true }
+        return appID.map(ids.contains) == true
     }
 
     /// The entries a dictation into `appID` decodes with, in entry order. The app is kept only if it has limited
     /// words, so other apps share the global graph (DESIGN §3.6).
     public func decodingWords(for appID: String?) -> (entries: [DictionaryEntry], appID: String?) {
-        let entries = dictionary.entries.filter { applies($0.key, in: appID) }
-        guard let appID, scopes.wordCount(in: appID) > 0 else { return (entries, nil) }
-        return (entries, appID)
+        var entries: [DictionaryEntry] = []
+        entries.reserveCapacity(dictionary.entries.count)
+        var hasAppLimit = false
+        for entry in dictionary.entries {
+            if let ids = scopes.limits[entry.key] {
+                if let appID, ids.contains(appID) {
+                    hasAppLimit = true
+                    entries.append(entry)
+                }
+            } else {
+                entries.append(entry)
+            }
+        }
+        return (entries, hasAppLimit ? appID : nil)
     }
 }
 
@@ -160,7 +180,7 @@ struct ScopedDictionaryEditor: Sendable {
         var base = current
         if let app, let error = base.scopes.register(app) { return .failure(error) }
         let key = DictionaryKey(DictionaryValidation.normalize(word))
-        let existing = base.dictionary.entries.first { $0.key == key }
+        let existing = base.dictionary.entry(for: key)
         let saved = saving(text: existing?.text ?? word, strength: max(existing?.strength ?? strength, strength),
                            apps: [], replacing: existing?.key, in: base)
         guard case .success(var updated) = saved else { return saved }

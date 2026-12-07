@@ -130,6 +130,30 @@ struct EntryTests {
         }
         #expect({ ignore.addIgnore(DictionaryKey("one more")) }() == .full, "Ignore capacity is 1000")
         #expect({ ignore.removeIgnore(DictionaryKey("ELDAR")) }(), "Unignore by key")
+
+        // Cached key stays synced on text mutation; index stays synced across middle/head/tail removals and re-inserts.
+        var mutable = entry("NixOS")
+        #expect(mutable.key == DictionaryKey("nixos"))
+        mutable.text = "KubeCtl"
+        #expect(mutable.key == DictionaryKey("kubectl"))
+
+        var indexed = CustomDictionary()
+        for name in ["Alpha", "Bravo", "Charlie", "Delta"] {
+            #expect({ indexed.upsert(entry(name)) }() == nil)
+        }
+        #expect({ indexed.remove(DictionaryKey("bravo")) }())
+        #expect(indexed.entries.map(\.text) == ["Alpha", "Charlie", "Delta"])
+        #expect(!indexed.contains(DictionaryKey("bravo")))
+        #expect(indexed.contains(DictionaryKey("charlie")) && indexed.contains(DictionaryKey("delta")))
+        #expect({ indexed.upsert(entry("DELTA", 4)) }() == nil)
+        #expect(indexed.entries.map(\.text) == ["Alpha", "Charlie", "DELTA"])
+        #expect(indexed.entries[2].strength == 4)
+        #expect({ indexed.remove(DictionaryKey("alpha")) }())
+        #expect({ indexed.remove(DictionaryKey("delta")) }())
+        #expect(indexed.entries.map(\.text) == ["Charlie"])
+        #expect({ indexed.upsert(entry("Bravo", 2)) }() == nil)
+        #expect(indexed.entries.map(\.text) == ["Charlie", "Bravo"])
+        #expect(indexed == CustomDictionary(entries: [entry("Charlie"), entry("Bravo", 2)], ignore: []))
     }
 
     /// Pin P6: keys are checked on load and before saving, with limits of their own.

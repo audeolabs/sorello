@@ -67,6 +67,71 @@ struct GraphTests {
         decisionLogits([1: 1, 2: 1]).withUnsafeBufferPointer { buffer in
             guard let base = buffer.baseAddress else { return }
             #expect(empty.biasedArgmax(state: BiasGraph.root, logits: base) == 1)
+            #expect(empty.biasedArgmax(state: BiasGraph.root, logits: base, unbiasedBest: 1) == 1)
+        }
+
+        // Sparse biasedArgmax with precomputed unbiasedBest must match brute-force f64(logit) + f64(bonus) across
+        // failure chains, overlapping bonuses, and exact tie-breaking (first maximum wins).
+        let complex = try BiasGraph(phrases: [
+            ([1, 2, 3], 1.0), ([2, 3, 4], 2.0), ([3, 4], 0.5), ([2], 1.41), ([10, 20, 30], 4.0), ([20, 30], 2.83),
+        ], tokens: 1024)
+        func referenceArgmax(_ graph: BiasGraph, state: Int, logits: [Float]) -> Int {
+            var best = 0
+            var bestValue = Double(logits[0]) + Double(graph.step(state, 0).bonus)
+            for token in 1...graph.tokens {
+                let value = Double(logits[token]) + Double(graph.step(state, token).bonus)
+                if value > bestValue { best = token; bestValue = value }
+            }
+            return best
+        }
+        func unbiased(_ logits: [Float]) -> Int {
+            var best = 0
+            for token in 1..<logits.count where logits[token] > logits[best] { best = token }
+            return best
+        }
+        let states = [
+            BiasGraph.root,
+            complex.step(BiasGraph.root, 1).state,
+            complex.step(complex.step(BiasGraph.root, 1).state, 2).state,
+            complex.step(complex.step(complex.step(BiasGraph.root, 1).state, 2).state, 3).state,
+            complex.step(complex.step(BiasGraph.root, 10).state, 20).state,
+        ]
+        // Exact tie cases: boosted token before and after unbiasedBest, and unbiasedBest itself boosted.
+        let bonusFor2 = complex.step(BiasGraph.root, 2).bonus
+        let tieCases: [[Int: Float]] = [
+            [5: 10, 2: 10 - bonusFor2],       // boosted index 2 ties unbiased 5 -> 2 wins
+            [0: 10, 2: 10 - bonusFor2],       // boosted index 2 ties unbiased 0 -> 0 wins
+            [2: 10, 1: 10],                   // unbiased 1 ties boosted 2 -> 2 wins via bonus
+            [1024: 10, 2: 10 - bonusFor2],    // boosted index 2 ties blank 1024 -> 2 wins
+        ]
+        for map in tieCases {
+            let values = decisionLogits(map)
+            let u = unbiased(values)
+            values.withUnsafeBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { return }
+                for state in states {
+                    let expected = referenceArgmax(complex, state: state, logits: values)
+                    #expect(complex.biasedArgmax(state: state, logits: base) == expected)
+                    #expect(complex.biasedArgmax(state: state, logits: base, unbiasedBest: u) == expected)
+                }
+            }
+        }
+        // Deterministic pseudo-random sweep over all states.
+        var rng: UInt64 = 0xCAFE_BABE_1234_5678
+        for _ in 0..<25 {
+            var values = [Float](repeating: 0, count: 1025)
+            for i in 0..<1025 {
+                rng = rng &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                values[i] = Float(Int(rng >> 42) % 400 - 200) / 10
+            }
+            let u = unbiased(values)
+            values.withUnsafeBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { return }
+                for state in states {
+                    let expected = referenceArgmax(complex, state: state, logits: values)
+                    #expect(complex.biasedArgmax(state: state, logits: base, unbiasedBest: u) == expected)
+                }
+            }
         }
     }
 
@@ -82,6 +147,29 @@ struct GraphTests {
         let graph = BiasGraph.build(entries: [entry("Kube")], encoder: lowerOnly)
         #expect(graph != nil, "The folded variant still encodes")
         #expect(graph.map { bonus($0, path: [1, 2, 3, 4], token: 5) > 0 } == true, "Folded variant is boosted")
+
+        // Pre-encoded base phrases + encodedSurfaces produce the exact same bonuses as BiasGraph.build(entries:),
+        // even when candidate phrases share tokens with base entries at different strengths.
+        let baseEntries = [entry("Kubernetes", 1.41), entry("New York", 2.0)]
+        let candidate = entry("New York City", 4.0)
+        let direct = BiasGraph.build(entries: baseEntries + [candidate], encoder: testEncoder)
+        let basePhrases = BiasGraph.phrases(entries: baseEntries, encoder: testEncoder)
+        let candidatePhrases = BiasGraph.encodedSurfaces(of: candidate.text, encoder: testEncoder)
+            .map { (tokens: $0, strength: candidate.strength) }
+        let combined = BiasGraph.build(phrases: basePhrases + candidatePhrases)
+        #expect(direct != nil && combined != nil)
+        if let direct, let combined {
+            for probe in ["Kubernetes", "New York", "New York City", "new york city"] {
+                let tokens = testEncoder.encode(probe)
+                var s1 = BiasGraph.root, s2 = BiasGraph.root
+                for token in tokens {
+                    let r1 = direct.step(s1, token)
+                    let r2 = combined.step(s2, token)
+                    #expect(r1.bonus.bitPattern == r2.bonus.bitPattern, "Bit-exact bonus for \(probe)")
+                    s1 = r1.state; s2 = r2.state
+                }
+            }
+        }
     }
 
     @Test func casingHandCases() {

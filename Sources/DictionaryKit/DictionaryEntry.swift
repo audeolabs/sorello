@@ -5,17 +5,19 @@ import Foundation
 /// A word or phrase the recognizer is biased towards, and how strongly (DESIGN §1.1). Entries are made by
 /// validation, so `text` is always stored normalized.
 public struct DictionaryEntry: Equatable, Sendable {
-    public var text: String
+    public var text: String {
+        didSet { key = DictionaryKey(text) }
+    }
     /// A multiplier between 0.25 and 8; 1 is the default.
     public var strength: Float
+    /// The entry's identity: two entries with the same key are the same entry.
+    public private(set) var key: DictionaryKey
 
     public init(text: String, strength: Float) {
         self.text = text
         self.strength = strength
+        self.key = DictionaryKey(text)
     }
-
-    /// The entry's identity: two entries with the same key are the same entry.
-    public var key: DictionaryKey { DictionaryKey(text) }
 
     // Scalar equality: canonically equivalent spellings are different entries.
     public static func == (lhs: DictionaryEntry, rhs: DictionaryEntry) -> Bool {
@@ -109,6 +111,9 @@ public struct CustomDictionary: Equatable, Sendable {
     /// Keys never offered as suggestions, in the order they were ignored.
     public private(set) var ignore: [DictionaryKey] = []
 
+    private var entryIndices: [DictionaryKey: Int] = [:]
+    private var ignoredKeys: Set<DictionaryKey> = []
+
     public init() {}
 
     /// The dictionary that holds exactly `entries` and `ignore`, in that order, as a store rebuilds it from what it
@@ -116,6 +121,14 @@ public struct CustomDictionary: Equatable, Sendable {
     /// valid (pin P6), or more than the dictionary holds. Entries are taken as they are given, so a store validates
     /// each one first (`DictionaryValidation.validate`), as it validates a new one.
     public init?(entries: [DictionaryEntry], ignore: [DictionaryKey]) {
+        guard entries.count <= DictionaryValidation.capacity,
+              ignore.count <= DictionaryValidation.ignoreCapacity else {
+            return nil
+        }
+        self.entries.reserveCapacity(entries.count)
+        entryIndices.reserveCapacity(entries.count)
+        self.ignore.reserveCapacity(ignore.count)
+        ignoredKeys.reserveCapacity(ignore.count)
         for entry in entries {
             guard !contains(entry.key), upsert(entry) == nil else { return nil }
         }
@@ -124,42 +137,55 @@ public struct CustomDictionary: Equatable, Sendable {
         }
     }
 
-    public func contains(_ key: DictionaryKey) -> Bool { entries.contains { $0.key == key } }
+    public static func == (lhs: CustomDictionary, rhs: CustomDictionary) -> Bool {
+        lhs.entries == rhs.entries && lhs.ignore == rhs.ignore
+    }
 
-    public func isIgnored(_ key: DictionaryKey) -> Bool { ignore.contains(key) }
+    public func contains(_ key: DictionaryKey) -> Bool { entryIndices[key] != nil }
+
+    func entry(for key: DictionaryKey) -> DictionaryEntry? { entryIndices[key].map { entries[$0] } }
+
+    public func isIgnored(_ key: DictionaryKey) -> Bool { ignoredKeys.contains(key) }
 
     /// Adds, or replaces the entry with the same identity key.
     mutating func upsert(_ entry: DictionaryEntry) -> DictionaryMutationError? {
         let key = entry.key
         guard key.isValid else { return .invalidKey }
-        if let index = entries.firstIndex(where: { $0.key == key }) {
+        if let index = entryIndices[key] {
             entries[index] = entry
             return nil
         }
         guard entries.count < DictionaryValidation.capacity else { return .full }
+        entryIndices[key] = entries.count
         entries.append(entry)
         return nil
     }
 
     @discardableResult
     mutating func remove(_ key: DictionaryKey) -> Bool {
-        guard let index = entries.firstIndex(where: { $0.key == key }) else { return false }
+        guard let index = entryIndices.removeValue(forKey: key) else { return false }
         entries.remove(at: index)
+        for i in index..<entries.count {
+            entryIndices[entries[i].key] = i
+        }
         return true
     }
 
     mutating func addIgnore(_ key: DictionaryKey) -> DictionaryMutationError? {
         guard key.isValid else { return .invalidKey }
-        guard !ignore.contains(key) else { return nil }
+        guard !ignoredKeys.contains(key) else { return nil }
         guard ignore.count < DictionaryValidation.ignoreCapacity else { return .full }
+        ignoredKeys.insert(key)
         ignore.append(key)
         return nil
     }
 
     @discardableResult
     mutating func removeIgnore(_ key: DictionaryKey) -> Bool {
-        guard let index = ignore.firstIndex(of: key) else { return false }
-        ignore.remove(at: index)
+        guard ignoredKeys.remove(key) != nil else { return false }
+        if let index = ignore.firstIndex(of: key) {
+            ignore.remove(at: index)
+        }
         return true
     }
 }
