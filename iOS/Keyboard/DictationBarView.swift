@@ -64,8 +64,8 @@ final class BarControlFrames {
     /// The control `id`'s frame now, without any it left.
     func frame(of id: String) -> KeyRect? { regions.frame(of: id) }
 
-    func set(_ id: String, _ rect: KeyRect?) {
-        regions.set(id, rect, now: CACurrentMediaTime())
+    func set(_ id: String, _ rect: KeyRect?, owner: BarControlRegions.Owner = .default) {
+        regions.set(id, rect, owner: owner, now: CACurrentMediaTime())
     }
 
     /// The recording ended (Stop was tapped, or the host ended it): the island's former area takes no tap for a
@@ -79,18 +79,52 @@ final class BarControlFrames {
     var acceptsCancel: Bool { regions.acceptsCancel(now: CACurrentMediaTime()) }
 }
 
+/// Reports a bar control's tap area while it is on screen: tracks geometry changes, restores the last measured frame
+/// when the same view instance reappears at the same geometry (after the keyboard hides and returns), and owns its
+/// registration so an outgoing view finishing a transition never clears an incoming view's frame.
+private struct BarControlModifier: ViewModifier {
+    let id: String
+    let controls: BarControlFrames
+    let area: @Sendable (KeyRect) -> KeyRect
+    @State private var owner = BarControlRegions.Owner()
+    @State private var lastRect: KeyRect?
+    @State private var disappeared = false
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: KeyRect.self) { proxy in
+                let frame = proxy.frame(in: .named(BarControlFrames.space))
+                guard frame.width > 0, frame.height > 0 else {
+                    return KeyRect(x: 0, y: 0, width: 0, height: 0)
+                }
+                return area(KeyRect(x: Double(frame.minX), y: Double(frame.minY),
+                                    width: Double(frame.width), height: Double(frame.height)))
+            } action: { rect in
+                let valid = rect.width > 0 && rect.height > 0 ? rect : nil
+                lastRect = valid
+                if !disappeared {
+                    controls.set(id, valid, owner: owner)
+                }
+            }
+            .onAppear {
+                disappeared = false
+                if let rect = lastRect {
+                    controls.set(id, rect, owner: owner)
+                }
+            }
+            .onDisappear {
+                disappeared = true
+                controls.set(id, nil, owner: owner)
+            }
+    }
+}
+
 private extension View {
     /// Reports this control's tap area in the bar to `controls` while it is shown: its frame, or `area` of it for
     /// a control whose tap area differs from its look.
     func barControl(_ id: String, in controls: BarControlFrames,
                     area: @escaping @Sendable (KeyRect) -> KeyRect = { $0 }) -> some View {
-        onGeometryChange(for: KeyRect.self) {
-            let frame = $0.frame(in: .named(BarControlFrames.space))
-            return area(KeyRect(x: Double(frame.minX), y: Double(frame.minY), width: Double(frame.width), height: Double(frame.height)))
-        } action: {
-            controls.set(id, $0)
-        }
-            .onDisappear { controls.set(id, nil) }
+        modifier(BarControlModifier(id: id, controls: controls, area: area))
     }
 }
 

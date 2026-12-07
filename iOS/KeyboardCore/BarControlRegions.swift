@@ -10,13 +10,35 @@ struct BarControlRegions: Equatable, Sendable {
     /// Longer than the bar's animations: its chips over 0.2 s, the Start capsule with a spring.
     static let linger: TimeInterval = 0.6
 
+    /// Identifies one view instance reporting a control's frame, so an outgoing view's late disappearance during a
+    /// transition never clears the incoming view's frame.
+    struct Owner: Hashable, Sendable {
+        var rawValue: UUID
+
+        init(_ rawValue: UUID = UUID()) { self.rawValue = rawValue }
+
+        static let `default` = Owner(UUID(uuidString: "00000000-0000-0000-0000-000000000000")!)
+    }
+
+    private struct Entry: Equatable, Sendable {
+        var owner: Owner
+        var rect: KeyRect
+    }
+
+    private struct LeftKey: Hashable, Sendable {
+        var id: String
+        var owner: Owner
+    }
+
     private struct Left: Equatable, Sendable {
         var rect: KeyRect
         var until: TimeInterval
     }
 
-    private var current: [String: KeyRect] = [:]
-    private var left: [String: Left] = [:]
+    /// Active instances per control id, in registration order; the newest instance defines `frame(of:)`.
+    private var active: [String: [Entry]] = [:]
+    /// Last departed frame per control instance, kept for `linger` seconds and pruned as newer departures arrive.
+    private var left: [LeftKey: Left] = [:]
     /// How long after a recording ends Stop's former area takes no tap and Cancel ignores taps: a double tap's second
     /// tap, or one the user thinks did not register, and longer than Cancel's slide beside the wait's pill.
     static let stopGuard: TimeInterval = 0.45
@@ -25,11 +47,42 @@ struct BarControlRegions: Equatable, Sendable {
     /// When the guard after the last recording's end ends.
     private var guardUntil = -TimeInterval.infinity
 
-    /// The control `id` is now at `rect`, or gone (nil).
-    mutating func set(_ id: String, _ rect: KeyRect?, now: TimeInterval) {
-        guard current[id] != rect else { return }
-        if let old = current[id] { left[id] = Left(rect: old, until: now + Self.linger) }
-        current[id] = rect
+    /// The control `id`'s instance `owner` is now at `rect`, or gone (nil).
+    mutating func set(_ id: String, _ rect: KeyRect?, owner: Owner = .default, now: TimeInterval) {
+        let key = LeftKey(id: id, owner: owner)
+        if let rect {
+            var entries = active[id] ?? []
+            if let index = entries.firstIndex(where: { $0.owner == owner }) {
+                let old = entries[index].rect
+                guard old != rect else { return }
+                recordLeft(old, for: key, now: now)
+                entries[index].rect = rect
+                active[id] = entries
+            } else {
+                if left[key]?.rect == rect {
+                    left.removeValue(forKey: key)
+                }
+                entries.append(Entry(owner: owner, rect: rect))
+                active[id] = entries
+            }
+            return
+        }
+        guard var entries = active[id], let index = entries.firstIndex(where: { $0.owner == owner }) else { return }
+        let removed = entries.remove(at: index)
+        if entries.isEmpty {
+            active.removeValue(forKey: id)
+            recordLeft(removed.rect, for: key, now: now)
+        } else {
+            active[id] = entries
+            if entries.last?.rect != removed.rect {
+                recordLeft(removed.rect, for: key, now: now)
+            }
+        }
+    }
+
+    private mutating func recordLeft(_ rect: KeyRect, for key: LeftKey, now: TimeInterval) {
+        left = left.filter { $0.value.until > now }
+        left[key] = Left(rect: rect, until: now + Self.linger)
     }
 
     /// The recording ended: Stop was tapped (called with the tap, before the bar moves), or the host ended it (called
@@ -38,8 +91,10 @@ struct BarControlRegions: Equatable, Sendable {
     /// island's frame) takes no tap, and Cancel ignores taps. Ending again while guarded only adds to the area.
     mutating func captureEnded(now: TimeInterval) {
         guardUntil = now + Self.stopGuard
-        let frames = [current["start"], left["start"].flatMap { $0.until > now ? $0.rect : nil }, stopGuard(now: now)]
-        guarded = frames.compactMap { $0 }.reduce(nil as KeyRect?) { union, frame in
+        let activeStarts = active["start"]?.map(\.rect) ?? []
+        let leftStarts = left.compactMap { $0.key.id == "start" && $0.value.until > now ? $0.value.rect : nil }
+        let frames = activeStarts + leftStarts + (stopGuard(now: now).map { [$0] } ?? [])
+        guarded = frames.reduce(nil as KeyRect?) { union, frame in
             let inset = KeyboardMetrics.startHitInset
             let widened = KeyRect(x: frame.x - inset, y: frame.y, width: frame.width + 2 * inset, height: frame.height)
             guard let union else { return widened }
@@ -58,10 +113,11 @@ struct BarControlRegions: Equatable, Sendable {
     func acceptsCancel(now: TimeInterval) -> Bool { now >= guardUntil }
 
     /// The control `id`'s frame now, without any it left.
-    func frame(of id: String) -> KeyRect? { current[id] }
+    func frame(of id: String) -> KeyRect? { active[id]?.last?.rect }
 
     /// Every control's frame now, the frames controls left less than `linger` ago, and Stop's guarded area.
     func rects(now: TimeInterval) -> [KeyRect] {
-        Array(current.values) + left.values.filter { $0.until > now }.map(\.rect) + (stopGuard(now: now).map { [$0] } ?? [])
+        active.values.flatMap { $0.map(\.rect) } + left.values.filter { $0.until > now }.map(\.rect)
+            + (stopGuard(now: now).map { [$0] } ?? [])
     }
 }
