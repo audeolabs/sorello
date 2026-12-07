@@ -59,6 +59,12 @@ final class KeyCapView: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
+    /// Updates only the cap's text (shift transitions on letter keys), without re-resolving fonts,
+    /// icons, fills, or contrast borders.
+    func setTitle(_ title: String?) {
+        if label.text != title { label.text = title }
+    }
+
     /// `enabled`: a disabled key keeps the plain fill and dims its caption (a disabled action key is not tinted).
     func configure(title: String?, symbol: String?, font: UIFont, weight: UIImage.SymbolWeight = .regular,
                    prominent: Bool = false, secondary: Bool = false, enabled: Bool = true) {

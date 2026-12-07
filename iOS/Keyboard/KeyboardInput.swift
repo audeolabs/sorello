@@ -167,6 +167,9 @@ final class KeyboardInput: KeyAreaViewDelegate {
     func stop() {
         cancelHeldActions()
         editor.hide(now: now)
+        if !editor.trackpad.isActive {
+            driver.stop()
+        }
         stopUndoTimers()
         tailExpiry?.invalidate()
         tailExpiry = nil
@@ -259,11 +262,22 @@ final class KeyboardInput: KeyAreaViewDelegate {
         tapPrior?.bind(to: current)
         guard proxy?.isSecureTextEntry != true else { return action }
         if let field, let current, field != current { return action }
-        let context = editor.tapPriorContext(now: now)
-        guard let prediction = tapPrior?.prediction(context: context) else { return action }
+        let keys = keyArea.letterKeys
         let decoder = TapDecoder(touch: TapDecoder.TouchModel(softKeys.touch), rule: TapDecoder.Rule(softKeys.rule))
-        return decoder.resolve(action, x: x, y: y, keys: keyArea.letterKeys, logPrior: prediction.logProbs,
-                               surprise: prediction.surprise)
+        var prepared: TapPrior.PreparedContext?
+        return decoder.resolve(
+            action, x: x, y: y, keys: keys, pitch: keyArea.letterPitch,
+            logPrior: {
+                let context = editor.tapPriorContext(now: now)
+                let p = TapPrior.prepare(context: context)
+                prepared = p
+                return tapPrior?.logProbs(for: p)
+            },
+            surprise: {
+                guard let p = prepared else { return 0 }
+                return tapPrior?.surprise(for: p) ?? 0
+            }
+        )
     }
 
     // MARK: Word autocorrect
@@ -351,18 +365,26 @@ final class KeyboardInput: KeyAreaViewDelegate {
         keyArea?.apply(layer: editor.typing.layer, shift: editor.typing.shift)
         onTextMayHaveChanged?()
         scheduleTailExpiry()
-        if editor.needsService { scheduleService() }
+        if editor.needsService {
+            scheduleService()
+        } else if let timer = serviceTimer {
+            timer.invalidate()
+            serviceTimer = nil
+        }
     }
 
-    /// After an own edit, the editor follows the proxy for the shift every frame for a while.
+    /// While an async proxy update is still pending confirmation (`editor.needsService`), follows the proxy at
+    /// 60 Hz using one repeating timer and stops immediately once confirmed.
     private func scheduleService() {
         guard serviceTimer == nil else { return }
-        serviceTimer = Timer.mainLoop(after: 1.0 / 60) { [weak self] _ in
-            guard let self else { return }
-            self.serviceTimer = nil
+        serviceTimer = Timer.mainLoop(after: 1.0 / 60, repeats: true) { [weak self] timer in
+            guard let self else { return timer.invalidate() }
             self.editor.service(now: self.now)
             self.onTextMayHaveChanged?()
-            if self.editor.needsService { self.scheduleService() }
+            if !self.editor.needsService {
+                self.serviceTimer?.invalidate()
+                self.serviceTimer = nil
+            }
         }
     }
 
