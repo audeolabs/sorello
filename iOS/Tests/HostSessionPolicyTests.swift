@@ -3,7 +3,8 @@ import Foundation
 enum HostSessionPolicyTests {
     static var tests: [TestCase] {
         [
-            ("statusIsFastOnlyWhileStartingOrRecording", testStatusIsFastOnlyWhileStartingOrRecording),
+            ("statusAlwaysUsesHeartbeatInterval", testStatusAlwaysUsesHeartbeatInterval),
+            ("tickScheduleAdaptsToHostState", testTickScheduleAdaptsToHostState),
             ("dueToleratesJitterAndClockJumps", testDueToleratesJitterAndClockJumps),
             ("expiryOnlyWhileActiveAndIdle", testExpiryOnlyWhileActiveAndIdle),
             ("idleExpiryFailsClosed", testIdleExpiryFailsClosed),
@@ -25,13 +26,49 @@ enum HostSessionPolicyTests {
 
     private static let now = Fixture.now
 
-    private static func testStatusIsFastOnlyWhileStartingOrRecording() {
+    private static func testStatusAlwaysUsesHeartbeatInterval() {
         TestSupport.expectEqual(HostSessionPolicy.statusInterval(for: nil), DictationProtocol.heartbeatInterval)
-        TestSupport.expectEqual(HostSessionPolicy.statusInterval(for: Fixture.dictation(.starting)), 0.1)
-        TestSupport.expectEqual(HostSessionPolicy.statusInterval(for: Fixture.dictation(.recording)), 0.1)
-        for phase in [DictationStatus.Phase.transcribing, .completed, .failed, .cancelled] {
-            TestSupport.expectEqual(HostSessionPolicy.statusInterval(for: Fixture.dictation(phase)), 1)
+        for phase in [DictationStatus.Phase.starting, .recording, .transcribing, .completed, .failed, .cancelled] {
+            TestSupport.expectEqual(HostSessionPolicy.statusInterval(for: Fixture.dictation(phase)),
+                                    DictationProtocol.heartbeatInterval)
         }
+    }
+
+    private static func testTickScheduleAdaptsToHostState() {
+        func schedule(session: HostStatus.Session = .inactive, dictation: DictationStatus.Phase? = nil,
+                      closing: Bool = false, note: VoiceNoteStatus.Phase? = nil, closingNote: Bool = false,
+                      captureFailure: Bool = false, pendingStart: Bool = false, controlStart: Bool = false,
+                      heldWord: Bool = false, activityFast: Bool = false,
+                      activitySlow: Bool = false) -> HostSessionPolicy.TickSchedule {
+            HostSessionPolicy.tickSchedule(
+                session: session, dictationPhase: dictation, isClosingDictation: closing,
+                notePhase: note, isClosingNote: closingNote, hasCaptureFailurePending: captureFailure,
+                hasPendingStart: pendingStart, hasControlStartPending: controlStart, hasHeldAddedWord: heldWord,
+                activityNeedsFastTick: activityFast, activityNeedsSlowTick: activitySlow)
+        }
+        // Inactive with nothing in flight: timer stopped completely.
+        TestSupport.expectEqual(schedule(), .stopped)
+        TestSupport.expectEqual(schedule(dictation: .completed), .stopped)
+        TestSupport.expectEqual(schedule(dictation: .failed), .stopped)
+        // Idle active session, transcribing, recording/saving voice note, or slow background work: 1 Hz with tolerance.
+        TestSupport.expectEqual(schedule(session: .active), .slowDefault)
+        TestSupport.expectEqual(schedule(dictation: .transcribing), .slowDefault)
+        TestSupport.expectEqual(schedule(session: .active, note: .recording), .slowDefault)
+        TestSupport.expectEqual(schedule(session: .active, note: .saving), .slowDefault)
+        TestSupport.expectEqual(schedule(controlStart: true), .slowDefault)
+        TestSupport.expectEqual(schedule(heldWord: true), .slowDefault)
+        TestSupport.expectEqual(schedule(activitySlow: true), .slowDefault)
+        TestSupport.expect(HostSessionPolicy.TickSchedule.slowDefault.tolerance > 0, "slow timer lacks tolerance")
+        // Fast 10 Hz only while actively starting, recording, closing, recovering capture, or holding an activity wait.
+        TestSupport.expectEqual(schedule(session: .starting), .fastDefault)
+        TestSupport.expectEqual(schedule(session: .active, dictation: .starting), .fastDefault)
+        TestSupport.expectEqual(schedule(session: .active, dictation: .recording), .fastDefault)
+        TestSupport.expectEqual(schedule(session: .active, dictation: .transcribing, closing: true), .fastDefault)
+        TestSupport.expectEqual(schedule(session: .active, note: .preparing), .fastDefault)
+        TestSupport.expectEqual(schedule(session: .active, note: .saving, closingNote: true), .fastDefault)
+        TestSupport.expectEqual(schedule(session: .active, captureFailure: true), .fastDefault)
+        TestSupport.expectEqual(schedule(pendingStart: true), .fastDefault)
+        TestSupport.expectEqual(schedule(session: .active, activityFast: true), .fastDefault)
     }
 
     private static func testDueToleratesJitterAndClockJumps() {

@@ -49,6 +49,7 @@ final class HostSessionCore {
     let capture: HostCapture
     let transcriber: HostTranscriber
     private let notifier: DarwinNotifier?
+    private let levelWriter: SharedLevelWriter
     private let environment: HostEnvironment
     /// Begins a voice note's runs; nil when the notes directory is out of reach, and every note start then fails.
     private let noteRecorder: NoteRecorder?
@@ -87,6 +88,8 @@ final class HostSessionCore {
     private var lastStatusAt: Date?
     private var lastPurgeAt: Date?
     private var lastReconcileAt: Date?
+    /// Cached `presence.json` read for background watchdog checks (≤1 Hz).
+    private var cachedPresence: (read: StoreRead<KeyboardPresence>, at: Date)?
     /// Capture supervision: a reported or observed failure waits out `captureStallGrace` here.
     private var captureFailingSince: Date?
     /// When the current engine started, the baseline for starvation before its first buffer.
@@ -113,6 +116,9 @@ final class HostSessionCore {
 
     /// Runs after every status write, for the UI.
     var onChange: (@MainActor () -> Void)?
+    /// Runs when the core's needed tick cadence may have changed without a status publish (for example, a capture
+    /// failure starting its grace window or a deferred foreground control request).
+    var onScheduleChange: (@MainActor () -> Void)?
     /// Sees every status written, in order.
     var onPublish: (@MainActor (HostStatus) -> Void)?
     /// Hears, after the status write, that a note started, that a piece was written into it, and that it ended.
@@ -139,6 +145,7 @@ final class HostSessionCore {
         self.capture = capture
         self.transcriber = transcriber
         self.notifier = notifier
+        self.levelWriter = store.makeLevelWriter()
         self.environment = environment
         slot = HostDictationSlot(hostRunID: hostRunID)
         addedWords?.onOutcome = { [weak self] in self?.addedWordDecided() }
@@ -161,6 +168,25 @@ final class HostSessionCore {
     /// A note prepares or records: idle expiry waits, and keyboard requests are refused.
     private var isNoteInProgress: Bool { note?.isInProgress == true }
 
+    /// The timer cadence the host needs right now, combining the core's own state with Live Activity needs.
+    func preferredTickSchedule(activityNeedsFastTick: Bool = false,
+                               activityNeedsSlowTick: Bool = false) -> HostSessionPolicy.TickSchedule {
+        let isClosingNote: Bool
+        if case .closing? = note?.phase { isClosingNote = true } else { isClosingNote = false }
+        return HostSessionPolicy.tickSchedule(
+            session: session,
+            dictationPhase: slot.phase,
+            isClosingDictation: closing != nil,
+            notePhase: voiceNote?.phase,
+            isClosingNote: isClosingNote,
+            hasCaptureFailurePending: captureFailingSince != nil,
+            hasPendingStart: pendingStart != nil,
+            hasControlStartPending: controlStartRequestedAt != nil,
+            hasHeldAddedWord: addedWords?.hasHeld == true,
+            activityNeedsFastTick: activityNeedsFastTick,
+            activityNeedsSlowTick: activityNeedsSlowTick)
+    }
+
     // MARK: Inputs
 
     /// Run recovery, then the launch reconciliation. Call once, after UIKit has finished launching.
@@ -170,6 +196,7 @@ final class HostSessionCore {
         let now = environment.now()
         // Before this run writes anything: a staging file left by a crash mid-write may hold a transcript.
         store.purgeStagingFiles(olderThan: 0, now: now)
+        levelWriter.clear()
         let recovery = HostRunRecovery(previous: store.readStatus(), hostRunID: hostRunID, now: now)
         slot = HostDictationSlot(hostRunID: hostRunID, recovered: recovery.current)
         for id in recovery.knownRequestIDs { knownRequestIDs.insert(id) }
@@ -195,7 +222,7 @@ final class HostSessionCore {
         flush(now)
     }
 
-    /// The controller's timer, every `HostSessionPolicy.tickInterval`.
+    /// The controller's timer tick, paced dynamically by `preferredTickSchedule`.
     func tick() {
         guard isLaunched else { return }
         let now = environment.now()
@@ -215,13 +242,17 @@ final class HostSessionCore {
         }
         endSessionIfIdleExpired(now)
         releaseModelIfPending()
-        let live = session != .inactive || foreground || slot.isInProgress || note != nil
-        if session != .inactive || foreground,
+        if let current = slot.current, current.phase == .recording {
+            levelWriter.write(hostRunID: hostRunID, requestID: current.requestID, level: buffer.level, at: now)
+        }
+        let live = session != .inactive || slot.isInProgress || note != nil
+        if session != .inactive,
            HostSessionPolicy.isDue(last: lastReconcileAt, interval: HostSessionPolicy.reconcileInterval, now: now) {
             reconcilePass(.poll, now)
         }
-        if live, HostSessionPolicy.isDue(last: lastPurgeAt, interval: DictationProtocol.heartbeatInterval, now: now) {
-            store.purgeExpiredResults(now: now)
+        if (live || addedWords?.hasHeld == true),
+           HostSessionPolicy.isDue(last: lastPurgeAt, interval: DictationProtocol.heartbeatInterval, now: now) {
+            if live { store.purgeExpiredResults(now: now) }
             addedWords?.take()
             lastPurgeAt = now
         }
@@ -250,6 +281,7 @@ final class HostSessionCore {
             // A choice made while the app could not apply it takes effect now that it is in front.
             if session == .active, capture.needsReconfiguration { reconfigureCapture(now) }
             reconcilePass(.activation, now)
+            store.purgeExpiredResults(now: now)
             addedWords?.take()
         }
         needsPublish = true
@@ -332,6 +364,7 @@ final class HostSessionCore {
 
     private func requestForegroundStart(_ now: Date) -> SessionControlOutcome {
         controlStartRequestedAt = now
+        onScheduleChange?()
         return .needsForeground
     }
 
@@ -725,6 +758,7 @@ final class HostSessionCore {
     func addedWordSignal() {
         guard isLaunched else { return }
         addedWords?.take()
+        onScheduleChange?()
     }
 
     /// The dictionary changed (a word saved from a correction included): what was kept for a correction goes.
@@ -917,6 +951,8 @@ final class HostSessionCore {
             return
         }
         recordingProgress = nil
+        cachedPresence = nil
+        levelWriter.clear()
         closing = (ticket, now)
         needsPublish = true
         // Nothing more can arrive at the cap or from a stopped engine.
@@ -957,6 +993,8 @@ final class HostSessionCore {
     private func dictationEnded(_ now: Date) {
         idleSince = session == .active && !isNoteInProgress ? now : nil
         recordingProgress = nil
+        cachedPresence = nil
+        levelWriter.clear()
         needsPublish = true
         releaseModelIfPending()
     }
@@ -967,7 +1005,12 @@ final class HostSessionCore {
         let now = environment.now()
         switch event {
         case .started(let generation):
-            if slot.markRecording(generation: generation, now: now) { needsPublish = true }
+            if slot.markRecording(generation: generation, now: now) {
+                if let current = slot.current {
+                    levelWriter.write(hostRunID: hostRunID, requestID: current.requestID, level: buffer.level, at: now)
+                }
+                needsPublish = true
+            }
         case .reachedLimit(let generation):
             guard let ticket = slot.ticket, ticket.generation == generation else { break }
             _ = slot.markRecording(generation: generation, now: now)   // the limit can arrive with the first buffer
@@ -998,14 +1041,41 @@ final class HostSessionCore {
     }
 
     /// Watchdog, the duration cap by samples and by elapsed time, and a recording that stopped growing.
+    /// Reads `presence.json` only while in the background, at most once per `keyboardPresenceInterval` (1 Hz),
+    /// re-reading once fresh before cancelling for `.keyboardDismissed`.
     private func superviseDictation(_ now: Date, foreground: Bool) {
         guard let current = slot.current, let ticket = slot.ticket,
               current.phase == .starting || current.phase == .recording else {
             recordingProgress = nil
+            cachedPresence = nil
             return
         }
-        if let reason = HostWatchdog.stopReason(current: current, presence: store.readPresence(),
-                                                isForeground: foreground, lastForegroundAt: lastForegroundAt, now: now) {
+        let watchdogReason: HostErrorCode?
+        if foreground {
+            watchdogReason = HostWatchdog.stopReason(current: current, presence: .absent,
+                                                     isForeground: true, lastForegroundAt: lastForegroundAt, now: now)
+        } else {
+            var didReadFresh = false
+            let presence: StoreRead<KeyboardPresence>
+            if let cached = cachedPresence,
+               !HostSessionPolicy.isDue(last: cached.at, interval: DictationProtocol.keyboardPresenceInterval, now: now) {
+                presence = cached.read
+            } else {
+                presence = store.readPresence()
+                cachedPresence = (presence, now)
+                didReadFresh = true
+            }
+            var reason = HostWatchdog.stopReason(current: current, presence: presence,
+                                                 isForeground: false, lastForegroundAt: lastForegroundAt, now: now)
+            if reason == .keyboardDismissed, !didReadFresh {
+                let fresh = store.readPresence()
+                cachedPresence = (fresh, now)
+                reason = HostWatchdog.stopReason(current: current, presence: fresh,
+                                                 isForeground: false, lastForegroundAt: lastForegroundAt, now: now)
+            }
+            watchdogReason = reason
+        }
+        if let reason = watchdogReason {
             endInProgress(HostSessionPolicy.watchdogOutcome(reason), now)
             return
         }
@@ -1029,7 +1099,10 @@ final class HostSessionCore {
     // MARK: Capture supervision
 
     private func noteCaptureFailure(_ now: Date) {
-        if captureFailingSince == nil { captureFailingSince = now }
+        if captureFailingSince == nil {
+            captureFailingSince = now
+            onScheduleChange?()
+        }
     }
 
     /// A stopped or starved engine, or a reported failure, is restarted once `captureStallGrace` has
@@ -1254,6 +1327,8 @@ final class HostSessionCore {
         captureFailingSince = nil
         captureStartedAt = nil
         recoveriesWithoutInput = 0
+        cachedPresence = nil
+        levelWriter.clear()
         store.purgeExpiredResults(now: now)
         // What is kept for a correction goes with the session; a waiting added word is taken (and decided) now.
         addedWords?.releaseAll()

@@ -27,6 +27,7 @@ enum KeyboardPresenterTests {
             ("staleWriterGuard", testStaleWriterGuard),
             ("startWithoutASessionStaysStart", testStartWithoutASessionStaysStart),
             ("aVoiceNoteShowsInPlaceOfStart", testAVoiceNoteShowsInPlaceOfStart),
+            ("liveLevelOverridesStatusLevelWhenMatchingAndFresh", testLiveLevelOverridesStatusLevelWhenMatchingAndFresh),
         ]
     }
 
@@ -404,6 +405,27 @@ enum KeyboardPresenterTests {
         for mode in [KeyboardMode.ready, .hostUnavailable, .transcribing, .error(.sessionInactive), .needsFullAccess] {
             TestSupport.expectEqual(KeyboardPresenter.shownMode(mode, bouncedRequestID: Fixture.requestID, intent: .value(intent),
                                                                 status: .absent), mode)
+        }
+    }
+
+    private static func testLiveLevelOverridesStatusLevelWhenMatchingAndFresh() {
+        let status = Fixture.status(dictation: Fixture.dictation(.recording), level: 0.15)
+        let intent = Fixture.intent(.record)
+        let fresh = SharedLevelSample(sequence: 2, hostRunID: Fixture.hostRunID, requestID: Fixture.requestID,
+                                      level: 0.72, updatedAt: Fixture.now)
+        TestSupport.expectEqual(
+            KeyboardPresenter.mode(access: .fullAccess, status: .value(status), intent: .value(intent),
+                                   liveLevel: fresh, now: Fixture.now),
+            .recording(level: 0.72, startedAt: startedAt))
+        // Mismatched host run, mismatched request, or stale sample falls back to status.level.
+        var wrongRun = fresh; wrongRun.hostRunID = Fixture.otherHostRunID
+        var wrongReq = fresh; wrongReq.requestID = Fixture.otherRequestID
+        var stale = fresh; stale.updatedAt = Fixture.now - DictationProtocol.livenessTimeout - 1
+        for bad in [wrongRun, wrongReq, stale] {
+            TestSupport.expectEqual(
+                KeyboardPresenter.mode(access: .fullAccess, status: .value(status), intent: .value(intent),
+                                       liveLevel: bad, now: Fixture.now),
+                .recording(level: 0.15, startedAt: startedAt))
         }
     }
 }

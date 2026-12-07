@@ -35,6 +35,7 @@ enum HostSessionCoreTests {
             ("staleIntentAtForegroundArrivalIsNotAdmitted", isolated(testStaleIntentAtForegroundArrivalIsNotAdmitted)),
             ("missingModelFailsAtAdmission", isolated(testMissingModelFailsAtAdmission)),
             ("statusCadence", isolated(testStatusCadence)),
+            ("presenceReadGatedToBackgroundAtOneHz", isolated(testPresenceReadGatedToBackgroundAtOneHz)),
             ("heartbeatPurgesExpiredResults", isolated(testHeartbeatPurgesExpiredResults)),
             ("memoryWarningReleasesOnlyWhenIdle", isolated(testMemoryWarningReleasesOnlyWhenIdle)),
             ("memoryWarningDuringPreparationIsRemembered", isolated(testMemoryWarningDuringPreparationIsRemembered)),
@@ -550,6 +551,7 @@ enum HostSessionCoreTests {
     private static func testStatusCadence() {
         let h = CoreHarness()
         defer { h.cleanup() }
+        let levelReader = h.store.makeLevelReader()
         h.core.userStartSession()
         func publishes(over seconds: Double) -> Int {
             let before = h.published.count
@@ -563,13 +565,66 @@ enum HostSessionCoreTests {
         let idle = publishes(over: 3)
         TestSupport.expect(idle >= 3 && idle <= 4, "idle heartbeat \(idle) in 3 s")
         h.record(R)
-        let recording = publishes(over: 1)
-        TestSupport.expect(recording >= 9, "recording status \(recording) in 1 s")
+        // Recording keeps `status.json` at the 1 Hz heartbeat cadence while updating the `mmap` level slot at 10 Hz.
+        let beforeSeq = levelReader.read(expectedHostRunID: Fixture.hostRunID)?.sequence ?? 0
+        var seenSequences = Set<UInt64>()
+        let beforePublishes = h.published.count
+        for _ in 0..<10 {
+            h.clock.now += 0.1
+            h.deliver(loud: true)
+            h.core.tick()
+            if let sample = levelReader.read(expectedHostRunID: Fixture.hostRunID) {
+                seenSequences.insert(sample.sequence)
+                TestSupport.expectEqual(sample.requestID, R)
+                TestSupport.expect(sample.level > 0, "expected non-zero level in mmap slot")
+            }
+        }
+        let recordingPublishes = h.published.count - beforePublishes
+        TestSupport.expect(recordingPublishes >= 1 && recordingPublishes <= 2,
+                           "recording status.json writes \(recordingPublishes) in 1 s (expected 1 Hz)")
+        TestSupport.expect(seenSequences.count >= 9, "mmap level slot updates \(seenSequences.count) in 1 s")
+        TestSupport.expect((seenSequences.max() ?? 0) > beforeSeq, "mmap sequence did not advance")
         TestSupport.expect(h.status.map { $0.heartbeatAt == h.clock.now } == true, "heartbeat stale")
-        // In the background with no session and nothing in progress, nothing is published.
+        // Ending the session clears the level slot, and inactive foreground/background ticks publish nothing.
         h.core.userEndSession()
+        TestSupport.expectEqual(levelReader.read(expectedHostRunID: Fixture.hostRunID), nil)
+        TestSupport.expectEqual(publishes(over: 2), 0)   // inactive in foreground: no 1 Hz churn
         h.clock.isForeground = false
-        TestSupport.expectEqual(publishes(over: 2), 0)
+        TestSupport.expectEqual(publishes(over: 2), 0)   // inactive in background: no churn
+    }
+
+    @MainActor
+    private static func testPresenceReadGatedToBackgroundAtOneHz() {
+        let h = CoreHarness()
+        defer { h.cleanup() }
+        h.record(R)
+        // Foreground recording never needs presence.json.
+        for _ in 0..<20 {
+            h.clock.now += 0.1
+            h.feed()
+            h.core.tick()
+        }
+        TestSupport.expectEqual(h.core.current?.phase, .recording)
+
+        // In the background, presence.json is cached for up to `keyboardPresenceInterval` (1 s).
+        h.clock.isForeground = false
+        try! h.store.writePresence(Fixture.presence(seenAt: h.clock.now))
+        h.clock.now += DictationProtocol.keyboardPresenceTimeout - 2
+        h.feed()
+        h.core.tick()   // reads fresh presence (fresh for 2 more seconds)
+        TestSupport.expectEqual(h.core.current?.phase, .recording)
+        // Remove presence.json: within the 1 s cache window, cached fresh presence keeps recording alive.
+        try! FileManager.default.removeItem(at: h.store.presenceURL)
+        h.clock.now += 0.5
+        h.feed()
+        h.core.tick()
+        TestSupport.expectEqual(h.core.current?.phase, .recording)
+        // Once past the presence timeout (even if still inside cache or past 1 s), fresh re-read confirms dismissal.
+        h.clock.now += 2.0
+        h.feed()
+        h.core.tick()
+        TestSupport.expectEqual(h.status?.dictation?.phase, .cancelled)
+        TestSupport.expectEqual(h.status?.dictation?.error, .keyboardDismissed)
     }
 
     @MainActor
@@ -578,7 +633,14 @@ enum HostSessionCoreTests {
         defer { h.cleanup() }
         try! h.store.writeResult(Fixture.result(R, createdAt: Fixture.now - DictationProtocol.resultTTL + 0.5))
         try! h.store.writeResult(Fixture.result(S, createdAt: Fixture.now))
+        // While inactive in foreground, ticks do not churn disk with periodic purges.
         h.clock.now += 1
+        h.core.tick()
+        TestSupport.expectEqual(Set(h.store.resultRequestIDs()), [R, S])
+        // During a live session, the 1 Hz heartbeat purges expired results.
+        h.core.userStartSession()
+        h.clock.now += 1
+        h.keepCaptureFresh()
         h.core.tick()
         TestSupport.expectEqual(h.store.resultRequestIDs(), [S])
     }

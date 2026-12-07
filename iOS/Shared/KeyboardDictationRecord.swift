@@ -41,7 +41,7 @@ struct KeyboardMemorySample: Equatable, Sendable {
 /// `keyboard-dictation.json`: the last in-keyboard dictation's steps and figures (ARCHITECTURE.md, "In-keyboard
 /// dictation (experiment)", Record). Only numbers and fixed names: never audio, text, or anything about the field or
 /// the app. Every field but the schema may be missing, and then reads as unknown.
-struct KeyboardDictationRecord: Codable, Equatable, Sendable {
+struct KeyboardDictationRecord: Codable, Equatable, Sendable, SchemaVersionedRecord {
     enum Step: String, Codable, Sendable, CaseIterable {
         case tapped, captureRequested, firstAudio, modelLoading, modelReady, firstChunkDecoded, stopped, transcribed,
              inserted, offered, dropped, ended

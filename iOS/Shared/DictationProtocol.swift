@@ -46,7 +46,12 @@ enum StoreRead<Value> {
 extension StoreRead: Equatable where Value: Equatable {}
 extension StoreRead: Sendable where Value: Sendable {}
 
-struct KeyboardIntent: Codable, Equatable, Sendable {
+/// A shared JSON record whose `schema` field identifies its wire version, enabling single-pass decoding.
+protocol SchemaVersionedRecord: Decodable {
+    var schema: Int { get }
+}
+
+struct KeyboardIntent: Codable, Equatable, Sendable, SchemaVersionedRecord {
     /// `stopNote` stops the host's voice note (ARCHITECTURE.md, "Voice notes").
     enum Action: String, Codable, Sendable { case record, finish, cancel, stopNote }
     var schema: Int = DictationProtocol.schema
@@ -56,13 +61,13 @@ struct KeyboardIntent: Codable, Equatable, Sendable {
     var issuedAt: Date
 }
 
-struct KeyboardPresence: Codable, Equatable, Sendable {
+struct KeyboardPresence: Codable, Equatable, Sendable, SchemaVersionedRecord {
     var schema: Int = DictationProtocol.schema
     var keyboardInstanceID: UUID
     var seenAt: Date
 }
 
-struct HostStatus: Codable, Equatable, Sendable {
+struct HostStatus: Codable, Equatable, Sendable, SchemaVersionedRecord {
     enum Session: String, Codable, Sendable { case inactive, starting, active }
     enum Model: String, Codable, Sendable { case unavailable, notPrepared, preparing, ready, failed }
     var schema: Int = DictationProtocol.schema
@@ -112,7 +117,7 @@ enum HostErrorCode: String, Codable, Sendable {
          noteRecording
 }
 
-struct DictationResult: Codable, Equatable, Sendable {
+struct DictationResult: Codable, Equatable, Sendable, SchemaVersionedRecord {
     var schema: Int = DictationProtocol.schema
     var requestID: UUID
     var hostRunID: UUID
@@ -123,7 +128,7 @@ struct DictationResult: Codable, Equatable, Sendable {
 
 /// A word the user tapped "Add to dictionary" for (ARCHITECTURE.md, "Dictation corrections"), on its way to the app
 /// in `added-word.json`. The app claims and deletes it at once; either process deletes it after `addedWordTTL`.
-struct AddedWord: Codable, Equatable, Sendable {
+struct AddedWord: Codable, Equatable, Sendable, SchemaVersionedRecord {
     var schema: Int = DictationProtocol.schema
     var id: UUID                   // this tap's; the host's outcome names it
     var requestID: UUID            // the dictation the word corrects
