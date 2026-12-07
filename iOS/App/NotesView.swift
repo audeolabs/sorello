@@ -335,22 +335,30 @@ private struct NoteRow: View {
 
     /// The snippet in secondary ink, its matches in white and bold.
     static func highlighted(_ snippet: NoteSnippet) -> AttributedString {
-        let characters = Array(snippet.text)
+        let source = snippet.text
         var result = AttributedString()
-        var position = 0
-        func append(_ range: Range<Int>, matched: Bool) {
+        var index = source.startIndex
+        var offset = 0
+        func advance(to target: Int) -> String.Index {
+            index = source.index(index, offsetBy: target - offset)
+            offset = target
+            return index
+        }
+        func append(_ range: Range<String.Index>, matched: Bool) {
             guard !range.isEmpty else { return }
-            var part = AttributedString(String(characters[range]))
+            var part = AttributedString(source[range])
             part.foregroundColor = matched ? .white : Theme.secondaryInk
             if matched { part.inlinePresentationIntent = .stronglyEmphasized }
             result += part
         }
         for highlight in snippet.highlights {
-            append(position ..< highlight.lowerBound, matched: false)
-            append(highlight, matched: true)
-            position = highlight.upperBound
+            let gapStart = index
+            let matchStart = advance(to: highlight.lowerBound)
+            append(gapStart ..< matchStart, matched: false)
+            let matchEnd = advance(to: highlight.upperBound)
+            append(matchStart ..< matchEnd, matched: true)
         }
-        append(position ..< characters.count, matched: false)
+        append(index ..< source.endIndex, matched: false)
         return result
     }
 }
@@ -579,20 +587,23 @@ private struct SecretMissingScreen: View {
                     .accessibilityIdentifier("notes.recoveryCodeField")
                 Button("Open notes") {
                     model.library.restore(recoveryCode: code)
-                    if model.library.state == .unlocked { code = "" }
                 }
                 .buttonStyle(PrimaryButtonStyle())
-                .disabled(code.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(model.library.isRestoring || model.library.isErasing || code.trimmingCharacters(in: .whitespaces).isEmpty)
                 .accessibilityIdentifier("notes.restore")
                 Button("Erase all notes…", role: .destructive) { confirmingErase = true }
                     .buttonStyle(SecondaryButtonStyle(tint: Theme.coral))
+                    .disabled(model.library.isRestoring || model.library.isErasing)
             }
             .padding(24)
         }
         .eraseConfirmation(isPresented: $confirmingErase) { model.library.eraseAll() }
-        // A code typed and not yet used does not outlive the app leaving the screen.
+        // A code typed and not yet used does not outlive the app leaving the screen, and clears on restore.
         .onChange(of: scenePhase) {
             if scenePhase == .background { code = "" }
+        }
+        .onChange(of: model.library.state) {
+            if model.library.state == .unlocked { code = "" }
         }
     }
 }
@@ -638,6 +649,7 @@ struct NotesSettingsView: View {
                             Label("Erase all notes…", systemImage: "trash")
                         }
                         .foregroundStyle(Theme.coral)
+                        .disabled(library.isErasing)
                         .accessibilityIdentifier("notes.settings.erase")
                     }
                     .listRowBackground(Theme.cardBackground)

@@ -17,6 +17,8 @@ enum NoteScreensTests {
             ("resumePlaceIsTheCursor", testResumePlaceIsTheCursor),
             ("everyRefusalHasASentence", testEveryRefusalHasASentence),
             ("aRowOffersPinAndDeleteButNotWhileItRecords", testARowOffersPinAndDeleteButNotWhileItRecords),
+            ("liveTextSplitMatchesDirectInit", testLiveTextSplitMatchesDirectInit),
+            ("snippetBoundedSliceHandlesEdgeCases", testSnippetBoundedSliceHandlesEdgeCases),
         ]
     }
 
@@ -229,5 +231,47 @@ enum NoteScreensTests {
         for outcome in [NoteStartOutcome.started, .startedInBackground, .stopped] {
             TestSupport.expectEqual(outcome.message, nil)
         }
+    }
+
+    private static func testLiveTextSplitMatchesDirectInit() {
+        let cases: [Note] = [
+            note(body: "First line. Last line.", runs: [run(.offset(12), ["middle words"], recording: true)]),
+            note(body: "Body", runs: [run(.end, ["ended run"], recording: false), run(.end, ["live run"], recording: true)]),
+            note(body: "Kept text", runs: []),
+            note(body: "", runs: [run(.end, [], recording: true)]),
+        ]
+        for sample in cases {
+            let split = NoteLiveText.Split(note: sample, format: NoteFixture.format)
+            for provisional in ["", " ", "tail", "  still coming "] {
+                TestSupport.expectEqual(
+                    NoteLiveText(split: split, provisional: provisional),
+                    NoteLiveText(note: sample, provisional: provisional, format: NoteFixture.format)
+                )
+            }
+        }
+    }
+
+    private static func testSnippetBoundedSliceHandlesEdgeCases() {
+        // Multi-byte emoji and CRLF normalization with match deep in note.
+        let prefix = String(repeating: "café 🍵\r\n", count: 40)
+        let targetWord = "needle"
+        let suffix = String(repeating: " trailing word", count: 40)
+        let full = prefix + "find " + targetWord + suffix
+        let targetPos = full.distance(from: full.startIndex, to: full.range(of: targetWord)!.lowerBound)
+        let snippet = NoteSnippet(text: full, matches: [targetPos ..< targetPos + targetWord.count])
+        TestSupport.expect(snippet.text.hasPrefix("…"), "missing leading ellipsis")
+        TestSupport.expect(snippet.text.hasSuffix("…"), "missing trailing ellipsis")
+        TestSupport.expectEqual(marked(snippet), [targetWord])
+        // Match right at the start (offset 0) and empty/whitespace-only text.
+        let atStart = NoteSnippet(text: "needle in a very " + String(repeating: "long ", count: 50), matches: [0 ..< 6])
+        TestSupport.expect(!atStart.text.hasPrefix("…"), "unexpected leading ellipsis at start")
+        TestSupport.expect(atStart.text.hasSuffix("…"), "missing trailing ellipsis")
+        TestSupport.expectEqual(marked(atStart), ["needle"])
+        TestSupport.expectEqual(NoteSnippet(text: "", matches: []), NoteSnippet(text: "   \n\t ", matches: []))
+        // Unbroken long word exceeding length: clipped safely without infinite loop.
+        let unbroken = String(repeating: "a", count: 400) + "needle" + String(repeating: "b", count: 400)
+        let unbrokenSnippet = NoteSnippet(text: unbroken, matches: [400 ..< 406])
+        TestSupport.expectEqual(marked(unbrokenSnippet), ["needle"])
+        TestSupport.expect(unbrokenSnippet.text.count <= NoteSnippet.length + 2, "unbroken snippet exceeded cap")
     }
 }

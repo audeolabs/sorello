@@ -441,22 +441,34 @@ enum NoteScreenMode: Equatable, Sendable {
 /// The note being recorded as it shows: the vault's text, with the provisional tail at the end of the recording run's
 /// text. `before + after` is the vault's text; the tail is dimmed between them.
 struct NoteLiveText: Equatable, Sendable {
+    /// The formatted vault text split at the recording run's end. Cached across provisional updates so live tail
+    /// changes never re-run `NoteMerge` or `DictationRules` over the whole note.
+    struct Split: Equatable, Sendable {
+        var before: String
+        var after: String
+
+        init(note: Note, format: NoteRunFormatter) {
+            let runs = note.pendingRuns
+            if let last = runs.last, last.isRecording {
+                let base = NoteMerge.merge(runs.dropLast().map { NoteRunContent(place: $0.place, pieces: $0.pieces) },
+                                           into: note.body, format: format)
+                let index = NoteMerge.index(of: last.place, in: base)
+                before = String(base[..<index]) + format(last.pieces, base[..<index], base[index...])
+                after = String(base[index...])
+            } else {
+                before = note.text
+                after = ""
+            }
+        }
+    }
+
     var before: String
     var provisional: String
     var after: String
 
-    init(note: Note, provisional: String, format: NoteRunFormatter) {
-        let runs = note.pendingRuns
-        if let last = runs.last, last.isRecording {
-            let base = NoteMerge.merge(runs.dropLast().map { NoteRunContent(place: $0.place, pieces: $0.pieces) },
-                                       into: note.body, format: format)
-            let index = NoteMerge.index(of: last.place, in: base)
-            before = String(base[..<index]) + format(last.pieces, base[..<index], base[index...])
-            after = String(base[index...])
-        } else {
-            before = note.text
-            after = ""
-        }
+    init(split: Split, provisional: String) {
+        self.before = split.before
+        self.after = split.after
         let tail = provisional.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !tail.isEmpty else {
             self.provisional = ""
@@ -466,6 +478,10 @@ struct NoteLiveText: Equatable, Sendable {
         if let previous = before.last, !previous.isWhitespace { spaced = " " + spaced }
         if let next = after.first, !next.isWhitespace { spaced += " " }
         self.provisional = spaced
+    }
+
+    init(note: Note, provisional: String, format: NoteRunFormatter) {
+        self.init(split: Split(note: note, format: format), provisional: provisional)
     }
 }
 
@@ -559,30 +575,69 @@ struct NoteSnippet: Equatable, Sendable {
     static let length = 140
 
     /// `matches` are character offsets into `text`, sorted (`NoteSearchHit.matchedCharacters`). Starts at a word, an
-    /// ellipsis marks a cut, and line breaks show as spaces.
+    /// ellipsis marks a cut, and line breaks show as spaces. Uses bounded `String.Index` walking rather than copying
+    /// the whole note into `[Character]`.
     init(text source: String, matches: [Range<Int>]) {
-        let characters = Array(source)
-        guard let first = matches.first, first.lowerBound < characters.count else {
+        guard let first = matches.first, first.lowerBound >= 0 else {
             self.text = NoteRowText.preview(source) ?? ""
             highlights = []
             return
         }
         var start = max(0, first.lowerBound - Self.lead)
+        guard let startIdx0 = source.index(source.startIndex, offsetBy: start, limitedBy: source.endIndex),
+              let firstLowerIdx = source.index(startIdx0, offsetBy: first.lowerBound - start, limitedBy: source.endIndex),
+              firstLowerIdx < source.endIndex
+        else {
+            self.text = NoteRowText.preview(source) ?? ""
+            highlights = []
+            return
+        }
+        var startIdx = startIdx0
         if start > 0 {
             // From the first word that starts in the lead, so no word is cut at the front.
-            var index = start
-            while index < first.lowerBound, !characters[index - 1].isWhitespace { index += 1 }
-            start = index
-            while start < first.lowerBound, characters[start].isWhitespace { start += 1 }
+            var idx = startIdx
+            var prev = source.index(before: idx)
+            while idx < firstLowerIdx, !source[prev].isWhitespace {
+                prev = idx
+                idx = source.index(after: idx)
+                start += 1
+            }
+            startIdx = idx
+            while startIdx < firstLowerIdx, source[startIdx].isWhitespace {
+                startIdx = source.index(after: startIdx)
+                start += 1
+            }
         }
-        var end = min(characters.count, start + Self.length)
-        if end < characters.count {
-            var index = end
-            while index > first.upperBound, !characters[index].isWhitespace { index -= 1 }
-            end = max(index, min(first.upperBound, characters.count))
+        var endIdx = startIdx
+        var end = start
+        let targetEnd = start + Self.length
+        while end < targetEnd, endIdx < source.endIndex {
+            endIdx = source.index(after: endIdx)
+            end += 1
         }
-        let cutFront = start > 0, cutBack = end < characters.count
-        var shown = String(characters[start ..< end].map { $0.isNewline ? " " : $0 })
+        if endIdx < source.endIndex {
+            if end < first.upperBound {
+                while end < first.upperBound, endIdx < source.endIndex {
+                    endIdx = source.index(after: endIdx)
+                    end += 1
+                }
+            } else {
+                var idx = endIdx
+                var pos = end
+                while pos > first.upperBound, !source[idx].isWhitespace {
+                    idx = source.index(before: idx)
+                    pos -= 1
+                }
+                endIdx = idx
+                end = pos
+            }
+        }
+        let cutFront = start > 0, cutBack = endIdx < source.endIndex
+        var shown = ""
+        shown.reserveCapacity(end - start + 2)
+        for character in source[startIdx ..< endIdx] {
+            shown.append(character.isNewline ? " " : character)
+        }
         if cutBack { shown = shown.trimmingTrailingWhitespace() + "…" }
         let shift = cutFront ? 1 : 0
         text = (cutFront ? "…" : "") + shown

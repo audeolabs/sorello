@@ -94,6 +94,9 @@ enum NotesLibraryTests {
             ("enteringNotesAsksForTheUnlockOncePerEntry", isolated(testEnteringNotesAsksForTheUnlockOncePerEntry)),
             ("aCancelledUnlockOnEntryIsNotAskedAgain", isolated(testACancelledUnlockOnEntryIsNotAskedAgain)),
             ("enteringWithoutALockedVaultAsksForNothing", isolated(testEnteringWithoutALockedVaultAsksForNothing)),
+            ("editDuringAutosaveSavesLatestText", isolated(testEditDuringAutosaveSavesLatestText)),
+            ("refreshStateWhileUnlockedUpdatesMetadataWithoutDroppingNotes", isolated(testRefreshStateWhileUnlockedUpdatesMetadataWithoutDroppingNotes)),
+            ("provisionalTailReusesFormattedLiveSplit", isolated(testProvisionalTailReusesFormattedLiveSplit)),
         ]
     }
 
@@ -123,21 +126,27 @@ enum NotesLibraryTests {
             }
         }
 
-        func runScheduled() {
+        func runScheduled(settle shouldSettle: Bool = true) {
             let work = scheduled
             scheduled = []
             for item in work { item() }
+            if shouldSettle { settle() }
+        }
+
+        func settle() {
+            TestSupport.expect(TestSupport.waitUntil(timeout: 2) { !library.hasPendingBackgroundWork },
+                               "background note work never settled")
         }
 
         func unlock() {
             library.unlock()
-            TestSupport.expect(TestSupport.waitUntil(timeout: 2) { !library.isUnlocking }, "the unlock never ended")
+            settle()
         }
 
         /// The Notes screen shows itself for `entry`, and any unlock it asked for ends.
         func appear(_ entry: UUID) {
             library.appeared(entry: entry)
-            TestSupport.expect(TestSupport.waitUntil(timeout: 2) { !library.isUnlocking }, "the unlock never ended")
+            settle()
         }
 
         /// The note's text as the vault has it, read by a new process.
@@ -229,6 +238,7 @@ enum NotesLibraryTests {
         TestSupport.expectEqual(h.library.state, .unlocked)
         TestSupport.expectEqual(h.library.openNote?.text, "Quiet lanterns drift over the canal")
         h.host.end(.stopped)
+        h.settle()
         TestSupport.expectEqual(h.library.draft, "Quiet lanterns drift over the canal")
         TestSupport.expectEqual(h.library.openNoteID, id)
     }
@@ -326,6 +336,7 @@ enum NotesLibraryTests {
         let id = h.library.openNoteID!
         h.host.report(settled: "Copper bells", provisional: "ring")
         h.host.end(.reachedLimit)
+        h.settle()
         TestSupport.expectEqual(try! h.notes.vault.note(id).pendingRuns, [])
         TestSupport.expectEqual(h.library.draft, "Copper bells")
         TestSupport.expectEqual(h.library.provisional, "")
@@ -348,6 +359,7 @@ enum NotesLibraryTests {
         h.library.record()
         TestSupport.expect(h.library.openNoteID != nil, "the new note did not open")
         h.library.stop()
+        h.settle()
         TestSupport.expectEqual(h.library.openNoteID, nil)
         TestSupport.expect(h.library.hits.isEmpty, "an empty note is listed")
     }
@@ -403,6 +415,7 @@ enum NotesLibraryTests {
         h.host.report(settled: "beta", provisional: "gamma")
         TestSupport.expectEqual(h.library.liveText, live("Alpha and beta", " gamma", " omega"))
         h.host.end(.stopped)
+        h.settle()
         TestSupport.expectEqual(h.library.draft, "Alpha and beta omega")
     }
 
@@ -439,6 +452,7 @@ enum NotesLibraryTests {
         TestSupport.expect(h.library.openNoteID != nil, "a recording note was closed")
         h.library.dismissMessage()
         h.host.end(.stopped)
+        h.settle()
         h.library.open(id)
         h.library.deleteOpenNote()
         TestSupport.expectEqual(h.library.openNoteID, nil)
@@ -452,10 +466,12 @@ enum NotesLibraryTests {
         h.notes.record(["Invented note to erase"])
         h.library.record()
         h.library.eraseAll()
+        h.settle()
         TestSupport.expectEqual(h.library.message, NoteError.noteIsRecording.message)
         TestSupport.expectEqual(h.library.state, .locked)
         h.library.stop()
         h.library.eraseAll()
+        h.settle()
         TestSupport.expectEqual(h.library.state, .noVault)
         TestSupport.expectEqual(h.library.screen, .firstUse)
     }
@@ -471,11 +487,14 @@ enum NotesLibraryTests {
         h.relaunch()
         TestSupport.expectEqual(h.library.screen, .secretMissing)
         h.library.restore(recoveryCode: "not a code")
+        h.settle()
         TestSupport.expectEqual(h.library.message, NoteError.malformedRecoveryCode.message)
         h.library.restore(recoveryCode: String(repeating: "0", count: 32))
+        h.settle()
         TestSupport.expectEqual(h.library.message, NoteError.wrongRecoveryCode.message)
         TestSupport.expectEqual(h.library.state, .secretMissing)
         h.library.restore(recoveryCode: code.lowercased())
+        h.settle()
         TestSupport.expectEqual(h.library.state, .unlocked)
         TestSupport.expectEqual(h.library.hits.map(\.note.id), [id])
     }
@@ -570,6 +589,7 @@ enum NotesLibraryTests {
         h.unlock()
         h.library.record()
         h.host.end(.captureFailed)
+        h.settle()
         TestSupport.expectEqual(h.library.openNoteID, nil)
         TestSupport.expectEqual(h.library.message, NoteEndReason.captureFailed.message)
         h.library.dismissMessage()
@@ -577,10 +597,12 @@ enum NotesLibraryTests {
         h.library.record()
         h.host.report(settled: "More invented words", provisional: "")
         h.host.end(.reachedLimit)
+        h.settle()
         TestSupport.expectEqual(h.library.openNoteEnding, .reachedLimit)
         TestSupport.expectEqual(h.library.message, nil)
         h.library.resume(at: .end)
         h.host.end(.stopped)
+        h.settle()
         TestSupport.expectEqual(h.library.message, nil)
         // Open, locked, and ended before any words: the unlock finds it gone, and Notes says why.
         h.library.close()
@@ -663,6 +685,7 @@ enum NotesLibraryTests {
         TestSupport.expect(!h.library.hits.contains { $0.note.isPinned }, "a recording note was pinned")
         // Once it ends, both work.
         h.host.end(.stopped)
+        h.settle()
         h.library.setPinned(true, of: recording)
         TestSupport.expectEqual(h.library.hits.map(\.note.id), [recording, kept])
         TestSupport.expectEqual(h.library.hits.map(\.note.isPinned), [true, false])
@@ -751,6 +774,73 @@ enum NotesLibraryTests {
             TestSupport.expectEqual(h.notes.keyStore.prompts, [])
             TestSupport.expectEqual(h.library.message, nil)
         }
+    }
+
+    @MainActor
+    private static func testEditDuringAutosaveSavesLatestText() {
+        let h = Harness()
+        let id = h.notes.record(["Invented draft base"])
+        h.unlock()
+        h.library.open(id)
+        h.library.edit("Invented draft v1")
+        // Fire autosave without waiting for it to finish, then edit again before it completes.
+        h.runScheduled(settle: false)
+        h.library.edit("Invented draft v2")
+        h.settle()
+        // Autosave noticed the newer revision and scheduled a follow-up save.
+        TestSupport.expectEqual(h.scheduled.count, 1)
+        h.runScheduled()
+        TestSupport.expectEqual(h.storedText(id), "Invented draft v2")
+        // Now race an in-flight autosave against an immediate synchronous close().
+        h.library.edit("Invented draft v3")
+        h.runScheduled(settle: false)
+        h.library.edit("Invented draft v4")
+        h.library.close()
+        h.settle()
+        TestSupport.expectEqual(h.storedText(id), "Invented draft v4")
+    }
+
+    @MainActor
+    private static func testRefreshStateWhileUnlockedUpdatesMetadataWithoutDroppingNotes() {
+        let h = Harness()
+        let id = h.notes.record(["Invented steady note"])
+        h.unlock()
+        TestSupport.expect(!h.library.hasRecoveryCode, "no recovery code yet")
+        _ = try! h.notes.vault.makeRecoveryCode()
+        var changes = 0
+        h.library.onChange = { changes += 1 }
+        h.library.refreshState()
+        TestSupport.expect(h.library.hasRecoveryCode, "refreshState did not pick up recovery code")
+        TestSupport.expectEqual(h.library.hits.map(\.note.id), [id])
+        TestSupport.expectEqual(changes, 1)
+        // A second refreshState with nothing changed fires no redundant onChange.
+        h.library.refreshState()
+        TestSupport.expectEqual(changes, 1)
+    }
+
+    @MainActor
+    private static func testProvisionalTailReusesFormattedLiveSplit() {
+        let notes = NoteFixture()
+        try! notes.vault.makeVault()
+        let host = FakeNoteHost(notes)
+        var formatCalls = 0
+        let library = NotesLibrary(vault: notes.vault, host: host, format: { pieces, before, after in
+            formatCalls += 1
+            return NoteFixture.format(pieces, before, after)
+        })
+        library.record()
+        host.report(settled: "Invented opening words", provisional: "one")
+        _ = library.liveText
+        let callsAfterFirst = formatCalls
+        for tail in ["one two", "one two three", "one two three four"] {
+            host.report(settled: "", provisional: tail)
+            let live = library.liveText
+            TestSupport.expectEqual(live?.before, "Invented opening words")
+            TestSupport.expectEqual(live?.provisional, " " + tail)
+        }
+        TestSupport.expectEqual(formatCalls, callsAfterFirst)
+        host.end(.stopped)
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { !library.hasPendingBackgroundWork }, "merge never settled")
     }
 
     private static func live(_ before: String, _ provisional: String, _ after: String) -> NoteLiveText {

@@ -23,6 +23,7 @@ enum NoteVaultTests {
             ("eraseIsRefusedWhileARunRecords", testEraseIsRefusedWhileARunRecords),
             ("noRunBeginsDuringAnErase", testNoRunBeginsDuringAnErase),
             ("notesAreKeptInBackups", testNotesAreKeptInBackups),
+            ("hasRecoveryCodeChecksPresenceWithoutReadingBytes", testHasRecoveryCodeChecksPresenceWithoutReadingBytes),
         ]
     }
 
@@ -273,6 +274,17 @@ enum NoteVaultTests {
             let values = try! url.resourceValues(forKeys: [.isExcludedFromBackupKey])
             TestSupport.expectEqual(values.isExcludedFromBackup, false)
         }
+    }
+
+    private static func testHasRecoveryCodeChecksPresenceWithoutReadingBytes() {
+        let fixture = NoteFixture()
+        try! fixture.vault.makeVault()
+        TestSupport.expect(!fixture.vault.hasRecoveryCode, "reported a recovery code before one existed")
+        _ = try! fixture.vault.makeRecoveryCode()
+        let wrapURL = fixture.directory.appendingPathComponent("recovery-wrap")
+        try! FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: wrapURL.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: wrapURL.path) }
+        TestSupport.expect(fixture.vault.hasRecoveryCode, "stat-based check should still report an existing recovery-wrap")
     }
 }
 
