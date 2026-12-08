@@ -390,19 +390,20 @@ struct TranscriptAssembler {
 /// The settled text and provisional tail of a transcript as its chunks are joined (ARCHITECTURE.md, section 5,
 /// "Progress"). Each settled word is handed out once, with the dictionary's casing.
 struct ProgressFeed {
-    let entries: [DictionaryEntry]
+    /// The dictation's dictionary, ready to restore casing on every report.
+    let casing: CasingRestorer.Table
     /// The words handed out as settled so far. The casing scan starts afresh after them.
     private var reported = 0
 
-    init(entries: [DictionaryEntry]) {
-        self.entries = entries
+    init(casing: CasingRestorer.Table) {
+        self.casing = casing
     }
 
     /// The report after a chunk that is not the last, when the next chunk starts at sample `next`.
     mutating func report(_ transcript: TranscriptAssembler, next: Int) -> SpeechProgress {
         let words = transcript.words
         let fixed = transcript.settled(nextChunkAt: next, known: reported)
-        let settled = CasingRestorer.settle(words[reported..<fixed].map(\.text), entries: entries)
+        let settled = casing.settle(words[reported..<fixed].map(\.text))
         reported += settled.count
         return SpeechProgress(settled: settled.text, provisional: text(words[reported...]))
     }
@@ -414,7 +415,7 @@ struct ProgressFeed {
     }
 
     private func text(_ words: ArraySlice<HeardWord>) -> String {
-        CasingRestorer.apply(words.map(\.text).joined(separator: " "), entries: entries)
+        casing.apply(words.map(\.text).joined(separator: " "))
     }
 }
 

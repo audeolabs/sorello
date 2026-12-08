@@ -815,6 +815,26 @@ struct EngineTests {
                                                                 boosted: "W0 zorblax w2.")))
     }
 
+    /// The probe's transcripts have the dictionary's casing, the base's and each decode's alike, whether or not the
+    /// dictionary already has the word.
+    @Test func probeStrengthRestoresCasing() async throws {
+        let log = ModelLog()
+        func probe(_ entries: [DictionaryEntry]) async -> Result<StrengthProbe.Result, SpeechFailure>? {
+            let engine = self.engine(log, snapshot: DictionarySnapshot(revision: 1, entries: entries))
+            return await within {
+                do throws(SpeechFailure) {
+                    return .success(try await engine.probeStrength(samples: Self.speech(3), word: "zorblax"))
+                } catch {
+                    return .failure(error)
+                }
+            }
+        }
+        let expected = StrengthProbe.Result(outcome: .recognized(strength: 2), base: "W0 w1 W2.", boosted: "W0 zorblax W2.")
+        #expect(await probe([DictionaryEntry(text: "W2", strength: 1)]) == .success(expected))
+        #expect(await probe([DictionaryEntry(text: "W2", strength: 1), DictionaryEntry(text: "zorblax", strength: 4)])
+            == .success(expected))
+    }
+
     // MARK: - Graph cache
 
     @Test func graphCache() throws {
@@ -822,12 +842,13 @@ struct EngineTests {
         let encoder = BPEEncoder(pieces: FakeModel.pieces)
         var cache = BiasGraphCache()
         func cached(_ revision: UInt64, _ appID: String?, entries: [DictionaryEntry] = entries)
-            -> (phrases: [(tokens: [Int], strength: Float)], graph: BiasGraph?) {
+            -> BiasGraphCache.Prepared {
             cache.cached(for: DictionarySnapshot(revision: revision, entries: entries, appID: appID), encoder: encoder)
         }
 
         let empty = cached(1, nil, entries: [])
         #expect(empty.graph == nil && empty.phrases.isEmpty, "An empty snapshot has no graph and no phrases")
+        #expect(empty.casing.isEmpty, "and no casing to restore")
 
         let global1 = cached(1, nil)
         let global1Again = cached(1, nil)
@@ -860,5 +881,10 @@ struct EngineTests {
         let gRev2Chat = try #require(cached(2, "com.example.chat").graph)
         #expect(gRev2Chat !== gChatRebuilt)
         #expect(cached(1, nil).graph !== gGlobal, "Older revision was dropped when revision 2 arrived")
+
+        // The casing table comes with the graph, from the same entries.
+        #expect(cached(3, nil, entries: [DictionaryEntry(text: "Zorblax", strength: 1)]).casing.apply("a zorblax") == "a Zorblax")
+        #expect(cached(3, nil).casing.apply("a zorblax") == "a Zorblax", "Same revision and app: the cached table")
+        #expect(cached(4, nil).casing.apply("a zorblax") == "a zorblax", "A new revision makes a new one")
     }
 }

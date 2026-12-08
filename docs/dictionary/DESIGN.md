@@ -535,8 +535,8 @@ decode, including at most 10 symbols per frame. The differences:
 
 Each transcription decodes with one immutable `DictionarySnapshot`
 (entries, revision and the app of §3.6), taken when its stream opens. The
-graph is built on the engine's executor and cached by revision and app
-(`BiasGraphCache`, §3.6). (`DictionaryStore.snapshot(for:)`,
+graph and the casing table (§1.4) are built on the engine's executor and
+cached by revision and app (`BiasGraphCache`, §3.6). (`DictionaryStore.snapshot(for:)`,
 `DictionaryStore.swift`; `SpeechEngine.work(for:model:)`,
 `Sources/SpeechEngine/SpeechEngine.swift`; `EngineTests.dictionarySnapshotIsTakenAtOpen`)
 
