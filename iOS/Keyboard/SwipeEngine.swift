@@ -121,17 +121,14 @@ final class SwipeEngine: @unchecked Sendable {
     }
 
     /// Loads `lexicon.bin` (memory-mapped, checked as the bundle's `validation` says) and `SwipeEncoder.mlmodelc`
-    /// (CPU only) from the bundle, with the decoder settings of its `bundle.json`, and runs the encoder once to check
-    /// its output. Slow: call off the main thread.
+    /// (CPU only, its inputs and output checked as `CoreMLSwipeEncoder` says) from the bundle, with the decoder
+    /// settings of its `bundle.json`. Slow: call off the main thread.
     static func load(from bundle: SwipeBundle) throws -> SwipeEngine {
         guard let config = bundle.swipe else { throw SwipeEngineError.invalidSettings }
         let directory = bundle.directory
         let lexicon = try SwipeLexicon(data: Data(contentsOf: directory.appendingPathComponent("lexicon.bin"),
                                                   options: .alwaysMapped), validation: bundle.validation)
         let encoder = try CoreMLSwipeEncoder(url: directory.appendingPathComponent("SwipeEncoder.mlmodelc"))
-        let probe = try encoder.logProbs(trajectory: [Float](repeating: 0, count: SwipeResampler.points * 2),
-                                         keys: [Float](repeating: 0, count: 52))
-        guard probe.count == CoreMLSwipeEncoder.frames * SwipeDecoder.columns else { throw SwipeEngineError.invalidOutput }
         return SwipeEngine(encoder: encoder, lexicon: lexicon, config: config)
     }
 
@@ -157,10 +154,19 @@ final class SwipeEngine: @unchecked Sendable {
 }
 
 /// `SwipeEncoder.mlmodelc`: inputs `traj` Float32 [1, 64, 2] and `keys` Float32 [1, 26, 2], output
-/// `log_probs` Float32 [1, 32, 27]; CPU only.
+/// `log_probs` Float32 [1, 32, 27]; CPU only. The initializer checks the inputs' shapes and the output's shape
+/// from the model's description; only a model that does not declare the output's shape is run once, on zeros,
+/// to check it. The input arrays and their feature provider are made once and refilled on each call (the keys
+/// only when they change), so one encoder serves one caller at a time (the main thread).
 final class CoreMLSwipeEncoder: SwipeEncoding {
     static let frames = 32
+    private static let outputShape = [1, frames, SwipeDecoder.columns]
     private let model: MLModel
+    private let trajectory: MLMultiArray
+    private let keys: MLMultiArray
+    private let input: MLDictionaryFeatureProvider
+    /// The values `keys` holds; nil until the first call writes them.
+    private var currentKeys: [Float]?
 
     init(url: URL) throws {
         let configuration = MLModelConfiguration()
@@ -170,7 +176,21 @@ final class CoreMLSwipeEncoder: SwipeEncoding {
         let outputs = model.modelDescription.outputDescriptionsByName
         guard Self.isArray(inputs["traj"], shape: [1, SwipeResampler.points, 2]),
               Self.isArray(inputs["keys"], shape: [1, 26, 2]),
-              outputs["log_probs"]?.type == .multiArray else { throw SwipeEngineError.invalidModel }
+              let output = outputs["log_probs"], output.type == .multiArray else { throw SwipeEngineError.invalidModel }
+        trajectory = try Self.array(shape: [1, SwipeResampler.points, 2])
+        keys = try Self.array(shape: [1, 26, 2])
+        input = try MLDictionaryFeatureProvider(dictionary: [
+            "traj": MLFeatureValue(multiArray: trajectory),
+            "keys": MLFeatureValue(multiArray: keys),
+        ])
+        let declared = output.multiArrayConstraint?.shape.map(\.intValue) ?? []
+        if declared.isEmpty {
+            let probe = try logProbs(trajectory: [Float](repeating: 0, count: SwipeResampler.points * 2),
+                                     keys: [Float](repeating: 0, count: 52))
+            guard probe.count == Self.frames * SwipeDecoder.columns else { throw SwipeEngineError.invalidOutput }
+        } else if declared != Self.outputShape {
+            throw SwipeEngineError.invalidModel
+        }
     }
 
     private static func isArray(_ description: MLFeatureDescription?, shape: [Int]) -> Bool {
@@ -180,26 +200,41 @@ final class CoreMLSwipeEncoder: SwipeEncoding {
 
     func logProbs(trajectory: [Float], keys: [Float]) throws -> [Double] {
         guard trajectory.count == SwipeResampler.points * 2, keys.count == 52 else { throw SwipeEngineError.invalidOutput }
-        let input = try MLDictionaryFeatureProvider(dictionary: [
-            "traj": MLFeatureValue(multiArray: Self.array(trajectory, shape: [1, SwipeResampler.points, 2])),
-            "keys": MLFeatureValue(multiArray: Self.array(keys, shape: [1, 26, 2])),
-        ])
+        try Self.fill(self.trajectory, with: trajectory)
+        if keys != currentKeys {
+            // Forgotten first, so a failed write is never taken for the keys' values.
+            currentKeys = nil
+            try Self.fill(self.keys, with: keys)
+            currentKeys = keys
+        }
         let output = try model.prediction(from: input)
         guard let logProbs = output.featureValue(for: "log_probs")?.multiArrayValue,
-              logProbs.shape.map(\.intValue) == [1, Self.frames, SwipeDecoder.columns] else {
+              logProbs.shape.map(\.intValue) == Self.outputShape else {
             throw SwipeEngineError.invalidOutput
+        }
+        let count = Self.frames * SwipeDecoder.columns
+        let strides = logProbs.strides.map(\.intValue)
+        if logProbs.dataType == .float32, strides == [count, SwipeDecoder.columns, 1] {
+            return logProbs.withUnsafeBufferPointer(ofType: Float.self) { buffer in
+                (0 ..< count).map { Double(buffer[$0]) }
+            }
         }
         // Contiguous Float32 whatever the output's strides or type.
         return MLShapedArray<Float>(converting: logProbs).scalars.map(Double.init)
     }
 
-    private static func array(_ values: [Float], shape: [Int]) throws -> MLMultiArray {
+    /// A Float32 array of `shape`, zeros.
+    private static func array(shape: [Int]) throws -> MLMultiArray {
         let array = try MLMultiArray(shape: shape.map { NSNumber(value: $0) }, dataType: .float32)
-        try array.withUnsafeMutableBufferPointer(ofType: Float.self) { buffer, strides in
-            // A fresh array is contiguous in row-major order.
-            guard strides.last == 1, buffer.count == values.count else { throw SwipeEngineError.invalidModel }
-            for (index, value) in values.enumerated() { buffer[index] = value }
-        }
+        try fill(array, with: [Float](repeating: 0, count: shape.reduce(1, *)))
         return array
+    }
+
+    private static func fill(_ array: MLMultiArray, with values: [Float]) throws {
+        try array.withUnsafeMutableBufferPointer(ofType: Float.self) { buffer, strides in
+            // An array made by `array(shape:)` is contiguous in row-major order.
+            guard strides.last == 1, buffer.count == values.count else { throw SwipeEngineError.invalidModel }
+            _ = buffer.update(from: values)
+        }
     }
 }

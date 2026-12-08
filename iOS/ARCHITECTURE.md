@@ -3986,7 +3986,10 @@ values, the lexicon a model was made for) and the data's length but reads no
 entry, except the swipe lexicon's edges, which it walks to rank the keys.
 The mapped pages of a word list or model are then read only when used, and
 stay clean and evictable. Any other directory, and every test, gets full
-validation.
+validation. The encoder's output shape is checked from the model's
+description; only a model that does not declare it is run once, on zeros,
+when it loads. `CoreMLSwipeEncoder` makes its input arrays once and refills
+them on each swipe (the keys only when they change).
 
 **Inserting a swiped word** (`KeyboardEditor.insertSwipe`):
 

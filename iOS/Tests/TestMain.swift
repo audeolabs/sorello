@@ -76,6 +76,7 @@ struct SorelloIOSTests {
             ("KeyAlternates", KeyAlternatesTests.tests),
             ("LFBinaryFile", LFBinaryFileTests.tests),
             ("SwipeCore", SwipeCoreTests.tests),
+            ("SwipeEncoder", SwipeEncoderTests.tests),
             ("TapCore", TapCoreTests.tests),
             ("AutocorrectSettings", AutocorrectSettingsTests.tests),
             ("AutocorrectEditor", AutocorrectEditorTests.tests),
