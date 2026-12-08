@@ -1022,8 +1022,12 @@ synthetic source in self-test builds, a fake in tests.
 - **The runtime** is the shared `SpeechEngine` over the model the app carries
   in `Model/` (the build the pin lists for iOS, which the build checked),
   loaded where it lies: no store, no copy and no download
-  ([../ARCHITECTURE.md](../ARCHITECTURE.md), section 13). The engine checks
-  every file against the manifest each time it loads. The app can transcribe
+  ([../ARCHITECTURE.md](../ARCHITECTURE.md), section 13). Each time it loads,
+  the engine checks the manifest, that every file it lists is in `Model/`
+  as a regular file, and the native files' tensors, but does not hash the
+  files: the app's bundle is code-signed and read-only, and the build
+  checked their SHA-256 before signing it (`SpeechEngine(carriedModel:)`).
+  A directory outside the app's bundle would be hashed in full. The app can transcribe
   only when it carries the model and runs on arm64; otherwise the model is
   unavailable. The engine's failures become the app's own: a cancellation is
   a `CancellationError`, a failed preparation `.modelFailed`, and any other
@@ -2550,8 +2554,9 @@ unchanged and always wins.
   - The keyboard does not touch the audio session; it only reads the
     current route's outputs for the held microphone.
 - **Transcription.** The keyboard's `SpeechEngine` over the app's
-  `Model/`, loaded where it lies with no store, on `.neuralEngine`, with an
-  empty dictionary (the entries never leave the app, invariant 7).
+  `Model/`, loaded where it lies with no store and checked as the app checks
+  it, without hashing ([Transcription](#transcription)), on `.neuralEngine`,
+  with an empty dictionary (the entries never leave the app, invariant 7).
   - Loading starts at the tap, beside capture, so preparation overlaps the
     speech. Once the model is ready, a stream (`openStream` with
     `reportsProgress` only, so the record can mark `firstChunkDecoded`: the
