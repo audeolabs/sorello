@@ -23,6 +23,8 @@ final class SyntheticCapture: HostCapture {
     private let feeder: SyntheticFeeder
     private var keepAlive: AVAudioEngine?
     private var activatedSession = false
+    /// Increases with every request and stop.
+    private var request: UInt64 = 0
     private var lastRestartAttempt = Date.distantPast
     private var requested = AudioSessionTuning.Requested()
     /// Nil: no route is reported.
@@ -35,7 +37,7 @@ final class SyntheticCapture: HostCapture {
 
     init(samples: [Float], buffer: DictationSampleBuffer, deliver: @escaping @Sendable (CaptureEvent) -> Void,
          headphones: Headphones?, useBuiltInMicrophone: @escaping @MainActor () -> Bool) {
-        pipeline = CapturePipeline(buffer: buffer, converter: SyntheticSource(samples: samples), deliver: deliver)
+        pipeline = CapturePipeline(buffer: buffer, makeConverter: { SyntheticSource(samples: samples) }, deliver: deliver)
         feeder = SyntheticFeeder(pipeline: pipeline)
         self.headphones = headphones
         self.useBuiltInMicrophone = useBuiltInMicrophone
@@ -55,28 +57,32 @@ final class SyntheticCapture: HostCapture {
 
     var lastBufferAt: Date? { feeder.isRunning ? pipeline.clock.lastBufferAt : nil }
 
-    func start() throws {
+    /// Starts at once, but reports on the next turn of the main queue, as the microphone reports from its audio queue,
+    /// so self-tests run the session core's asynchronous start.
+    func start(completion: @escaping CaptureCompletion) {
         stop()
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-        requested = AudioSessionTuning.requestPreferences(on: session)
-        try session.setActive(true)
-        activatedSession = true
         do {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            requested = AudioSessionTuning.requestPreferences(on: session)
+            try session.setActive(true)
+            activatedSession = true
             try startInput()
         } catch {
             stop()
-            throw error
+            return report(false, completion)
         }
+        report(true, completion)
     }
 
-    func restart() throws {
-        guard activatedSession else { throw SyntheticError.noSession }
+    func restart(completion: @escaping CaptureCompletion) {
+        guard activatedSession else { return report(false, completion) }
         stopInput()
-        try startInput()
+        report((try? startInput()) != nil, completion)
     }
 
     func stop() {
+        request &+= 1
         stopInput()
         guard activatedSession else { return }
         activatedSession = false
@@ -84,9 +90,19 @@ final class SyntheticCapture: HostCapture {
     }
 
     /// The synthetic input has no microphone to choose: only the simulated route follows the choice.
-    func reconfigure() throws {
-        guard activatedSession else { throw SyntheticError.noSession }
+    func reconfigure(completion: @escaping CaptureCompletion) {
+        guard activatedSession else { return report(false, completion) }
         onCaptureRouteChanged?(route)
+        report(true, completion)
+    }
+
+    /// On the next turn of the main queue; a stop or a later request meanwhile makes it false.
+    private func report(_ running: Bool, _ completion: @escaping CaptureCompletion) {
+        request &+= 1
+        let request = self.request
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated { completion(running && self?.request == request) }
+        }
     }
 
     var needsReconfiguration: Bool { false }
@@ -152,7 +168,6 @@ final class SyntheticCapture: HostCapture {
         }
     }
 
-    private enum SyntheticError: Error { case noSession }
 }
 
 /// One 100 ms tick of the synthetic input, timestamped like a tap buffer: it covers the 100 ms before it
@@ -168,9 +183,9 @@ private struct SyntheticTick: CaptureInput {
     }
 }
 
-/// The recording as a pipeline "converter": each tick yields the next frames of the file (then silence),
-/// and every dictation boundary rewinds it. Frames trimmed before a recording's begin are never
-/// produced, so each dictation hears the file from its start.
+/// The recording as a pipeline "converter": each tick yields the next frames of the file (then silence). The pipeline
+/// makes one for every recording, and frames trimmed before a recording's begin are never produced, so each
+/// dictation hears the file from its start.
 private final class SyntheticSource: SampleConverter {
     static let chunk = Int(DictationSampleBuffer.sampleRate / 10)
 
@@ -190,8 +205,6 @@ private final class SyntheticSource: SampleConverter {
         position += tick.frameCount
         return chunk
     }
-
-    func reset() { position = 0 }
 }
 
 /// Drives the pipeline every 100 ms on its own serial queue, as an input tap would.

@@ -122,7 +122,7 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
             microphone.onRoutingChanged = { [weak self] routing in
                 if self?.microphoneRouting != routing { self?.microphoneRouting = routing }
             }
-            microphone.router.setDesired(preferences.useBuiltInMicrophone)
+            microphone.setUseBuiltInMicrophone(preferences.useBuiltInMicrophone)
         }
         #if SORELLO_SELFTEST
         if let syntheticCapture = capture as? SyntheticCapture {
@@ -199,7 +199,7 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
     func toggleSessionFromControl() async -> SessionControlStep {
         launch()
         guard let core else { return .unavailable }
-        switch core.controlToggleSession() {
+        switch await core.controlToggleSession() {
         case .ended:
             return .done
         case .started:
@@ -273,7 +273,7 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
         guard value != preferences.useBuiltInMicrophone else { return }
         preferences.useBuiltInMicrophone = value
         settings.settings?.useBuiltInMicrophone = value
-        (core?.capture as? MicrophoneCapture)?.router.setDesired(value)
+        (core?.capture as? MicrophoneCapture)?.setUseBuiltInMicrophone(value)
         core?.captureSettingsChanged()
     }
 

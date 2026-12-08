@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 
 /// RMS in dBFS mapped onto the speaker's own range, with a fast attack and a release that still falls between
@@ -44,16 +45,33 @@ struct LevelMeter {
         LevelMeter(sampleRate: sampleRate, gateDB: gateDB - 15, peakFloorDB: peakFloorDB - 15)
     }
 
-    mutating func update<Samples: Collection>(with samples: Samples) where Samples.Element == Float {
-        guard !samples.isEmpty else { return }
+    /// Root mean square of `samples`, 0 when there are none. Pure, so a caller can compute it before taking a lock
+    /// and hand it to `update(rms:count:)`.
+    static func rms<Samples: Collection>(of samples: Samples) -> Float where Samples.Element == Float {
+        guard !samples.isEmpty else { return 0 }
+        if let rms = samples.withContiguousStorageIfAvailable({ storage -> Float in
+            var rms: Float = 0
+            vDSP_rmsqv(storage.baseAddress!, 1, &rms, vDSP_Length(storage.count))
+            return rms
+        }) {
+            return rms
+        }
         var sumOfSquares: Float = 0
         for sample in samples { sumOfSquares += sample * sample }
-        let rms = (sumOfSquares / Float(samples.count)).squareRoot()
-        guard rms.isFinite else { return }
+        return (sumOfSquares / Float(samples.count)).squareRoot()
+    }
+
+    mutating func update<Samples: Collection>(with samples: Samples) where Samples.Element == Float {
+        update(rms: Self.rms(of: samples), count: samples.count)
+    }
+
+    /// One block of `count` samples whose RMS is `rms` (`rms(of:)`).
+    mutating func update(rms: Float, count: Int) {
+        guard count > 0, rms.isFinite else { return }
         let levelDB = 20 * log10f(max(rms, 0.000_01))
-        sincePeak += Float(samples.count) / sampleRate
+        sincePeak += Float(count) / sampleRate
         if sincePeak > Self.peakHold {
-            peakDB -= Self.peakDecayDBPerSecond * min(sincePeak - Self.peakHold, Float(samples.count) / sampleRate)
+            peakDB -= Self.peakDecayDBPerSecond * min(sincePeak - Self.peakHold, Float(count) / sampleRate)
         }
         if levelDB >= peakDB {
             peakDB = levelDB

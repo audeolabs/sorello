@@ -7,6 +7,7 @@ enum HostSessionNoteTests {
     static var tests: [TestCase] {
         [
             ("inAppStartPreparesThenRecords", isolated(testInAppStartPreparesThenRecords)),
+            ("noteControlAnswersOnceTheBackgroundStartReports", isolated(testNoteControlAnswersOnceTheBackgroundStartReports)),
             ("piecesAreWrittenAsTheyArrive", isolated(testPiecesAreWrittenAsTheyArrive)),
             ("aNoteHasNoDictationCap", isolated(testANoteHasNoDictationCap)),
             ("keyboardRecordsWaitForTheNote", isolated(testKeyboardRecordsWaitForTheNote)),
@@ -543,6 +544,40 @@ enum HostSessionNoteTests {
         let bare = CoreHarness()
         defer { bare.cleanup() }
         TestSupport.expectEqual(bare.core.userStartNote(.newNote), .failed(.storageFailed))
+    }
+
+    /// The "Voice Note" control's intent waits for the capture start it made: the note records when it returns, or,
+    /// when iOS refuses the start, the press asks for the app.
+    @MainActor
+    private static func testNoteControlAnswersOnceTheBackgroundStartReports() {
+        let (h, _) = harness(launch: false)
+        defer { h.cleanup() }
+        h.clock.isForeground = false
+        h.core.launch()
+        h.capture.defersCompletions = true
+        h.clock.controlRunning = true
+        defer { h.clock.controlRunning = false }
+        var outcome: NoteStartOutcome?
+        Task { @MainActor in outcome = await h.core.controlToggleNote(.newNote) }
+        _ = TestSupport.waitUntil(timeout: 0.2) { outcome != nil }
+        TestSupport.expectEqual(outcome, nil)
+        h.capture.finishRequests()
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { outcome != nil }, "the control never returned")
+        TestSupport.expectEqual(outcome, .startedInBackground)
+        TestSupport.expectEqual(h.status?.voiceNote?.phase, .recording)
+        h.core.userEndSession()
+        h.completeTail()
+        waitFor("the stream never finished") { h.noteStream.finishCount == 1 }
+        h.noteStream.complete(.success(""))
+        waitFor("the note never ended") { h.core.voiceNote == nil }
+
+        outcome = nil
+        Task { @MainActor in outcome = await h.core.controlToggleNote(.newNote) }
+        _ = TestSupport.waitUntil(timeout: 0.2) { outcome != nil }
+        h.capture.finishRequests(running: false)
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { outcome != nil }, "the control never returned")
+        TestSupport.expectEqual(outcome, .needsApp(.foreground))
+        TestSupport.expectEqual(h.core.session, .inactive)
     }
 
     /// The control starts a session and a note in the background, as the session control starts a session; the next

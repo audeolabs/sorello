@@ -99,6 +99,13 @@ final class HostSessionCore {
     /// When the current engine started, the baseline for starvation before its first buffer.
     private var captureStartedAt: Date?
     private var recoveriesWithoutInput = 0
+    /// The capture start, restart or reconfiguration whose completion is awaited, nil when none is; supervision
+    /// waits for it. Requests are numbered, so a completion for one that a later request or the session's end
+    /// replaced is ignored.
+    private var captureRequest: UInt64?
+    private var captureRequests: UInt64 = 0
+    /// `captureSettled()` callers, resumed once no capture request is awaited.
+    private var captureSettledWaiters: [CheckedContinuation<Void, Never>] = []
     /// Sample growth of the recording, to detect a recording that stopped receiving audio.
     private var recordingProgress: (generation: UInt64, duration: TimeInterval, since: Date)?
     /// A memory warning not yet acted on: the model is released once nothing uses it.
@@ -368,8 +375,19 @@ final class HostSessionCore {
     // MARK: Session control (ARCHITECTURE.md, "Session control")
 
     /// A press of the session control, which iOS runs as an `AudioRecordingIntent` after authenticating the user:
-    /// ends a starting or active session, or starts one, in the background when the app is there.
-    func controlToggleSession() -> SessionControlOutcome {
+    /// ends a starting or active session, or starts one, in the background when the app is there. Returns once the
+    /// capture start it made has reported, so the intent sees the session it started running, or ended.
+    func controlToggleSession() async -> SessionControlOutcome {
+        let outcome = toggleSessionFromControl()
+        await captureSettled()
+        // A capture start iOS refused ended the session as a failed start.
+        guard outcome == .startedInBackground, session != .active else { return outcome }
+        let now = environment.now()
+        defer { flush(now) }
+        return requestForegroundStart(now)
+    }
+
+    private func toggleSessionFromControl() -> SessionControlOutcome {
         let now = environment.now()
         defer { flush(now) }
         guard isLaunched else { return requestForegroundStart(now) }
@@ -387,8 +405,8 @@ final class HostSessionCore {
         guard !isLocked, capture.permission == .granted else { return requestForegroundStart(now) }
         transcriber.prepare()
         startSession(now, inBackground: true)
-        // A capture start iOS refused ended the session as a failed start.
-        return session == .active ? .startedInBackground : requestForegroundStart(now)
+        // A capture start iOS refused at once ended the session as a failed start.
+        return session == .inactive ? requestForegroundStart(now) : .startedInBackground
     }
 
     /// The background start's Live Activity does not show: the session ends at once, as the user's End, and the
@@ -450,28 +468,41 @@ final class HostSessionCore {
     }
 
     /// The "Voice Note" control, which iOS runs as an `AudioRecordingIntent` after authenticating the user: stops the
-    /// note that prepares or records, or starts one, starting a session as `controlToggleSession` does.
-    func controlToggleNote(_ target: NoteRunTarget) -> NoteStartOutcome {
+    /// note that prepares or records, or starts one, starting a session as `controlToggleSession` does. Returns once
+    /// the capture start it made has reported.
+    func controlToggleNote(_ target: NoteRunTarget) async -> NoteStartOutcome {
+        let (outcome, backgroundNote) = toggleNoteFromControl(target)
+        await captureSettled()
+        guard let generation = backgroundNote else { return outcome }
         let now = environment.now()
         defer { flush(now) }
-        guard isLaunched else { return .needsApp(.foreground) }
-        if isNoteInProgress {
-            stopNote(.stopped, now)
-            return .stopped
-        }
-        guard note == nil else { return .busy }
-        liftLatchIfIntentProvesUnlock(now)
-        guard !isLocked else { return .needsApp(.locked) }
-        if noteForeground(now) { return startNoteInFront(target, now) }
-        if session != .inactive { return startNote(target, now) }
-        // The prompt and "Microphone off" need the app.
-        guard capture.permission == .granted else { return .needsApp(.microphone) }
-        if let refused = beginNote(target, now) { return refused }
-        let generation = noteGeneration
-        startSession(now, inBackground: true)
         // A capture start iOS refused ended the session, and the note with it.
         guard session == .active else { return .needsApp(.foreground) }
         return noteOutcome(generation, .startedInBackground)
+    }
+
+    /// The control's outcome, or, for a session started in the background, the note's generation: that outcome waits
+    /// for the capture start.
+    private func toggleNoteFromControl(_ target: NoteRunTarget) -> (NoteStartOutcome, backgroundNote: UInt64?) {
+        func decided(_ outcome: NoteStartOutcome) -> (NoteStartOutcome, backgroundNote: UInt64?) { (outcome, nil) }
+        let now = environment.now()
+        defer { flush(now) }
+        guard isLaunched else { return decided(.needsApp(.foreground)) }
+        if isNoteInProgress {
+            stopNote(.stopped, now)
+            return decided(.stopped)
+        }
+        guard note == nil else { return decided(.busy) }
+        liftLatchIfIntentProvesUnlock(now)
+        guard !isLocked else { return decided(.needsApp(.locked)) }
+        if noteForeground(now) { return decided(startNoteInFront(target, now)) }
+        if session != .inactive { return decided(startNote(target, now)) }
+        // The prompt and "Microphone off" need the app.
+        guard capture.permission == .granted else { return decided(.needsApp(.microphone)) }
+        if let refused = beginNote(target, now) { return decided(refused) }
+        let generation = noteGeneration
+        startSession(now, inBackground: true)
+        return (.startedInBackground, generation)
     }
 
     /// The background start's Live Activity does not show: the session ends as the user's End, as the session
@@ -1166,6 +1197,7 @@ final class HostSessionCore {
             captureFailingSince = nil
             return
         }
+        guard captureRequest == nil else { return }   // the engine is being rebuilt
         let lastInput = [capture.lastBufferAt, captureStartedAt].compactMap { $0 }.max()
         if let lastBuffer = capture.lastBufferAt, let started = captureStartedAt, lastBuffer > started {
             recoveriesWithoutInput = 0
@@ -1178,43 +1210,84 @@ final class HostSessionCore {
         if pending < 0 || pending >= HostSessionPolicy.captureStallGrace { recoverCapture(now) }
     }
 
-    /// Applies changed capture settings in the foreground; the session ends if that fails.
+    /// Applies changed capture settings in the foreground; the session ends if that fails. It replaces a recovery
+    /// in flight, which it rebuilds the engine for anyway.
     private func reconfigureCapture(_ now: Date) {
-        do {
-            try capture.reconfigure()
-        } catch {
-            endSession(.engineFailed, now)
-            return
+        captureFailingSince = nil   // the old engine's; the new one reports its own
+        let capture = self.capture
+        requestCapture({ capture.reconfigure(completion: $0) }) { core, running, now in
+            guard core.session == .active else { return }
+            guard running else {
+                core.endSession(.engineFailed, now)
+                return
+            }
+            core.captureStartedAt = now
+            core.needsPublish = true
         }
-        captureStartedAt = now
-        captureFailingSince = nil
-        needsPublish = true
     }
 
     /// While the audio session is active the engine may be rebuilt even in the background or locked:
     /// `restart()` never activates anything. In the foreground, unlocked, a full start also reconfigures
     /// the audio session. The session ends if that fails, or if recoveries keep producing no input.
     private func recoverCapture(_ now: Date) {
-        guard session == .active else { return }
+        guard session == .active, captureRequest == nil else { return }
         captureFailingSince = nil
         guard recoveriesWithoutInput < HostSessionPolicy.maxRecoveriesWithoutInput else {
             endSession(.engineFailed, now)
             return
         }
-        do {
-            if environment.isForeground(), !isLocked {
+        let capture = self.capture
+        let fullStart = environment.isForeground() && !isLocked
+        requestCapture({ completion in
+            if fullStart {
                 capture.stop()
-                try capture.start()
+                capture.start(completion: completion)
             } else {
-                try capture.restart()
+                capture.restart(completion: completion)
             }
-        } catch {
-            endSession(.engineFailed, now)
-            return
+        }) { core, running, now in
+            guard core.session == .active else { return }
+            guard running else {
+                core.endSession(.engineFailed, now)
+                return
+            }
+            core.recoveriesWithoutInput += 1
+            core.captureStartedAt = now
+            core.needsPublish = true
         }
-        recoveriesWithoutInput += 1
-        captureStartedAt = now
-        needsPublish = true
+    }
+
+    /// Issues a capture start, restart or reconfiguration through `issue`. `completed` runs when it reports, unless
+    /// the session ended or another request replaced it meanwhile; a report that arrives later than the call is
+    /// published at once.
+    private func requestCapture(_ issue: (@escaping CaptureCompletion) -> Void,
+                                completed: @escaping @MainActor (HostSessionCore, _ running: Bool, _ now: Date) -> Void) {
+        captureRequests &+= 1
+        let request = captureRequests
+        captureRequest = request
+        var issuing = true
+        issue { [weak self] running in
+            guard let self, self.captureRequest == request else { return }
+            self.captureRequest = nil
+            let now = self.environment.now()
+            completed(self, running, now)
+            if !issuing { self.flush(now) }
+            self.resumeCaptureSettledWaiters()
+        }
+        issuing = false
+    }
+
+    /// Returns once no capture start, restart or reconfiguration is awaited: at once when none is.
+    func captureSettled() async {
+        guard captureRequest != nil else { return }
+        await withCheckedContinuation { captureSettledWaiters.append($0) }
+    }
+
+    private func resumeCaptureSettledWaiters() {
+        guard captureRequest == nil, !captureSettledWaiters.isEmpty else { return }
+        let waiters = captureSettledWaiters
+        captureSettledWaiters = []
+        for waiter in waiters { waiter.resume() }
     }
 
     // MARK: Transcription
@@ -1336,20 +1409,25 @@ final class HostSessionCore {
         }
     }
 
+    /// The session stays `starting` until capture reports that it runs.
     private func activateCapture(_ now: Date) {
-        do {
-            try capture.start()
-        } catch {
-            endSession(.startFailed(.audioSessionFailed), now)
-            return
+        let capture = self.capture
+        requestCapture({ capture.start(completion: $0) }) { core, running, now in
+            guard core.session == .starting else { return }
+            guard running else {
+                core.endSession(.startFailed(.audioSessionFailed), now)
+                return
+            }
+            core.session = .active
+            core.captureStartedAt = now
+            core.captureFailingSince = nil
+            core.recoveriesWithoutInput = 0
+            if !core.slot.isInProgress, !core.isNoteInProgress { core.idleSince = now }
+            core.needsPublish = true
+            core.advanceNote(now)
+            // The microphone choice changed in front while the audio session was being configured.
+            if core.capture.needsReconfiguration, core.environment.isForeground() { core.reconfigureCapture(now) }
         }
-        session = .active
-        captureStartedAt = now
-        captureFailingSince = nil
-        recoveriesWithoutInput = 0
-        if !slot.isInProgress, !isNoteInProgress { idleSince = now }
-        needsPublish = true
-        advanceNote(now)
     }
 
     private func endSessionIfIdleExpired(_ now: Date) {
@@ -1381,6 +1459,8 @@ final class HostSessionCore {
         idleSince = nil
         captureFailingSince = nil
         captureStartedAt = nil
+        captureRequest = nil
+        resumeCaptureSettledWaiters()
         recoveriesWithoutInput = 0
         cachedPresence = nil
         levelWriter.clear()

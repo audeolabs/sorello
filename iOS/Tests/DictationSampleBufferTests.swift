@@ -21,6 +21,10 @@ enum DictationSampleBufferTests {
             ("staleRecordingNeverFeedsANewerStream", testStaleRecordingNeverFeedsANewerStream),
             ("discardedRecordingCancelsItsStream", testDiscardedRecordingCancelsItsStream),
             ("streamMatchesTheDrainUnderConcurrentAppends", testStreamMatchesTheDrainUnderConcurrentAppends),
+            ("rmsMatchesTheDefinition", testRMSMatchesTheDefinition),
+            ("levelMeasuresOnlyTheAcceptedSamples", testLevelMeasuresOnlyTheAcceptedSamples),
+            ("recordingTokenFollowsEveryBoundary", testRecordingTokenFollowsEveryBoundary),
+            ("tokenNeverOutlivesItsRecordingUnderConcurrentReads", testTokenNeverOutlivesItsRecordingUnderConcurrentReads),
         ]
     }
 
@@ -383,6 +387,102 @@ enum DictationSampleBufferTests {
         done.wait()
         TestSupport.expectEqual(drained.count, accepted.value * chunk.count)
         TestSupport.expectEqual(buffer.recordedDuration, 0)
+    }
+
+    /// `LevelMeter.rms(of:)` (vDSP on contiguous storage, a loop otherwise) against the definition, computed in double
+    /// precision.
+    private static func testRMSMatchesTheDefinition() {
+        func reference(_ samples: [Float]) -> Float {
+            samples.isEmpty ? 0 : Float((samples.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(samples.count)).squareRoot())
+        }
+        var seed: UInt64 = 7
+        let noise = (0..<4_801).map { _ -> Float in
+            seed = seed &* 6_364_136_223_846_793_005 &+ 1
+            return Float(Int64(bitPattern: seed >> 11) % 2_000 - 1_000) / 1_000
+        }
+        let cases: [[Float]] = [[], [0], [0.5], [-1, 1], tone(1_600, amplitude: 0.3), tone(3_201, amplitude: 1e-4), noise,
+                                [Float](repeating: 0, count: 512)]
+        for samples in cases {
+            let expected = reference(samples)
+            for (kind, measured) in [("array", LevelMeter.rms(of: samples)),
+                                     ("slice", LevelMeter.rms(of: samples[...])),
+                                     ("non-contiguous", LevelMeter.rms(of: samples.lazy.map { $0 }))] {
+                TestSupport.expect(abs(measured - expected) <= max(1e-6, expected * 1e-5),
+                                   "\(kind) RMS of \(samples.count) samples: \(measured), expected \(expected)")
+            }
+        }
+        TestSupport.expect(!LevelMeter.rms(of: [Float.nan, 0]).isFinite, "a NaN sample measured as finite")
+    }
+
+    /// The meter sees exactly what the recording accepted: an append cut short by the cap is measured over the part
+    /// kept, never over the samples it dropped.
+    private static func testLevelMeasuresOnlyTheAcceptedSamples() {
+        let buffer = DictationSampleBuffer(maxDuration: 0.25)   // 4 000 samples
+        var meter = LevelMeter()
+        buffer.begin(requestID: Fixture.requestID)
+        let soft = tone(3_200, amplitude: 0.02)
+        buffer.append(soft, token: buffer.generation)
+        meter.update(with: soft)
+        TestSupport.expectEqual(buffer.level, meter.level)
+        // 800 quiet samples fit; the loud rest is dropped and must not raise the level.
+        let mixed = tone(800, amplitude: 0.02) + [Float](repeating: 0.9, count: 2_400)
+        TestSupport.expectEqual(buffer.append(mixed, token: buffer.generation), .reachedLimit(generation: buffer.generation))
+        meter.update(with: mixed.prefix(800))
+        TestSupport.expectEqual(buffer.level, meter.level)
+        TestSupport.expectEqual(buffer.finish(requestID: Fixture.requestID), soft + mixed.prefix(800))
+    }
+
+    /// The token capture reads without the lock is the recording's while it records and nil otherwise, after every way a
+    /// recording ends.
+    private static func testRecordingTokenFollowsEveryBoundary() {
+        let buffer = DictationSampleBuffer()
+        TestSupport.expectEqual(buffer.recordingToken, nil)
+        TestSupport.expectEqual(buffer.recordingWindow, nil)
+        var generation = buffer.begin(requestID: Fixture.requestID)
+        TestSupport.expectEqual(buffer.recordingToken, generation)
+        TestSupport.expectEqual(buffer.recordingWindow?.token, generation)
+        TestSupport.expect(buffer.close(requestID: Fixture.requestID), "close failed")
+        TestSupport.expectEqual(buffer.recordingToken, generation)   // closing still records its tail
+        _ = buffer.finish(requestID: Fixture.requestID)
+        TestSupport.expectEqual(buffer.recordingToken, nil)
+        TestSupport.expectEqual(buffer.append([0.1], token: generation), .dropped)
+        generation = buffer.begin(requestID: Fixture.requestID)
+        TestSupport.expect(buffer.cancel(requestID: Fixture.requestID), "cancel failed")
+        TestSupport.expectEqual(buffer.recordingToken, nil)
+        TestSupport.expectEqual(buffer.recordingWindow, nil)
+        generation = buffer.begin(requestID: Fixture.requestID)
+        let next = buffer.begin(requestID: Fixture.otherRequestID)
+        TestSupport.expectEqual(buffer.recordingToken, next)
+        TestSupport.expectEqual(buffer.append([0.1], token: generation), .dropped)
+        buffer.cancelAll()
+        TestSupport.expectEqual(buffer.recordingToken, nil)
+        TestSupport.expectEqual(buffer.recordingWindow, nil)
+    }
+
+    /// A reader on another thread, as the tap is, never sees a token for a recording that has already ended: once
+    /// `cancel` returns, every later read is nil or a newer recording's.
+    private static func testTokenNeverOutlivesItsRecordingUnderConcurrentReads() {
+        let buffer = DictationSampleBuffer()
+        let ended = Locked<UInt64>(0)
+        let stale = Locked<Int>(0)
+        let stop = Locked<Bool>(false)
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            while !stop.current {
+                let floor = ended.current
+                if let token = buffer.recordingWindow?.token, token <= floor { stale.update { $0 += 1 } }
+                if let token = buffer.recordingToken, token <= floor { stale.update { $0 += 1 } }
+            }
+            done.signal()
+        }
+        for _ in 0..<20_000 {
+            let generation = buffer.begin(requestID: Fixture.requestID)
+            _ = buffer.cancel(requestID: Fixture.requestID)
+            ended.update { $0 = generation }
+        }
+        stop.update { $0 = true }
+        done.wait()
+        TestSupport.expectEqual(stale.current, 0)
     }
 
     private final class LockedCounter: @unchecked Sendable {

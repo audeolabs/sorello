@@ -1,8 +1,10 @@
 import Foundation
+import Synchronization
 
 /// Collects 16 kHz mono samples for the one request that is recording. The audio tap appends from
 /// its own thread for the whole session; anything it delivers while no request is recording is
-/// dropped on the spot and never retained. One lock owns all sample mutation.
+/// dropped on the spot and never retained. One lock owns all sample mutation; whether a request is recording is
+/// also published lock-free, so the tap's idle path takes no lock.
 ///
 /// A voice note's recording keeps no samples (ARCHITECTURE.md, "Recording"): it feeds its stream, measures the level
 /// and counts, and has no cap, so `finishRecording` hands back only the stream.
@@ -24,6 +26,9 @@ final class DictationSampleBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var requestID: UUID?
     private var currentGeneration: UInt64 = 0
+    /// The recording token, 0 while idle (generations start at 1). Written under the lock whenever `requestID` or
+    /// `currentGeneration` changes, so a load that sees 0 is as current as a locked read.
+    private let liveToken = Atomic<UInt64>(0)
     private var samples: [Float] = []
     /// Samples accepted for the recording, kept or not.
     private var count = 0
@@ -55,12 +60,17 @@ final class DictationSampleBuffer: @unchecked Sendable {
     /// reads it before converting a buffer and hands it back to `append(_:token:)`, which drops the
     /// samples unless it still matches under the lock. Converted audio therefore never crosses a
     /// boundary, even when finish, cancel or begin runs during the conversion.
-    var recordingToken: UInt64? { locked { requestID == nil ? nil : currentGeneration } }
+    var recordingToken: UInt64? {
+        let token = liveToken.load(ordering: .acquiring)
+        return token == 0 ? nil : token
+    }
 
     /// The recording token with its capture-time boundaries, read in one step. Capture keeps only frames
     /// captured at or after `begin` and, once the recording is closing, before `end`.
+    /// Lock-free while idle.
     var recordingWindow: RecordingWindow? {
-        locked { requestID == nil ? nil : RecordingWindow(token: currentGeneration, begin: beginHostTime, end: endHostTime) }
+        guard liveToken.load(ordering: .acquiring) != 0 else { return nil }
+        return locked { requestID == nil ? nil : RecordingWindow(token: currentGeneration, begin: beginHostTime, end: endHostTime) }
     }
 
     var recordedDuration: TimeInterval { locked { Double(count) / Self.sampleRate } }
@@ -81,6 +91,7 @@ final class DictationSampleBuffer: @unchecked Sendable {
             self.stream = stream
             self.keepsSamples = keepsSamples
             currentGeneration += 1
+            liveToken.store(currentGeneration, ordering: .releasing)
             beginHostTime = hostClock()
             if keepsSamples { samples.reserveCapacity(min(maxSampleCount, Int(30 * Self.sampleRate))) }
             return currentGeneration
@@ -89,17 +100,21 @@ final class DictationSampleBuffer: @unchecked Sendable {
 
     @discardableResult
     func append<Samples: Collection>(_ newSamples: Samples) -> AppendOutcome where Samples.Element == Float {
-        locked {
-            appendLocked(newSamples)
+        let rms = LevelMeter.rms(of: newSamples)
+        return locked {
+            appendLocked(newSamples, rms: rms)
         }
     }
 
     /// Appends only if `token` (read from `recordingToken` before converting) still names the recording.
     @discardableResult
     func append<Samples: Collection>(_ newSamples: Samples, token: UInt64) -> AppendOutcome where Samples.Element == Float {
-        locked {
+        guard liveToken.load(ordering: .acquiring) == token else { return .dropped }
+        // Measured before taking the lock, which the main thread also takes.
+        let rms = LevelMeter.rms(of: newSamples)
+        return locked {
             guard requestID != nil, currentGeneration == token else { return .dropped }
-            return appendLocked(newSamples)
+            return appendLocked(newSamples, rms: rms)
         }
     }
 
@@ -149,14 +164,24 @@ final class DictationSampleBuffer: @unchecked Sendable {
         locked { reset() }
     }
 
-    private func appendLocked<Samples: Collection>(_ newSamples: Samples) -> AppendOutcome where Samples.Element == Float {
+    /// `rms` is that of all of `newSamples`; only the append that reaches the cap measures again.
+    private func appendLocked<Samples: Collection>(_ newSamples: Samples, rms: Float) -> AppendOutcome where Samples.Element == Float {
         guard requestID != nil, !newSamples.isEmpty, !keepsSamples || count < maxSampleCount else { return .dropped }
         let isFirst = count == 0
-        let accepted = Array(keepsSamples ? newSamples.prefix(maxSampleCount - count) : newSamples.prefix(newSamples.count))
+        let accepted: [Float]
+        let acceptedRMS: Float
+        if !keepsSamples || newSamples.count <= maxSampleCount - count {
+            // The tap's own array, shared rather than copied.
+            accepted = newSamples as? [Float] ?? Array(newSamples)
+            acceptedRMS = rms
+        } else {
+            accepted = Array(newSamples.prefix(maxSampleCount - count))
+            acceptedRMS = LevelMeter.rms(of: accepted)
+        }
         if keepsSamples { samples.append(contentsOf: accepted) }
         count += accepted.count
         stream?.append(accepted)
-        meter.update(with: accepted)
+        meter.update(rms: acceptedRMS, count: accepted.count)
         if keepsSamples, count >= maxSampleCount { return .reachedLimit(generation: currentGeneration) }
         return isFirst ? .started(generation: currentGeneration) : .accepted
     }
@@ -165,6 +190,7 @@ final class DictationSampleBuffer: @unchecked Sendable {
         stream?.cancel()
         stream = nil
         requestID = nil
+        liveToken.store(0, ordering: .releasing)
         endHostTime = nil
         samples = []
         count = 0
