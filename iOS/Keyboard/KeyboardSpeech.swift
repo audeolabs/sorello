@@ -5,8 +5,9 @@ import Foundation
 import SpeechEngine
 
 /// The keyboard's `SpeechEngine` over the model the app carries (ARCHITECTURE.md, "In-keyboard dictation (experiment)",
-/// Transcription): loaded where it lies in the app, with no store, on the Neural Engine, with an empty dictionary (the
-/// entries never leave the app). It stays loaded while this keyboard instance is visible, so the next dictation starts
+/// Transcription): loaded where it lies in the app, with no store and without hashing its files again (the app's
+/// signed bundle, `SpeechEngine(carriedModel:)`), on the Neural Engine, with an empty dictionary (the entries never
+/// leave the app). It stays loaded while this keyboard instance is visible, so the next dictation starts
 /// warm, and is released when asked once any model work has ended. A new engine is made, and a new attempt touches it,
 /// only after the last attempt's model work has ended.
 @MainActor
@@ -38,8 +39,7 @@ final class KeyboardSpeech {
     func engineWhenFree() async -> SpeechEngine? {
         guard await work.waitUntilFree(), !Task.isCancelled else { return nil }
         if let engine { return engine }
-        let engine = SpeechEngine(modelDirectory: modelDirectory, storeDirectory: nil, compute: .neuralEngine,
-                                  dictionary: { _ in .empty })
+        let engine = SpeechEngine(carriedModel: modelDirectory, compute: .neuralEngine, dictionary: { _ in .empty })
         self.engine = engine
         warmth.made(ObjectIdentifier(engine))
         return engine

@@ -423,8 +423,12 @@ tuned there:
   Core ML's Neural Engine cache is keyed by the model file's path and
   identity: a copy that is never rewritten stays warm across app updates
   that keep the model. Each file's SHA-256 is checked against the
-  manifest before loading. The CPU fallback loads the same copy, so both
-  paths share one store and one check. The manifest's `compute_units`
+  manifest before loading, every time the model loads. The CPU fallback
+  loads the same copy, so both paths share one store and one check.
+  Every bundle the Mac loads is checked so: the store's copy, the app's
+  own copy, and the bundle the `sorello` command or
+  `sorello-transcribe --model` is given. Only the iPhone app skips the
+  hashing, for the model in its own signed bundle (section 13). The manifest's `compute_units`
   records how the model was exported; nothing reads it. How the model
   gets into the store is under "Getting the model" below.
 - Audio is cut into 15 s chunks that overlap by 2 s and are joined on a
@@ -1622,6 +1626,18 @@ and ship it. This section holds what concerns both apps.
   model warm: after an update, iOS prepared it for the Neural Engine
   again all the same. So the first dictation after an update may wait
   for that preparation, as it always has.
+- **Checking the carried model.** The model is inside the app's
+  code-signed bundle, which iOS keeps read-only on an iPhone and which
+  the build checked before signing, so the engine does not hash its
+  138 MB again each time it loads (`SpeechEngine(carriedModel:)`). It
+  still reads the manifest and checks that every path it lists is inside
+  the bundle and names a regular file, and it checks the native files'
+  tensors against their shapes and bounds, as on the Mac. A directory
+  outside the app's bundle is hashed in full, and so is every bundle
+  when the iPhone app runs on a Mac. The trust rests on the signed,
+  read-only bundle of a device or App Store build: a simulator's app,
+  which can be written to, is loaded the same way, for testing only. The
+  Mac never skips the hashing (section 5): its store can be written to.
 - **No connection.** The iPhone app opens no network connection of any
   kind. The model's downloader is compiled for the Mac only (section 9),
   and the iPhone app's checks fail if one of its three executables names

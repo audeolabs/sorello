@@ -44,13 +44,15 @@ struct NativeBlob {
         }
     }
 
-    /// Parses `json` using an already-read and SHA-256-verified blob when `manifest["file"]` matches `preloadedFile`,
-    /// avoiding a second read and hash during model load.
-    init(json: Data, preloadedBlob: Data, preloadedFile: String, verifiedSHA256: String,
+    /// Parses `json` using a blob already read when `manifest["file"]` matches `preloadedFile`, avoiding a second read
+    /// and hash during model load. `manifestSHA256` is the SHA-256 the model bundle's manifest gives for that blob,
+    /// which the blob's own manifest must give too; the caller has hashed the blob against it, or trusts it unhashed
+    /// (`ModelVerification.signedAppBundle`). Any other blob is read and hashed here.
+    init(json: Data, preloadedBlob: Data, preloadedFile: String, manifestSHA256: String,
          directory: URL) throws(TranscriptionError) {
         try self.init(json: json) { file, sha throws(TranscriptionError) in
             if file == preloadedFile {
-                guard sha == verifiedSHA256 else { throw .invalidModelFile }
+                guard sha == manifestSHA256 else { throw .invalidModelFile }
                 return preloadedBlob
             }
             guard let data = try? Data(contentsOf: directory.appendingPathComponent(file)),

@@ -30,14 +30,59 @@ protocol SpeechModel: AnyObject {
     func decode(_ projection: Projection, offset: Int, bias: BiasGraph?, check: () throws -> Void) throws -> [HeardWord]
 }
 
+/// How a model bundle's files are checked each time it loads (ARCHITECTURE.md, sections 5 and 13). Either way the
+/// manifest is read and checked, every file it lists must be there at a path inside the bundle, and the native files'
+/// tensors are checked against their shapes and the blob's bounds.
+enum ModelVerification: Equatable, Sendable {
+    /// Every file is hashed and must have the SHA-256 the manifest gives. Every bundle on the Mac, which can be
+    /// written to; on an iPhone, any directory outside the app's own bundle.
+    case everyFile
+    /// The model the iPhone app carries in its own bundle. On an iPhone that bundle is code-signed and read-only, and
+    /// the build checked each of the model's files against the pin and the manifest before signing it, so the files
+    /// are not hashed again. Each listed path must name a regular file, not a link, and each native file must be no
+    /// larger than 64 MB.
+    case signedAppBundle
+
+    /// `.signedAppBundle` for an existing directory inside `appBundle`, symbolic links resolved; `.everyFile` for any
+    /// other, for a path that cannot be resolved, and whenever there is no app bundle.
+    static func forDirectory(_ directory: URL, appBundle: URL?) -> ModelVerification {
+        guard let appBundle, let inside = resolved(directory), let app = resolved(appBundle) else { return .everyFile }
+        return inside.count > app.count && inside.starts(with: app) ? .signedAppBundle : .everyFile
+    }
+
+    /// The policy for the model the app carries in `directory`, from a process whose main bundle is `mainBundle`:
+    /// the app, or an extension inside it.
+    static func forCarriedModel(_ directory: URL, mainBundle: URL) -> ModelVerification {
+        forDirectory(directory, appBundle: containingApp(of: mainBundle))
+    }
+
+    /// The path's components with every symbolic link resolved, or nil when it does not exist.
+    private static func resolved(_ url: URL) -> [String]? {
+        guard let path = realpath(url.path, nil) else { return nil }
+        defer { free(path) }
+        return URL(fileURLWithPath: String(cString: path)).pathComponents
+    }
+
+    /// The app that holds `bundle`: `bundle` itself, or for an app extension (`X.app/PlugIns/Y.appex`) the app
+    /// around it.
+    static func containingApp(of bundle: URL) -> URL {
+        let extensionBundle = bundle.standardizedFileURL
+        let parent = extensionBundle.deletingLastPathComponent(), app = parent.deletingLastPathComponent()
+        guard extensionBundle.pathExtension == "appex", parent.lastPathComponent == "PlugIns",
+              app.pathExtension == "app" else { return bundle }
+        return app
+    }
+}
+
 /// The speech model: a Core ML encoder holding the 15 s function, run where `compute` says, with the native front end
-/// and decoder. Every file is checked against the manifest's SHA-256 before anything is loaded. The manifest's
+/// and decoder. The bundle's files are checked as `verification` says before anything is loaded. The manifest's
 /// `compute_units` says how the bundle was exported; it is not read.
 final class CoreMLSpeechModel: SpeechModel {
     /// The files every bundle must list, beside the encoder.
     static let requiredFiles = ["frontend.json", "frontend.f32bin", "decoder_joint.json", "decoder_joint.f32bin",
                                 "vocabulary.json"]
-    /// Cap for holding verified native files in memory so single-pass SHA-256 never buffers an oversized corrupt file.
+    /// Cap for holding native files in memory, so neither hashing them in one pass nor a trusted load ever buffers an
+    /// oversized corrupt file.
     private static let maxPreloadedFileBytes: off_t = 64 << 20
     private static let encoderFrameSize = SpeechCore.encoderSeconds * 100 + 1
 
@@ -54,9 +99,9 @@ final class CoreMLSpeechModel: SpeechModel {
     private let lengthInput: MLMultiArray
     private let encoderInput: MLDictionaryFeatureProvider
 
-    /// Verifies the bundle at `directory` and reads its native parts. The encoder is loaded by `prepare`, on
-    /// `compute`.
-    init(directory: URL, compute: SpeechCompute) throws(EngineFailure) {
+    /// Checks the bundle at `directory` as `verification` says and reads its native parts. The encoder is loaded by
+    /// `prepare`, on `compute`.
+    init(directory: URL, compute: SpeechCompute, verification: ModelVerification = .everyFile) throws(EngineFailure) {
         self.directory = directory
         self.compute = compute
         guard let data = try? Data(contentsOf: directory.appendingPathComponent("bundle.json")) else {
@@ -72,29 +117,33 @@ final class CoreMLSpeechModel: SpeechModel {
         }
         let preloadNames = Set(Self.requiredFiles)
         var preloaded: [String: (data: Data, sha256: String)] = [:]
-        // Verify every file against the manifest before loading anything (ARCHITECTURE.md, section 5). Native files
-        // are read and hashed in one pass so their blobs are never read or hashed twice.
+        // Check every file before loading anything (ARCHITECTURE.md, section 5). Native files are read once, and
+        // hashed in the same pass when they are hashed at all, so their blobs are never read or hashed twice.
         for (name, digest) in files {
             guard !name.hasPrefix("/"), !name.split(separator: "/").contains("..") else { throw .modelCorrupt }
             let url = directory.appendingPathComponent(name)
             guard FileManager.default.fileExists(atPath: url.path) else { throw .modelMissing }
-            if preloadNames.contains(name) {
-                var info = stat()
-                if stat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-                   info.st_size <= Self.maxPreloadedFileBytes,
-                   let fileData = try? Data(contentsOf: url) {
+            switch verification {
+            case .everyFile:
+                if preloadNames.contains(name), let fileData = Self.preload(url, following: true) {
                     guard SpeechCore.sha256(fileData) == digest else { throw .modelCorrupt }
                     preloaded[name] = (fileData, digest)
                     continue
                 }
+                guard (try? SpeechCore.sha256(fileURL: url)) == digest else { throw .modelCorrupt }
+            case .signedAppBundle:
+                var info = stat()
+                guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { throw .modelCorrupt }
+                guard preloadNames.contains(name) else { continue }
+                guard let fileData = Self.preload(url, following: false) else { throw .modelCorrupt }
+                preloaded[name] = (fileData, digest)
             }
-            guard (try? SpeechCore.sha256(fileURL: url)) == digest else { throw .modelCorrupt }
         }
         do {
             if let feJSON = preloaded.removeValue(forKey: "frontend.json")?.data,
                let feBlob = preloaded.removeValue(forKey: "frontend.f32bin") {
                 let blob = try NativeBlob(json: feJSON, preloadedBlob: feBlob.data, preloadedFile: "frontend.f32bin",
-                                          verifiedSHA256: feBlob.sha256, directory: directory)
+                                          manifestSHA256: feBlob.sha256, directory: directory)
                 frontend = try VDSPFrontEnd(blob: blob)
             } else {
                 frontend = try VDSPFrontEnd(constantsDirectory: directory)
@@ -102,7 +151,7 @@ final class CoreMLSpeechModel: SpeechModel {
             if let djJSON = preloaded.removeValue(forKey: "decoder_joint.json")?.data,
                let djBlob = preloaded.removeValue(forKey: "decoder_joint.f32bin") {
                 let blob = try NativeBlob(json: djJSON, preloadedBlob: djBlob.data,
-                                          preloadedFile: "decoder_joint.f32bin", verifiedSHA256: djBlob.sha256,
+                                          preloadedFile: "decoder_joint.f32bin", manifestSHA256: djBlob.sha256,
                                           directory: directory)
                 math = NativeMath(try NativeWeights(blob: blob))
             } else {
@@ -131,6 +180,15 @@ final class CoreMLSpeechModel: SpeechModel {
             throw .modelCorrupt
         }
         encoder = BPEEncoder(pieces: vocabulary)
+    }
+
+    /// The contents of the regular file at `url`, when it is no larger than `maxPreloadedFileBytes`; nil otherwise.
+    /// Without `following`, a symbolic link is not followed and gives nil.
+    private static func preload(_ url: URL, following: Bool) -> Data? {
+        var info = stat()
+        guard (following ? stat(url.path, &info) : lstat(url.path, &info)) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size <= maxPreloadedFileBytes else { return nil }
+        return try? Data(contentsOf: url)
     }
 
     /// Loads the 15 s encoder function where `compute` says and warms it with invented zero features. No audio or

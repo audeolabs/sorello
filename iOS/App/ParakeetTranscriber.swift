@@ -138,8 +138,9 @@ final class ParakeetTranscriber: ObservableObject {
 }
 
 /// The model the app carries (ARCHITECTURE.md, "Transcription"), in `Model/`: the build the pin lists for iOS, which the
-/// build checked against the pin and its manifest. The engine loads it where it lies and checks every file again. Nil
-/// when the app was built without it, and on anything but arm64, as before.
+/// build checked against the pin and its manifest before signing the app. The engine loads it where it lies and checks
+/// its manifest, files and native tensors each time, but does not hash the files again. Nil when the app was built
+/// without it, and on anything but arm64, as before.
 enum CarriedModel {
     static var directory: URL? {
         #if arch(arm64)
@@ -171,8 +172,7 @@ private final class ParakeetRuntime: SpeechRuntime {
         self.dictionary = dictionary
         // The engine reads the snapshot when each transcription starts.
         engine = directory.map {
-            SpeechEngine(modelDirectory: $0, storeDirectory: nil, compute: units.speechCompute,
-                         dictionary: { _ in dictionary.current })
+            SpeechEngine(carriedModel: $0, compute: units.speechCompute, dictionary: { _ in dictionary.current })
         }
     }
 
