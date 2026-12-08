@@ -35,7 +35,7 @@ final class SyntheticCapture: HostCapture {
 
     init(samples: [Float], buffer: DictationSampleBuffer, deliver: @escaping @Sendable (CaptureEvent) -> Void,
          headphones: Headphones?, useBuiltInMicrophone: @escaping @MainActor () -> Bool) {
-        pipeline = CapturePipeline(buffer: buffer, converter: SyntheticSource(samples: samples), deliver: deliver)
+        pipeline = CapturePipeline(buffer: buffer, makeConverter: { SyntheticSource(samples: samples) }, deliver: deliver)
         feeder = SyntheticFeeder(pipeline: pipeline)
         self.headphones = headphones
         self.useBuiltInMicrophone = useBuiltInMicrophone
@@ -168,9 +168,9 @@ private struct SyntheticTick: CaptureInput {
     }
 }
 
-/// The recording as a pipeline "converter": each tick yields the next frames of the file (then silence),
-/// and every dictation boundary rewinds it. Frames trimmed before a recording's begin are never
-/// produced, so each dictation hears the file from its start.
+/// The recording as a pipeline "converter": each tick yields the next frames of the file (then silence). The pipeline
+/// makes one for every recording, and frames trimmed before a recording's begin are never produced, so each
+/// dictation hears the file from its start.
 private final class SyntheticSource: SampleConverter {
     static let chunk = Int(DictationSampleBuffer.sampleRate / 10)
 
@@ -190,8 +190,6 @@ private final class SyntheticSource: SampleConverter {
         position += tick.frameCount
         return chunk
     }
-
-    func reset() { position = 0 }
 }
 
 /// Drives the pipeline every 100 ms on its own serial queue, as an input tap would.

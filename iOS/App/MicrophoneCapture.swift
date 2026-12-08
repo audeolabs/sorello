@@ -3,8 +3,8 @@ import Foundation
 
 /// The session's microphone: one `AVAudioEngine` input tap for the whole session, feeding a
 /// `CapturePipeline` (HostCore) with each buffer's capture time. The pipeline trims frames captured
-/// outside the recording before converting the rest to 16 kHz mono, with a converter replaced at every
-/// dictation boundary; every other buffer is dropped in the callback unconverted. Large I/O and tap
+/// outside the recording before converting the rest to 16 kHz mono, with a new converter for every
+/// recording; every other buffer is dropped in the callback unconverted. Large I/O and tap
 /// buffers keep an idle session from waking the app often (`AudioSessionTuning`). The input follows the
 /// "Use iPhone microphone" choice (`MicrophoneRoute`). Audio is never written to disk or logged.
 @MainActor
@@ -189,7 +189,10 @@ final class MicrophoneCapture: HostCapture {
         guard format.sampleRate > 0, format.channelCount > 0 else { throw CaptureError.noInput }
         // Numbered before its pipeline exists, so the pipeline's reports carry the engine they belong to.
         engineGeneration &+= 1
-        let pipeline = CapturePipeline(buffer: buffer, converter: try InputConverter(input: format),
+        guard let output = InputConverter.outputFormat, InputConverter(input: format, output: output) != nil else {
+            throw CaptureError.unsupportedFormat
+        }
+        let pipeline = CapturePipeline(buffer: buffer, makeConverter: { InputConverter(input: format, output: output) },
                                        engineGeneration: engineGeneration, deliver: deliver)
         let tapFrames = AudioSessionTuning.tapBufferFrames(sampleRate: format.sampleRate)
         input.installTap(onBus: 0, bufferSize: tapFrames, format: format, block: Self.tapBlock(for: pipeline))
@@ -244,7 +247,7 @@ final class MicrophoneCapture: HostCapture {
         { buffer, time in pipeline.process(TapBuffer(pcm: buffer, time: time)) }
     }
 
-    private enum CaptureError: Error { case noInput, noSession }
+    private enum CaptureError: Error { case noInput, noSession, unsupportedFormat }
 }
 
 /// One tap buffer with its capture time. Slicing copies frames, so it allocates only while recording.
@@ -286,36 +289,27 @@ private struct TapBuffer: CaptureInput {
     }
 }
 
-/// Hardware format to 16 kHz mono `Float32`. Owned by the tap thread through the pipeline.
+/// Hardware format to 16 kHz mono `Float32`, for one recording: the pipeline makes a new one for every recording, so
+/// no filter history from earlier audio survives a boundary. Used on the tap thread only.
 private final class InputConverter: SampleConverter {
-    private let inputFormat: AVAudioFormat
+    static let outputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: DictationSampleBuffer.sampleRate,
+                                            channels: 1, interleaved: false)
+    private let converter: AVAudioConverter
     private let outputFormat: AVAudioFormat
-    private var converter: AVAudioConverter
+    /// Reused for every buffer, grown only when one needs more room.
+    private var scratch: AVAudioPCMBuffer?
 
-    init(input: AVAudioFormat) throws {
-        guard let output = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: DictationSampleBuffer.sampleRate,
-                                         channels: 1, interleaved: false),
-              let converter = Self.makeConverter(from: input, to: output) else { throw ConversionError.unsupported }
-        inputFormat = input
-        outputFormat = output
+    init?(input: AVAudioFormat, output: AVAudioFormat) {
+        guard let converter = AVAudioConverter(from: input, to: output) else { return nil }
+        converter.downmix = true
         self.converter = converter
-    }
-
-    /// A new converter, so no filter history from earlier audio survives the boundary.
-    func reset() {
-        if let fresh = Self.makeConverter(from: inputFormat, to: outputFormat) {
-            converter = fresh
-        } else {
-            converter.reset()
-        }
+        outputFormat = output
     }
 
     func convert(_ tapBuffer: TapBuffer) -> [Float]? {
         let input = tapBuffer.pcm
-        let ratio = outputFormat.sampleRate / input.format.sampleRate
-        let capacity = AVAudioFrameCount((Double(input.frameLength) * ratio).rounded(.up)) + 32
-        guard input.frameLength > 0,
-              let output = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else { return nil }
+        guard input.frameLength > 0, let output = scratchBuffer(for: input) else { return nil }
+        output.frameLength = 0
         var supplied = false
         var error: NSError?
         let status = converter.convert(to: output, error: &error) { _, inputStatus in
@@ -331,13 +325,13 @@ private final class InputConverter: SampleConverter {
         return Array(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
     }
 
-    private static func makeConverter(from input: AVAudioFormat, to output: AVAudioFormat) -> AVAudioConverter? {
-        let converter = AVAudioConverter(from: input, to: output)
-        converter?.downmix = true
-        return converter
+    private func scratchBuffer(for input: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let ratio = outputFormat.sampleRate / input.format.sampleRate
+        let capacity = AVAudioFrameCount((Double(input.frameLength) * ratio).rounded(.up)) + 32
+        if let scratch, scratch.frameCapacity >= capacity { return scratch }
+        scratch = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity)
+        return scratch
     }
-
-    private enum ConversionError: Error { case unsupported }
 }
 
 extension InputPortKind {

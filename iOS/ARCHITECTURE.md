@@ -906,8 +906,12 @@ Applying the reconciler's actions:
   the synthetic input) records each buffer's arrival time, drops buffers
   unconverted while idle, and trims frames captured before the recording's
   begin or after its end boundary, by the buffer's host time, before
-  converting. The converter is reset or replaced at every begin, finish and
-  cancel, so no audio-derived state crosses a dictation boundary.
+  converting. Each recording gets a new converter, made on the capture
+  thread for its first buffer and released at its begin, finish or cancel,
+  so no audio-derived state crosses a dictation boundary. While idle, the
+  tap callback takes no lock: whether a request records, and the arrival
+  time, are atomics. No converter is made or released under the
+  pipeline's lock.
 - The first buffer moves the request from `starting` to `recording`.
 - **Finish.** The recording stops at the current capture time and is
   published as `transcribing`. The samples are drained when the capture

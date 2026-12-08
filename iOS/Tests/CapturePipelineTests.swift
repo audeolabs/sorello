@@ -1,7 +1,7 @@
 import Foundation
 
-/// The capture thread's audio boundary, driven with timestamped fake input and a stateful fake converter
-/// that can be paused mid-conversion. Host ticks are nanoseconds.
+/// The capture thread's audio boundary, driven with timestamped fake input and stateful fake converters, one per
+/// recording, that can be paused mid-conversion. Host ticks are nanoseconds.
 enum CapturePipelineTests {
     static var tests: [TestCase] {
         [
@@ -15,6 +15,10 @@ enum CapturePipelineTests {
             ("boundaryDuringConversionResetsWhenItReturns", testBoundaryDuringConversionResetsWhenItReturns),
             ("repeatedConversionFailuresAreReportedOnce", testRepeatedConversionFailuresAreReportedOnce),
             ("eventsAndArrivalTime", testEventsAndArrivalTime),
+            ("eachRecordingGetsItsOwnConverter", testEachRecordingGetsItsOwnConverter),
+            ("releasingAConverterNeverBlocksCapture", testReleasingAConverterNeverBlocksCapture),
+            ("makingAConverterNeverBlocksABoundary", testMakingAConverterNeverBlocksABoundary),
+            ("aConverterThatCannotBeMadeIsAConversionFailure", testAConverterThatCannotBeMadeIsAConversionFailure),
         ]
     }
 
@@ -51,7 +55,7 @@ enum CapturePipelineTests {
         // S's own audio converts with fresh state and is kept.
         h.advance()
         h.pipeline.process(h.input([0.2, 0.2]))
-        TestSupport.expectEqual(h.converter.log.suffix(2), [.reset, .convert])
+        TestSupport.expectEqual(h.converter.log.suffix(3), [.release, .make, .convert])
         TestSupport.expectEqual(h.events.current, [.started(generation: second)])
         TestSupport.expectEqual(h.buffer.finish(requestID: Fixture.otherRequestID), [0.2, 0.2])
     }
@@ -81,8 +85,8 @@ enum CapturePipelineTests {
         h.pipeline.process(h.input([0.5]))
         _ = h.buffer.finish(requestID: Fixture.requestID)
         for _ in 0..<5 { h.pipeline.process(h.input([0.5])) }
-        // One reset before the first conversion, one at the first idle buffer, none while idle after.
-        TestSupport.expectEqual(h.converter.log, [.reset, .convert, .reset])
+        // One converter for the recording, released at the first idle buffer; nothing while idle after.
+        TestSupport.expectEqual(h.converter.log, [.make, .convert, .release])
         TestSupport.expectEqual(h.converter.state, [])
     }
 
@@ -142,6 +146,7 @@ enum CapturePipelineTests {
         _ = h.buffer.finish(requestID: Fixture.requestID)
         h.pipeline.boundaryPassed()
         TestSupport.expectEqual(h.converter.state, [])
+        TestSupport.expectEqual(h.converter.log, [.make, .convert, .release])
     }
 
     /// A boundary during a conversion resets the converter when that conversion returns, with no
@@ -155,10 +160,10 @@ enum CapturePipelineTests {
         TestSupport.expect(h.converter.waitUntilPaused(), "conversion never started")
         _ = h.buffer.finish(requestID: Fixture.requestID)
         h.pipeline.boundaryPassed()
-        TestSupport.expectEqual(h.converter.log.last, .convert)   // no reset under a running conversion
+        TestSupport.expectEqual(h.converter.log.last, .convert)   // not released under a running conversion
         h.converter.resume()
         TestSupport.expect(done.wait(timeout: .now() + 5) == .success, "conversion did not finish")
-        TestSupport.expectEqual(h.converter.log.last, .reset)
+        TestSupport.expectEqual(h.converter.log.last, .release)
         TestSupport.expectEqual(h.converter.state, [])
         TestSupport.expectEqual(h.buffer.recordedDuration, 0)
     }
@@ -198,6 +203,86 @@ enum CapturePipelineTests {
     }
 }
 
+extension CapturePipelineTests {
+    /// One converter per recording, kept across its buffers and never shared with the next.
+    fileprivate static func testEachRecordingGetsItsOwnConverter() {
+        let h = PipelineHarness()
+        h.buffer.begin(requestID: Fixture.requestID)
+        h.pipeline.boundaryPassed()
+        h.advance()
+        for _ in 0..<3 { h.pipeline.process(h.input([0.3])) }
+        TestSupport.expectEqual(h.converter.log, [.make, .convert, .convert, .convert])
+        h.buffer.begin(requestID: Fixture.otherRequestID)
+        h.pipeline.boundaryPassed()
+        h.advance()
+        h.pipeline.process(h.input([0.4]))
+        TestSupport.expectEqual(h.converter.log.suffix(3), [.release, .make, .convert])
+        TestSupport.expectEqual(h.converter.state, [0.4])
+    }
+
+    /// The boundary releases the converter outside the pipeline's lock: while that release is still running on main,
+    /// the capture thread drops idle buffers and converts the next recording's without waiting for it.
+    fileprivate static func testReleasingAConverterNeverBlocksCapture() {
+        let h = PipelineHarness()
+        h.buffer.begin(requestID: Fixture.requestID)
+        h.advance()
+        h.pipeline.process(h.input([0.5]))
+        _ = h.buffer.finish(requestID: Fixture.requestID)
+        h.converter.holdNextRelease()
+        let boundary = DispatchSemaphore(value: 0)
+        let pipeline = h.pipeline
+        Thread {
+            pipeline.boundaryPassed()
+            boundary.signal()
+        }.start()
+        TestSupport.expect(h.converter.waitUntilReleaseHeld(), "the converter was never released")
+        let idle = h.processOnAnotherThread(h.input([0.5]))
+        TestSupport.expect(idle.wait(timeout: .now() + 5) == .success, "an idle buffer waited for the release")
+        let generation = h.buffer.begin(requestID: Fixture.otherRequestID)
+        h.advance()
+        let next = h.processOnAnotherThread(h.input([0.6]))
+        TestSupport.expect(next.wait(timeout: .now() + 5) == .success, "the next recording waited for the release")
+        TestSupport.expectEqual(h.events.current.last, .started(generation: generation))
+        h.converter.resume()
+        TestSupport.expect(boundary.wait(timeout: .now() + 5) == .success, "the boundary never returned")
+        TestSupport.expectEqual(h.buffer.finish(requestID: Fixture.otherRequestID), [0.6])
+    }
+
+    /// The capture thread makes a recording's converter outside the lock: a boundary on main meanwhile returns at once,
+    /// and the converter is released as soon as that conversion ends.
+    fileprivate static func testMakingAConverterNeverBlocksABoundary() {
+        let h = PipelineHarness()
+        h.buffer.begin(requestID: Fixture.requestID)
+        h.advance()
+        h.converter.holdNextMake()
+        let done = h.processOnAnotherThread(h.input([0.7]))
+        TestSupport.expect(h.converter.waitUntilMakeHeld(), "no converter was made")
+        _ = h.buffer.cancel(requestID: Fixture.requestID)
+        let boundary = DispatchSemaphore(value: 0)
+        let pipeline = h.pipeline
+        Thread {
+            pipeline.boundaryPassed()
+            boundary.signal()
+        }.start()
+        TestSupport.expect(boundary.wait(timeout: .now() + 5) == .success, "the boundary waited for the converter")
+        h.converter.resume()
+        TestSupport.expect(done.wait(timeout: .now() + 5) == .success, "conversion did not finish")
+        TestSupport.expectEqual(h.converter.log.last, .release)
+        TestSupport.expectEqual(h.converter.state, [])
+        TestSupport.expectEqual(h.buffer.recordedDuration, 0)
+    }
+
+    fileprivate static func testAConverterThatCannotBeMadeIsAConversionFailure() {
+        let h = PipelineHarness()
+        let generation = h.buffer.begin(requestID: Fixture.requestID)
+        h.advance()
+        h.converter.makeFails = true
+        for _ in 0..<HostSessionPolicy.maxConsecutiveConversionFailures { h.pipeline.process(h.input([0.1])) }
+        TestSupport.expectEqual(h.events.current, [.conversionFailed(generation: generation, engine: 7)])
+        TestSupport.expectEqual(h.buffer.recordedDuration, 0)
+    }
+}
+
 /// A buffer, pipeline and converter sharing a fake host clock in nanoseconds.
 private final class PipelineHarness {
     struct Input: CaptureInput, Sendable {
@@ -221,14 +306,16 @@ private final class PipelineHarness {
     let clock = Locked<UInt64>(1_000_000_000)
     let events = Locked<[CaptureEvent]>([])
     let buffer: DictationSampleBuffer
-    let converter = FakeConverter()
+    let converter = FakeConverters()
     let pipeline: CapturePipeline<FakeConverter>
 
     init(maxDuration: TimeInterval = DictationProtocol.maxDictationDuration) {
         let clock = self.clock
         let events = self.events
         buffer = DictationSampleBuffer(maxDuration: maxDuration, hostClock: { clock.current })
-        pipeline = CapturePipeline(buffer: buffer, converter: converter, engineGeneration: 7, ticksPerSecond: 1_000_000_000,
+        let converter = self.converter
+        pipeline = CapturePipeline(buffer: buffer, makeConverter: { converter.make() }, engineGeneration: 7,
+                                   ticksPerSecond: 1_000_000_000,
                                    hostClock: { clock.current }) { event in events.update { $0.append(event) } }
     }
 
@@ -250,23 +337,27 @@ private final class PipelineHarness {
     }
 }
 
-/// Identity "conversion" that keeps the last input as its state, with a log, a failure switch and a gate
-/// that holds one conversion open.
-private final class FakeConverter: SampleConverter, @unchecked Sendable {
-    enum Call: Equatable { case convert, reset }
+/// Makes identity "converters" that each keep their last input as their state, with one log for all of them (made,
+/// converted, released), a failure switch and a gate that holds one conversion open.
+private final class FakeConverters: @unchecked Sendable {
+    enum Call: Equatable { case make, convert, release }
 
     private let lock = NSLock()
     private var calls: [Call] = []
     private var history: [[Float]] = []
-    private var current: [Float] = []
+    /// The state of every converter not yet released.
+    private var live: [ObjectIdentifier: [Float]] = [:]
     private var shouldFail = false
+    private var shouldFailMake = false
     private var pauseNext = false
+    private var holdMake = false
+    private var holdRelease = false
     private let paused = DispatchSemaphore(value: 0)
     private let gate = DispatchSemaphore(value: 0)
 
     var log: [Call] { withLock { calls } }
-    /// What a resampler would carry into the next conversion.
-    var state: [Float] { withLock { current } }
+    /// What a resampler would still hold: the state of every converter not yet released.
+    var state: [Float] { withLock { live.values.flatMap { $0 } } }
     var converted: [[Float]] { withLock { history } }
     var failing: Bool {
         get { withLock { shouldFail } }
@@ -277,7 +368,35 @@ private final class FakeConverter: SampleConverter, @unchecked Sendable {
     func waitUntilPaused() -> Bool { paused.wait(timeout: .now() + 5) == .success }
     func resume() { gate.signal() }
 
-    func convert(_ input: PipelineHarness.Input) -> [Float]? {
+    /// The next converter's making, or its release, waits for `resume()`.
+    func holdNextMake() { withLock { holdMake = true } }
+    func holdNextRelease() { withLock { holdRelease = true } }
+    func waitUntilMakeHeld() -> Bool { paused.wait(timeout: .now() + 5) == .success }
+    func waitUntilReleaseHeld() -> Bool { paused.wait(timeout: .now() + 5) == .success }
+    var makeFails: Bool {
+        get { withLock { shouldFailMake } }
+        set { withLock { shouldFailMake = newValue } }
+    }
+
+    func make() -> FakeConverter? {
+        let (hold, fail) = withLock { () -> (Bool, Bool) in
+            defer { holdMake = false }
+            return (holdMake, shouldFailMake)
+        }
+        if hold {
+            paused.signal()
+            gate.wait()
+        }
+        guard !fail else { return nil }
+        let converter = FakeConverter(owner: self)
+        withLock {
+            calls.append(.make)
+            live[ObjectIdentifier(converter)] = []
+        }
+        return converter
+    }
+
+    fileprivate func convert(_ input: PipelineHarness.Input, by converter: FakeConverter) -> [Float]? {
         let (pause, fail) = withLock { () -> (Bool, Bool) in
             calls.append(.convert)
             defer { pauseNext = false }
@@ -288,17 +407,25 @@ private final class FakeConverter: SampleConverter, @unchecked Sendable {
             gate.wait()
         }
         return withLock {
-            current = input.samples
+            live[ObjectIdentifier(converter)] = input.samples
             if fail { return nil }
             history.append(input.samples)
             return input.samples
         }
     }
 
-    func reset() {
+    fileprivate func released(_ id: ObjectIdentifier) {
+        let hold = withLock { () -> Bool in
+            defer { holdRelease = false }
+            return holdRelease
+        }
+        if hold {
+            paused.signal()
+            gate.wait()
+        }
         withLock {
-            calls.append(.reset)
-            current = []
+            calls.append(.release)
+            live[id] = nil
         }
     }
 
@@ -307,4 +434,18 @@ private final class FakeConverter: SampleConverter, @unchecked Sendable {
         defer { lock.unlock() }
         return body()
     }
+}
+
+private final class FakeConverter: SampleConverter {
+    private let owner: FakeConverters
+
+    fileprivate init(owner: FakeConverters) {
+        self.owner = owner
+    }
+
+    func convert(_ input: PipelineHarness.Input) -> [Float]? {
+        owner.convert(input, by: self)
+    }
+
+    deinit { owner.released(ObjectIdentifier(self)) }
 }
