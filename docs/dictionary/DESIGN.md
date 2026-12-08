@@ -246,6 +246,8 @@ acceptance (§1.6.4) (inferred).
   rescanning the replacement.
 
 (`CasingRestorer.apply`, `Sources/DictionaryKit/CasingRestorer.swift`;
+`CasingRestorer.Table` sorts and indexes the entries once for many
+transcripts;
 `apply_casing`, `linux/crates/lf-dictation/src/correction.rs:33-81`;
 vectors `casing`; `GraphTests.casingHandCases`)
 

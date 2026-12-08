@@ -185,10 +185,66 @@ struct GraphTests {
             (["Rust"], "rust\u{301} rust", "rust\u{301} Rust"),
             // Replaced text is never rescanned; ties at equal length go by scalar order.
             (["AB", "Ab"], "ab", "AB"),
+            // "İ" folds to two scalars, "i" and U+0307. A transcript scalar's fold is taken whole or not at all.
+            (["İzmir"], "i\u{307}zmir and İZMIR", "İzmir and İzmir"),
+            (["İ"], "i\u{307}x i\u{307}", "i\u{307}x İ"),
+            (["Xi"], "xİ xi", "xİ Xi"),
+            // Longest first by the scalars of the entry text, not of its fold: three beat two, though both fold to
+            // three and "X" comes before "x".
+            (["Xİ", "xI\u{307}"], "xi\u{307}", "xI\u{307}"),
+            // Entries that start with a character that is not a word character match after a space or punctuation.
+            ([".NET"], ".net and asp.net, (.Net)", ".NET and asp.net, (.NET)"),
+            (["@MainActor", "C#"], "@mainactor func; c# and c#x", "@MainActor func; C# and c#x"),
+            ([".NET", "NET"], ".net net", ".NET NET"),
+            // Entries that share their first words: the longest that matches wins, and a match ends at a word's end.
+            (["New York", "New York City", "New Yorker", "Newark"],
+             "new yorker, new york city, new york. newark new yorkers",
+             "New Yorker, New York City, New York. Newark new yorkers"),
         ]
         for (entries, input, expected) in cases {
             expectScalars(CasingRestorer.apply(input, entries: entries.map { entry($0) }), expected)
         }
+    }
+
+    /// One table restores any number of transcripts, each as `apply` and `settle` with its entries would.
+    @Test func casingTableIsReusable() {
+        let entries = ["New York City", "NixOS", "İzmir", ".NET", "kubectl"].map { entry($0) }
+        let table = CasingRestorer.Table(entries: entries)
+        #expect(!table.isEmpty)
+        let transcripts = ["i run nixos in new york city", "İZMIR and .net", "kubectl get pods", "", "new york"]
+        for _ in 0..<2 {
+            for transcript in transcripts {
+                expectScalars(table.apply(transcript), CasingRestorer.apply(transcript, entries: entries))
+            }
+        }
+        let words = ["visit", "new", "york", "city", "on", "nixos"]
+        for known in 0...words.count {
+            let settled = table.settle(Array(words[..<known]))
+            let expected = CasingRestorer.settle(Array(words[..<known]), entries: entries)
+            #expect(settled.count == expected.count, "knowing \(known) words")
+            expectScalars(settled.text, expected.text)
+        }
+        // Only lowercase entries: nothing to restore.
+        #expect(CasingRestorer.carriesCase(entry("NixOS")) && CasingRestorer.carriesCase(entry("İzmir")))
+        #expect(!CasingRestorer.carriesCase(entry("kubectl")) && !CasingRestorer.carriesCase(entry("i\u{307}zmir")))
+        let inert = CasingRestorer.Table(entries: [entry("kubectl")])
+        #expect(inert.isEmpty)
+        expectScalars(inert.apply("Kubectl get pods"), "Kubectl get pods")
+        #expect(inert.settle(["a", "b"]) == (2, "a b"))
+    }
+
+    /// Casing looks entries up by the fold of the word a match starts in (`CasingRestorer.Table`), which holds because
+    /// no scalar folds to nothing, and none that is not a word character folds to one that starts with a word character.
+    @Test func foldingNeverStartsAWordWhereThereWasNone() {
+        var exceptions: [UInt32] = []
+        for value in UInt32(0)...0x10FFFF {
+            guard let scalar = Unicode.Scalar(value) else { continue }
+            let folded = DictionaryText.fold(scalar)
+            if folded.isEmpty || (!DictionaryText.isWordCharacter(scalar) && DictionaryText.isWordCharacter(folded[0])) {
+                exceptions.append(value)
+            }
+        }
+        #expect(exceptions.isEmpty)
     }
 
     /// Words settle as soon as no entry could still join them to words that are not known yet.
@@ -207,6 +263,10 @@ struct GraphTests {
             (["New York"], ["in", "new", "york", "today"], 3, "in New York"),
             ([], [], 0, ""),
             (["New York"], ["new"], 0, ""),
+            // An entry that starts with punctuation, and one whose fold is longer than its text.
+            ([".NET"], ["use", ".net", "now"], 3, "use .NET now"),
+            (["İzmir Bay"], ["in", "i\u{307}zmir"], 1, "in"),
+            (["İzmir Bay"], ["in", "i\u{307}zmir", "bay", "today"], 3, "in İzmir Bay"),
         ]
         for (entries, words, count, text) in cases {
             let settled = CasingRestorer.settle(words, entries: entries.map { entry($0) })
