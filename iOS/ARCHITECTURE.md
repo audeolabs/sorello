@@ -1023,11 +1023,14 @@ synthetic source in self-test builds, a fake in tests.
   in `Model/` (the build the pin lists for iOS, which the build checked),
   loaded where it lies: no store, no copy and no download
   ([../ARCHITECTURE.md](../ARCHITECTURE.md), section 13). Each time it loads,
-  the engine checks the manifest, that every file it lists is in `Model/`
-  as a regular file, and the native files' tensors, but does not hash the
-  files: the app's bundle is code-signed and read-only, and the build
-  checked their SHA-256 before signing it (`SpeechEngine(carriedModel:)`).
-  A directory outside the app's bundle would be hashed in full. The app can transcribe
+  the engine checks the manifest, that every path it lists is in `Model/`
+  and names a regular file, and the native files' tensors, but does not
+  hash the files: the app's bundle is code-signed and read-only, and the
+  build checked their SHA-256 before signing it
+  (`SpeechEngine(carriedModel:)`, [../ARCHITECTURE.md](../ARCHITECTURE.md),
+  section 13). A directory outside the app's bundle would be hashed in
+  full. The self-test makes its engine the same way, so its preparation
+  time is the app's. The app can transcribe
   only when it carries the model and runs on arm64; otherwise the model is
   unavailable. The engine's failures become the app's own: a cancellation is
   a `CancellationError`, a failed preparation `.modelFailed`, and any other

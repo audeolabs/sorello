@@ -33,15 +33,28 @@ struct ModelVerificationTests {
         let sibling = root.appendingPathComponent("Sorello.app2/Model", isDirectory: true)
         #expect(ModelVerification.forDirectory(sibling, appBundle: app) == .everyFile, "A name that only starts alike")
         #expect(ModelVerification.forDirectory(model, appBundle: nil) == .everyFile, "No app bundle")
+        #expect(ModelVerification.forDirectory(link.appendingPathComponent("Model"), appBundle: app) == .everyFile,
+                "A path that does not exist yet, through a link out of the app")
     }
 
-    @Test func anAppExtensionTrustsTheAppAroundIt() {
-        let app = URL(fileURLWithPath: "/Applications/Sorello.app", isDirectory: true)
+    /// The app and its keyboard extension both trust the app's own `Model/`, and nothing outside the app.
+    @Test func theAppAndItsExtensionTrustOnlyTheAppsModel() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = root.appendingPathComponent("Sorello.app", isDirectory: true)
         let keyboard = app.appendingPathComponent("PlugIns/SorelloKeyboard.appex", isDirectory: true)
-        #expect(ModelVerification.containingApp(of: keyboard).standardizedFileURL == app.standardizedFileURL)
-        #expect(ModelVerification.containingApp(of: app) == app)
-        let loose = URL(fileURLWithPath: "/tmp/SorelloKeyboard.appex", isDirectory: true)
-        #expect(ModelVerification.containingApp(of: loose) == loose, "An extension outside an app is its own bundle")
+        let model = app.appendingPathComponent("Model", isDirectory: true)
+        let outside = root.appendingPathComponent("Documents/Model", isDirectory: true)
+        let loose = root.appendingPathComponent("SorelloKeyboard.appex", isDirectory: true)
+        for directory in [keyboard, model, outside, loose] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        #expect(ModelVerification.forCarriedModel(model, mainBundle: app) == .signedAppBundle, "The app")
+        #expect(ModelVerification.forCarriedModel(model, mainBundle: keyboard) == .signedAppBundle, "Its keyboard")
+        #expect(ModelVerification.forCarriedModel(outside, mainBundle: app) == .everyFile)
+        #expect(ModelVerification.forCarriedModel(outside, mainBundle: keyboard) == .everyFile)
+        #expect(ModelVerification.forCarriedModel(model, mainBundle: loose) == .everyFile,
+                "An extension outside the app trusts only itself")
     }
 
     // MARK: - What each check reads

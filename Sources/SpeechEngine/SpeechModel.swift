@@ -37,18 +37,30 @@ enum ModelVerification: Equatable, Sendable {
     /// Every file is hashed and must have the SHA-256 the manifest gives. Every bundle on the Mac, which can be
     /// written to; on an iPhone, any directory outside the app's own bundle.
     case everyFile
-    /// The model the iPhone app carries in its own bundle. That bundle is code-signed and read-only, and the build
-    /// checked each of the model's files against the pin and the manifest before signing it, so the files are not
-    /// hashed again; each must be a regular file, not a link.
+    /// The model the iPhone app carries in its own bundle. On an iPhone that bundle is code-signed and read-only, and
+    /// the build checked each of the model's files against the pin and the manifest before signing it, so the files
+    /// are not hashed again. Each listed path must name a regular file, not a link, and each native file must be no
+    /// larger than 64 MB.
     case signedAppBundle
 
-    /// `.signedAppBundle` for a directory inside `appBundle`, symbolic links resolved; `.everyFile` for any other, and
-    /// whenever there is no app bundle.
+    /// `.signedAppBundle` for an existing directory inside `appBundle`, symbolic links resolved; `.everyFile` for any
+    /// other, for a path that cannot be resolved, and whenever there is no app bundle.
     static func forDirectory(_ directory: URL, appBundle: URL?) -> ModelVerification {
-        guard let appBundle else { return .everyFile }
-        let inside = directory.standardizedFileURL.resolvingSymlinksInPath().pathComponents
-        let app = appBundle.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        guard let appBundle, let inside = resolved(directory), let app = resolved(appBundle) else { return .everyFile }
         return inside.count > app.count && inside.starts(with: app) ? .signedAppBundle : .everyFile
+    }
+
+    /// The policy for the model the app carries in `directory`, from a process whose main bundle is `mainBundle`:
+    /// the app, or an extension inside it.
+    static func forCarriedModel(_ directory: URL, mainBundle: URL) -> ModelVerification {
+        forDirectory(directory, appBundle: containingApp(of: mainBundle))
+    }
+
+    /// The path's components with every symbolic link resolved, or nil when it does not exist.
+    private static func resolved(_ url: URL) -> [String]? {
+        guard let path = realpath(url.path, nil) else { return nil }
+        defer { free(path) }
+        return URL(fileURLWithPath: String(cString: path)).pathComponents
     }
 
     /// The app that holds `bundle`: `bundle` itself, or for an app extension (`X.app/PlugIns/Y.appex`) the app

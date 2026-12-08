@@ -81,12 +81,13 @@ public actor SpeechEngine: SpeechTranscribing {
     /// lies, with no store. The bundle is code-signed and read-only, and the build checked the model's files before
     /// signing it, so they are not hashed again each time the model loads (`ModelVerification.signedAppBundle`). From
     /// an app extension, the app is the one that holds it. A directory outside the app is checked in full, as on the
-    /// Mac.
+    /// Mac, and so is every bundle when the iPhone app runs on a Mac.
     public init(carriedModel directory: URL, compute: SpeechCompute,
                 dictionary: @escaping @Sendable (String?) -> DictionarySnapshot) {
-        let app = ModelVerification.containingApp(of: Bundle.main.bundleURL)
-        self.init(modelDirectory: directory, storeDirectory: nil, compute: compute,
-                  verification: .forDirectory(directory, appBundle: app), dictionary: dictionary)
+        let verification = ProcessInfo.processInfo.isiOSAppOnMac
+            ? ModelVerification.everyFile : .forCarriedModel(directory, mainBundle: Bundle.main.bundleURL)
+        self.init(modelDirectory: directory, storeDirectory: nil, compute: compute, verification: verification,
+                  dictionary: dictionary)
     }
     #endif
 

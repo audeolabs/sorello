@@ -1622,18 +1622,22 @@ and ship it. This section holds what concerns both apps.
   iOS, and checks it against the pin and against its manifest, as
   `SORELLO_MODEL_DIR` is checked for the Mac. The engine loads it where
   it lies in the app. There is no store on an iPhone, and so no second
-  copy of the model. That copy is inside the app's code-signed bundle,
-  which iOS keeps read-only and which the build checked before signing,
-  so the engine does not hash its 138 MB again each time it loads
-  (`SpeechEngine(carriedModel:)`). It still reads the manifest and checks
-  that every file it lists is there, at a path inside the bundle, and is
-  a regular file, and it checks the native files' tensors against their
-  shapes and bounds, as on the Mac. A directory outside the app's bundle
-  is hashed in full. The Mac never skips the hashing (section 5): its
-  store can be written to. A stable copy was tried there and did not keep the
+  copy of the model. A stable copy was tried there and did not keep the
   model warm: after an update, iOS prepared it for the Neural Engine
   again all the same. So the first dictation after an update may wait
   for that preparation, as it always has.
+- **Checking the carried model.** The model is inside the app's
+  code-signed bundle, which iOS keeps read-only on an iPhone and which
+  the build checked before signing, so the engine does not hash its
+  138 MB again each time it loads (`SpeechEngine(carriedModel:)`). It
+  still reads the manifest and checks that every path it lists is inside
+  the bundle and names a regular file, and it checks the native files'
+  tensors against their shapes and bounds, as on the Mac. A directory
+  outside the app's bundle is hashed in full, and so is every bundle
+  when the iPhone app runs on a Mac. The trust rests on the signed,
+  read-only bundle of a device or App Store build: a simulator's app,
+  which can be written to, is loaded the same way, for testing only. The
+  Mac never skips the hashing (section 5): its store can be written to.
 - **No connection.** The iPhone app opens no network connection of any
   kind. The model's downloader is compiled for the Mac only (section 9),
   and the iPhone app's checks fail if one of its three executables names

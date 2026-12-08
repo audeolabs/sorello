@@ -117,8 +117,8 @@ enum SelfTest {
         var preparation = -1.0, transcription = -1.0, seconds = 0.0
         do {
             guard let directory = CarriedModel.directory else { throw SelfTestFailure.modelMissing }
-            let engine = SpeechEngine(modelDirectory: directory, storeDirectory: nil, compute: compute,
-                                      dictionary: { _ in .empty })
+            // As the app's runtime makes it, so preparation is measured as the app loads the model.
+            let engine = SpeechEngine(carriedModel: directory, compute: compute, dictionary: { _ in .empty })
             stage = "prepare"
             var start = Date()
             await engine.prepare()
