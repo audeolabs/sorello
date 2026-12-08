@@ -31,6 +31,7 @@ struct ModelVerificationTests {
         #expect(ModelVerification.forDirectory(app.appendingPathComponent("../Documents/Model"), appBundle: app)
                 == .everyFile, "A path that leaves the app")
         let sibling = root.appendingPathComponent("Sorello.app2/Model", isDirectory: true)
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
         #expect(ModelVerification.forDirectory(sibling, appBundle: app) == .everyFile, "A name that only starts alike")
         #expect(ModelVerification.forDirectory(model, appBundle: nil) == .everyFile, "No app bundle")
         #expect(ModelVerification.forDirectory(link.appendingPathComponent("Model"), appBundle: app) == .everyFile,
@@ -46,7 +47,9 @@ struct ModelVerificationTests {
         let model = app.appendingPathComponent("Model", isDirectory: true)
         let outside = root.appendingPathComponent("Documents/Model", isDirectory: true)
         let loose = root.appendingPathComponent("SorelloKeyboard.appex", isDirectory: true)
-        for directory in [keyboard, model, outside, loose] {
+        // PlugIns of a directory that is not an app.
+        let stray = root.appendingPathComponent("PlugIns/SorelloKeyboard.appex", isDirectory: true)
+        for directory in [keyboard, model, outside, loose, stray] {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
         #expect(ModelVerification.forCarriedModel(model, mainBundle: app) == .signedAppBundle, "The app")
@@ -55,6 +58,8 @@ struct ModelVerificationTests {
         #expect(ModelVerification.forCarriedModel(outside, mainBundle: keyboard) == .everyFile)
         #expect(ModelVerification.forCarriedModel(model, mainBundle: loose) == .everyFile,
                 "An extension outside the app trusts only itself")
+        #expect(ModelVerification.forCarriedModel(outside, mainBundle: stray) == .everyFile,
+                "An extension in a directory that is not an app trusts only itself")
     }
 
     // MARK: - What each check reads
@@ -107,10 +112,15 @@ struct ModelVerificationTests {
         try expect(.modelMissing, "A listed file that is not there") {
             try bundle.removeFile(InventedBundle.encoderFile)
         }
-        try expect(.modelCorrupt, "A listed file that is a link") {
-            let target = bundle.directory.appendingPathComponent("elsewhere.f32bin")
-            try FileManager.default.moveItem(at: bundle.url("frontend.f32bin"), to: target)
-            try FileManager.default.createSymbolicLink(at: bundle.url("frontend.f32bin"), withDestinationURL: target)
+        for name in ["frontend.f32bin", InventedBundle.encoderFile] {
+            try expect(.modelCorrupt, "A listed file that is a link: \(name)") {
+                let target = bundle.directory.appendingPathComponent("elsewhere")
+                try FileManager.default.moveItem(at: bundle.url(name), to: target)
+                try FileManager.default.createSymbolicLink(at: bundle.url(name), withDestinationURL: target)
+            }
+        }
+        try expect(.modelCorrupt, "An absolute path") {
+            try bundle.editManifest { $0["/etc/hosts"] = InventedBundle.wrongDigest }
         }
         try expect(.modelCorrupt, "A blob whose own manifest gives another SHA-256") {
             try bundle.editBlobManifest("decoder_joint") { $0["sha256"] = String(repeating: "1", count: 64) }

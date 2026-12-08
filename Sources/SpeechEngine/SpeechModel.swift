@@ -66,9 +66,11 @@ enum ModelVerification: Equatable, Sendable {
     /// The app that holds `bundle`: `bundle` itself, or for an app extension (`X.app/PlugIns/Y.appex`) the app
     /// around it.
     static func containingApp(of bundle: URL) -> URL {
-        let parent = bundle.deletingLastPathComponent()
-        guard bundle.pathExtension == "appex", parent.lastPathComponent == "PlugIns" else { return bundle }
-        return parent.deletingLastPathComponent()
+        let extensionBundle = bundle.standardizedFileURL
+        let parent = extensionBundle.deletingLastPathComponent(), app = parent.deletingLastPathComponent()
+        guard extensionBundle.pathExtension == "appex", parent.lastPathComponent == "PlugIns",
+              app.pathExtension == "app" else { return bundle }
+        return app
     }
 }
 
