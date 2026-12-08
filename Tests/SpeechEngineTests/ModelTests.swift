@@ -134,6 +134,23 @@ struct ModelTests {
         #expect(await transcribe(cpu, Signals.zeros(2)) == .success(""), "Silence is empty text on the CPU too")
     }
 
+    /// Loaded as the iPhone app loads the model in its signed bundle, without hashing its files, the model hears
+    /// exactly what it hears when every file was hashed.
+    @Test func aLoadWithoutHashingHearsWhatAHashedLoadHears() async throws {
+        guard let bundle = Self.bundle else { throw NoModel() }
+        let samples = try speech(sentence)
+        var heard: [String] = []
+        for verification in [ModelVerification.everyFile, .signedAppBundle] {
+            let engine = SpeechEngine(modelDirectory: bundle, storeDirectory: nil, compute: .cpu,
+                                      verification: verification, dictionary: { _ in .empty })
+            await prepare(engine, within: 600)
+            #expect(await ReadinessLog(engine).first(1) == [.ready])
+            heard.append(try #require(await transcribe(engine, samples, within: 120)).get())
+        }
+        #expect(heard[0] == heard[1], "Hashed: \(heard[0]); not hashed: \(heard[1])")
+        #expect(errorRate(heard[1], sentence) <= 0.15, "Heard \(heard[1])")
+    }
+
     /// A made-up product name the model mishears on its own is recognized once the dictionary holds it.
     @Test func dictionaryBoostingChangesTheResult() async throws {
         let samples = try speech(sentence)

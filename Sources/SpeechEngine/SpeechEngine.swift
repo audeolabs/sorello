@@ -72,8 +72,31 @@ public actor SpeechEngine: SpeechTranscribing {
     ///   check the same files and share one store.
     public init(modelDirectory: URL?, storeDirectory: URL?, compute: SpeechCompute = .forThisMac(),
                 dictionary: @escaping @Sendable (String?) -> DictionarySnapshot) {
+        self.init(modelDirectory: modelDirectory, storeDirectory: storeDirectory, compute: compute,
+                  verification: .everyFile, dictionary: dictionary)
+    }
+
+    #if os(iOS)
+    /// An engine for the model the iPhone app carries in its own bundle (ARCHITECTURE.md, section 13), loaded where it
+    /// lies, with no store. The bundle is code-signed and read-only, and the build checked the model's files before
+    /// signing it, so they are not hashed again each time the model loads (`ModelVerification.signedAppBundle`). From
+    /// an app extension, the app is the one that holds it. A directory outside the app is checked in full, as on the
+    /// Mac.
+    public init(carriedModel directory: URL, compute: SpeechCompute,
+                dictionary: @escaping @Sendable (String?) -> DictionarySnapshot) {
+        let app = ModelVerification.containingApp(of: Bundle.main.bundleURL)
+        self.init(modelDirectory: directory, storeDirectory: nil, compute: compute,
+                  verification: .forDirectory(directory, appBundle: app), dictionary: dictionary)
+    }
+    #endif
+
+    /// `init(modelDirectory:storeDirectory:compute:dictionary:)` with the bundle checked as `verification` says. A
+    /// store is written to, so its copy is always checked in full, whatever `verification` says.
+    init(modelDirectory: URL?, storeDirectory: URL?, compute: SpeechCompute, verification: ModelVerification,
+         dictionary: @escaping @Sendable (String?) -> DictionarySnapshot) {
         let loader = modelDirectory.map { bundle in
-            Self.loader(bundle: bundle, store: storeDirectory.map { ModelStore(root: $0) }, compute: compute)
+            Self.loader(bundle: bundle, store: storeDirectory.map { ModelStore(root: $0) }, compute: compute,
+                        verification: storeDirectory == nil ? verification : .everyFile)
         }
         self.init(loader: loader, compute: compute, dictionary: dictionary)
     }
@@ -175,11 +198,13 @@ public actor SpeechEngine: SpeechTranscribing {
         return model
     }
 
-    /// A model bundle given directly, on `compute`, from the store's stable copy when there is one.
-    private static func loader(bundle: URL, store: ModelStore?, compute: SpeechCompute) -> ModelLoader {
+    /// A model bundle given directly, on `compute`, from the store's stable copy when there is one. `verification`
+    /// applies to the bundle loaded in place; the store's copy is always checked in full.
+    private static func loader(bundle: URL, store: ModelStore?, compute: SpeechCompute,
+                               verification: ModelVerification) -> ModelLoader {
         { () throws(EngineFailure) -> any SpeechModel in
             guard let store else {
-                let model = try CoreMLSpeechModel(directory: bundle, compute: compute)
+                let model = try CoreMLSpeechModel(directory: bundle, compute: compute, verification: verification)
                 try model.prepare()
                 return model
             }

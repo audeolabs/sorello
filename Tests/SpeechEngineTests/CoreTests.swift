@@ -439,14 +439,14 @@ struct CoreTests {
         }
         try manifest()
         #expect(try NativeBlob(directory: directory, stem: "synthetic").tensor("synthetic", [1]) == [1])
-        // Preloaded single-pass verification uses the verified blob without re-reading disk, and rejects SHA mismatch.
+        // A preloaded blob is used without reading the disk again, and must have the bundle manifest's SHA-256.
         let jsonBytes = try Data(contentsOf: directory.appendingPathComponent("synthetic.json"))
         let preloaded = try NativeBlob(json: jsonBytes, preloadedBlob: data, preloadedFile: "synthetic.f32bin",
-                                       verifiedSHA256: SpeechCore.sha256(data), directory: directory)
+                                       manifestSHA256: SpeechCore.sha256(data), directory: directory)
         #expect(try preloaded.tensor("synthetic", [1]) == [1])
         #expect(throws: TranscriptionError.invalidModelFile) {
             try NativeBlob(json: jsonBytes, preloadedBlob: data, preloadedFile: "synthetic.f32bin",
-                           verifiedSHA256: String(repeating: "0", count: 64), directory: directory)
+                           manifestSHA256: String(repeating: "0", count: 64), directory: directory)
         }
         for bad in [{ try manifest(offset: -4) }, { try manifest(offset: 2) }, { try manifest(shape: [Int.max, Int.max]) },
                     { try manifest(file: "../synthetic.f32bin") }, { try manifest(sha: String(repeating: "0", count: 64)) }] {
