@@ -13,6 +13,20 @@ protocol LFBinaryFileError: Error {
 /// of each header and its data are the format's own. Kept: LF is the formats' name, in the magic of files made
 /// outside this repository (ARCHITECTURE.md, "Swipe typing").
 enum LFBinaryFile {
+    /// How much of a file its reader checks before reading it in place (ARCHITECTURE.md, "Swipe typing", Checking the
+    /// bundle's files).
+    enum Validation: Sendable, Equatable {
+        /// Every entry, so readers never go out of bounds: a corrupt or hostile file throws, never traps. The
+        /// default, and the only level for a file from anywhere but the keyboard's own bundle.
+        case full
+        /// A file in the keyboard extension's code-signed bundle, whose SHA-256 the build checked against its
+        /// `bundle.json`: the header (magic, version, sizes, header values, the lexicon a model was made for), the
+        /// data's length and the end points of a lexicon's offset tables only. No entry is read except in tables a
+        /// reader derives at load (the swipe lexicon's key order), so a mapped file's pages stay unread until used,
+        /// clean and evictable. A file that passes these checks but is corrupt inside may trap later.
+        case trustedBundle
+    }
+
     /// Checks the magic and version of a file at least `header` bytes long, in this order: shorter than the
     /// magic is `wrongSize`, another magic `badMagic`, shorter than the header `wrongSize`, another version
     /// `unsupportedVersion`, each as `E`.

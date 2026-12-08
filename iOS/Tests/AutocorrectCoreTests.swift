@@ -53,6 +53,9 @@ enum AutocorrectCoreTests {
             ("modelHeadersWithHugeSizesThrow", testModelHeadersWithHugeSizesThrow),
             ("ngramFileIsValidated", testNGramFileIsValidated),
             ("lstmFileIsValidated", testLSTMFileIsValidated),
+            ("fullValidationIsTheDefault", testFullValidationIsTheDefault),
+            ("trustedWordFilesStillCheckTheirHeaders", testTrustedWordFilesStillCheckTheirHeaders),
+            ("trustedWordFilesReadAsValidatedOnes", testTrustedWordFilesReadAsValidatedOnes),
             ("spellingFileIsValidated", testSpellingFileIsValidated),
             ("lexiconKeysReturnExactOSADistance", testLexiconKeysReturnExactOSADistance),
             ("unifiedReviewMatchesIndividualMethodsAndReusesPredictions", testUnifiedReviewMatchesIndividualMethodsAndReusesPredictions),
@@ -1201,6 +1204,157 @@ enum AutocorrectCoreTests {
                                             u: 1, seed: 7)
         TestSupport.expectEqual(error(all), nil)
         TestSupport.expectEqual(error(patched(all, at: 24, (0.5).bitPattern.littleEndianBytes)), .invalidValues)
+    }
+
+    /// Without a validation level, every word file is checked entry by entry (`LFBinaryFile.Validation.full`);
+    /// `.trustedBundle` reads no entry: the same corruption past the header loads.
+    private static func testFullValidationIsTheDefault() {
+        let lexicon = AutocorrectFixtures.data(AutocorrectFixtures.lexiconBase64)
+        let text = lexicon.range(of: Data("andcan".utf8))!.lowerBound
+        let badText = patched(lexicon, at: text, Array("anD".utf8))
+        TestSupport.expectEqual(error { _ = try WordLexicon(data: badText) }, .invalidStructure)
+        TestSupport.expectEqual(error { _ = try WordLexicon(data: badText, validation: .full) }, .invalidStructure)
+        TestSupport.expectEqual(error { _ = try WordLexicon(data: badText, validation: .trustedBundle) }, nil)
+
+        let lstm = AutocorrectFixtures.data(AutocorrectFixtures.lstmBase64)
+        let embedding = 80 + (4 * 20 + 7) / 8 * 8 + (4 * 46 + 7) / 8 * 8
+        let nan = patched(lstm, at: embedding, [0, 0, 0xC0, 0x7F])
+        TestSupport.expectEqual(error { _ = try LSTMWordModel(data: nan, lexicon: fixtureLexicon) }, .invalidValues)
+        TestSupport.expectEqual(error { _ = try LSTMWordModel(data: nan, lexicon: fixtureLexicon, validation: .full) }, .invalidValues)
+        TestSupport.expectEqual(error { _ = try LSTMWordModel(data: nan, lexicon: fixtureLexicon, validation: .trustedBundle) }, nil)
+
+        let forms = AutocorrectFixtures.forms
+        let p1 = [Float](repeating: 1 / Float(forms.count + 2), count: forms.count + 4)
+        let unsorted = AutocorrectTestFiles.ngram(forms: forms, order: 2, bits: 6, p1: p1,
+                                                  tables: [(0.5, [(5, 3, 0.5), (4, 3, 0.5)], [])])
+        TestSupport.expectEqual(error { _ = try NGramWordModel(data: unsorted, lexicon: fixtureLexicon) }, .invalidStructure)
+        TestSupport.expectEqual(error { _ = try NGramWordModel(data: unsorted, lexicon: fixtureLexicon, validation: .full) },
+                                .invalidStructure)
+        TestSupport.expectEqual(error { _ = try NGramWordModel(data: unsorted, lexicon: fixtureLexicon, validation: .trustedBundle) },
+                                nil)
+    }
+
+    /// `.trustedBundle` still checks each file's header, sizes, length and header values, and that a model was made
+    /// for its lexicon.
+    private static func testTrustedWordFilesStillCheckTheirHeaders() {
+        let lexicon = AutocorrectFixtures.data(AutocorrectFixtures.lexiconBase64)
+        let ngram = AutocorrectFixtures.data(AutocorrectFixtures.ngramBase64)
+        let lstm = AutocorrectFixtures.data(AutocorrectFixtures.lstmBase64)
+        let huge: [UInt8] = [0xFF, 0xFF, 0xFF, 0xFF]
+        func lexiconError(_ data: Data) -> WordFileError? { error { _ = try WordLexicon(data: data, validation: .trustedBundle) } }
+        TestSupport.expectEqual(lexiconError(lexicon), nil)
+        TestSupport.expectEqual(lexiconError(patched(lexicon, at: 0, Array("LFWX".utf8))), .badMagic)
+        TestSupport.expectEqual(lexiconError(Data("LF".utf8)), .wrongSize)
+        TestSupport.expectEqual(lexiconError(lexicon.prefix(40)), .wrongSize)
+        TestSupport.expectEqual(lexiconError(patched(lexicon, at: 4, [2, 0, 0, 0])), .unsupportedVersion)
+        TestSupport.expectEqual(lexiconError(lexicon.dropLast(8)), .wrongSize)
+        TestSupport.expectEqual(lexiconError(lexicon + Data(count: 8)), .wrongSize)
+        TestSupport.expectEqual(lexiconError(patched(lexicon, at: 16, [0, 0, 0, 0])), .unsupportedShape)
+        TestSupport.expectEqual(lexiconError(patched(lexicon, at: 28, [1, 0, 0, 0])), .unsupportedShape)
+        TestSupport.expectEqual(lexiconError(patched(lexicon, at: 40, Array(repeating: 0, count: 8))), .invalidValues)
+        for offset in [8, 12, 20] {
+            TestSupport.expect(lexiconError(patched(lexicon, at: offset, huge)) != nil, "trusted lexicon header \(offset)")
+        }
+        // The offset tables' end points, and a longest key longer than the text.
+        let n = AutocorrectFixtures.forms.count, t = AutocorrectFixtures.forms.map(\.utf8.count).reduce(0, +)
+        func le(_ value: Int) -> [UInt8] { withUnsafeBytes(of: UInt32(value).littleEndian) { Array($0) } }
+        TestSupport.expectEqual(lexiconError(patched(lexicon, at: 80, le(1))), .invalidStructure)
+        TestSupport.expectEqual(lexiconError(patched(lexicon, at: 80 + 4 * n, le(t - 1))), .invalidStructure)
+        TestSupport.expectEqual(lexiconError(patched(lexicon, at: 24, le(t + 1))), .invalidStructure)
+
+        func ngramError(_ data: Data, _ lexicon: WordLexicon = fixtureLexicon) -> WordFileError? {
+            error { _ = try NGramWordModel(data: data, lexicon: lexicon, validation: .trustedBundle) }
+        }
+        TestSupport.expectEqual(ngramError(ngram), nil)
+        TestSupport.expectEqual(ngramError(patched(ngram, at: 0, Array("LFWL".utf8))), .badMagic)
+        TestSupport.expectEqual(ngramError(patched(ngram, at: 4, [2, 0, 0, 0])), .unsupportedVersion)
+        TestSupport.expectEqual(ngramError(ngram.prefix(60)), .wrongSize)
+        TestSupport.expectEqual(ngramError(ngram.dropLast(8)), .wrongSize)
+        TestSupport.expectEqual(ngramError(ngram + Data(count: 8)), .wrongSize)
+        TestSupport.expectEqual(ngramError(patched(ngram, at: 8, [0, 0, 0, 0])), .unsupportedShape)
+        TestSupport.expectEqual(ngramError(patched(ngram, at: 8, huge)), .unsupportedShape)
+        TestSupport.expectEqual(ngramError(patched(ngram, at: 72, huge + huge)), .unsupportedShape)
+        TestSupport.expectEqual(ngramError(patched(ngram, at: 40, [ngram[40] ^ 1])), .lexiconMismatch)
+        TestSupport.expectEqual(ngramError(patched(ngram, at: 16, [51, 0, 0, 0])), .lexiconMismatch)
+        let other = Self.lexicon(Array(zip(AutocorrectFixtures.forms, AutocorrectFixtures.freqs)) + [("zork", 1)])
+        TestSupport.expectEqual(ngramError(ngram, other), .lexiconMismatch)
+        // The discount of order 2 is a header value.
+        TestSupport.expectEqual(ngramError(patched(ngram, at: 88, Double.nan.bitPattern.littleEndianBytes)), .invalidValues)
+
+        func lstmError(_ data: Data, _ lexicon: WordLexicon = fixtureLexicon) -> WordFileError? {
+            error { _ = try LSTMWordModel(data: data, lexicon: lexicon, validation: .trustedBundle) }
+        }
+        TestSupport.expectEqual(lstmError(lstm), nil)
+        TestSupport.expectEqual(lstmError(patched(lstm, at: 0, Array("LFWN".utf8))), .badMagic)
+        TestSupport.expectEqual(lstmError(patched(lstm, at: 4, [0, 0, 0, 0])), .unsupportedVersion)
+        TestSupport.expectEqual(lstmError(lstm.prefix(79)), .wrongSize)
+        TestSupport.expectEqual(lstmError(lstm.dropLast(8)), .wrongSize)
+        TestSupport.expectEqual(lstmError(lstm + Data(count: 8)), .wrongSize)
+        TestSupport.expectEqual(lstmError(patched(lstm, at: 8, [0, 0, 0, 0])), .unsupportedShape)
+        TestSupport.expectEqual(lstmError(patched(lstm, at: 12, huge)), .unsupportedShape)
+        TestSupport.expectEqual(lstmError(patched(lstm, at: 16, [47, 0, 0, 0])), .unsupportedShape)
+        TestSupport.expectEqual(lstmError(patched(lstm, at: 48, [lstm[48] ^ 1])), .lexiconMismatch)
+        TestSupport.expectEqual(lstmError(lstm, other), .lexiconMismatch)
+        TestSupport.expectEqual(lstmError(patched(lstm, at: 24, (1.0).bitPattern.littleEndianBytes)), .invalidValues)
+
+        // A trusted lexicon takes its hash from its header; a model made for the real forms then refuses it.
+        let rehashed = patched(lexicon, at: 48, [lexicon[48] ^ 1])
+        TestSupport.expectEqual(error { _ = try WordLexicon(data: rehashed) }, .lexiconMismatch)
+        let trusted = try! WordLexicon(data: rehashed, validation: .trustedBundle)
+        TestSupport.expectEqual(ngramError(ngram, trusted), .lexiconMismatch)
+        TestSupport.expectEqual(lstmError(lstm, trusted), .lexiconMismatch)
+    }
+
+    /// A valid file reads the same whether it was validated in full or trusted: the lexicon's forms, keys and edit
+    /// walk, each model's probabilities, and the corrector's candidates.
+    private static func testTrustedWordFilesReadAsValidatedOnes() {
+        let full = fixtureLexicon
+        let trusted = try! WordLexicon(data: AutocorrectFixtures.data(AutocorrectFixtures.lexiconBase64), validation: .trustedBundle)
+        TestSupport.expectEqual(trusted.formCount, full.formCount)
+        TestSupport.expectEqual(trusted.nodeCount, full.nodeCount)
+        TestSupport.expectEqual(trusted.keyCount, full.keyCount)
+        TestSupport.expectEqual(trusted.longestKey, full.longestKey)
+        TestSupport.expectEqual(trusted.hash, full.hash)
+        TestSupport.expectEqual(trusted.unigramBeta, full.unigramBeta)
+        TestSupport.expectEqual(trusted.unigramUnknownMass, full.unigramUnknownMass)
+        TestSupport.expectEqual((0 ..< trusted.formCount).map(trusted.form(at:)), (0 ..< full.formCount).map(full.form(at:)))
+        TestSupport.expectEqual((0 ..< trusted.formCount).map(trusted.frequency(ofFormAt:)),
+                                (0 ..< full.formCount).map(full.frequency(ofFormAt:)))
+        TestSupport.expectEqual((0 ..< trusted.nodeCount).map(trusted.formIDs(ofNode:)), (0 ..< full.nodeCount).map(full.formIDs(ofNode:)))
+        for entry in AutocorrectFixtures.keyForms { TestSupport.expectEqual(trusted.forms(ofKey: entry.key), entry.forms) }
+        for prefix in ["", "c", "ca", "the", "zz"] { TestSupport.expectEqual(trusted.formRange(prefix: prefix), full.formRange(prefix: prefix)) }
+        for word in ["the", "teh", "cat", "cst", "cant", "zork", "lvoe", "a"] {
+            let codes = word.utf8.map { Int($0 - UInt8(ascii: "a")) }
+            for limit in 0 ... 2 {
+                let a = trusted.keys(within: limit, of: codes), b = full.keys(within: limit, of: codes)
+                TestSupport.expectEqual(a.map(\.node), b.map(\.node))
+                TestSupport.expectEqual(a.map(\.codes), b.map(\.codes))
+                TestSupport.expectEqual(a.map(\.distance), b.map(\.distance))
+            }
+        }
+
+        let ngram = AutocorrectFixtures.data(AutocorrectFixtures.ngramBase64)
+        let lstm = AutocorrectFixtures.data(AutocorrectFixtures.lstmBase64)
+        let pairs: [(WordModel, WordModel)] = [
+            (try! NGramWordModel(data: ngram, lexicon: full), try! NGramWordModel(data: ngram, lexicon: trusted, validation: .trustedBundle)),
+            (try! LSTMWordModel(data: lstm, lexicon: full), try! LSTMWordModel(data: lstm, lexicon: trusted, validation: .trustedBundle)),
+        ]
+        let words = AutocorrectFixtures.forms + [WordModelVocabulary.unknown, WordModelVocabulary.end, "zork"]
+        for (validated, fast) in pairs {
+            for context in [[], ["the"], ["we", "went", "to", "the"], ["zork", "cat"]] {
+                TestSupport.expectEqual(fast.logProbs(context: context, words: words), validated.logProbs(context: context, words: words))
+                TestSupport.expectEqual(fast.logProbs(context: context, allFormsOf: trusted),
+                                        validated.logProbs(context: context, allFormsOf: full))
+            }
+        }
+        let params = fixtureParams(0)
+        for (validated, fast) in pairs {
+            let a = Autocorrector(lexicon: full, model: validated, touch: fixtureTouch)
+            let b = Autocorrector(lexicon: trusted, model: fast, touch: fixtureTouch)
+            for word in ["teh", "cst", "cant", "lvoe", "thier"] {
+                TestSupport.expectEqual(b.candidates(key: word, params: params), a.candidates(key: word, params: params))
+            }
+        }
     }
 
     private static func testSpellingFileIsValidated() {

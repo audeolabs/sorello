@@ -16,6 +16,7 @@ enum AutocorrectSettingsTests {
             ("manifestReadsTheSpellingChannel", testManifestReadsTheSpellingChannel),
             ("spellingPresetsNeedTheTables", testSpellingPresetsNeedTheTables),
             ("loaderReadsTheSpellingTables", testLoaderReadsTheSpellingTables),
+            ("loaderPassesItsValidationLevelOn", testLoaderPassesItsValidationLevelOn),
         ]
     }
 
@@ -268,6 +269,23 @@ enum AutocorrectSettingsTests {
         try! AutocorrectTestFiles.lexicon([("cat", 200), ("the", 250), ("receive", 150)]).write(to: files.appendingPathComponent("lexicon.lfwl"))
         if let spelling { try! spelling.write(to: files.appendingPathComponent("spelling.lfwe")) }
         body(directory)
+    }
+
+    /// The loader checks every file as its caller says: in full when it names no level.
+    private static func testLoaderPassesItsValidationLevelOn() {
+        let manifest = try! AutocorrectManifest.decode(from: manifest(autocorrect: section()))!
+        withBundle(spelling: nil) { url in
+            // A form that is not a–z: only full validation reads the forms.
+            let file = url.appendingPathComponent("autocorrect/lexicon.lfwl")
+            var lexicon = try! Data(contentsOf: file)
+            lexicon[lexicon.range(of: Data("cat".utf8))!.lowerBound + 1] = UInt8(ascii: "A")
+            try! lexicon.write(to: file)
+            TestSupport.expect(AutocorrectLoader.load(manifest: manifest, bundleURL: url, model: "w0") == nil, "loaded without a level")
+            TestSupport.expect(AutocorrectLoader.load(manifest: manifest, bundleURL: url, model: "w0", validation: .full) == nil,
+                               "loaded in full")
+            TestSupport.expect(AutocorrectLoader.load(manifest: manifest, bundleURL: url, model: "w0", validation: .trustedBundle) != nil,
+                               "not loaded trusted")
+        }
     }
 
     private static func testLoaderReadsTheSpellingTables() {

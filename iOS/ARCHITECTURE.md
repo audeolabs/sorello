@@ -3969,11 +3969,28 @@ copies exactly the listed files into `SorelloKeyboard.appex/Swipe/`, checks
 each hash, and adds `bundle.json` and the licenses in `Resources/Swipe/`.
 Without `SWIPE_BUNDLE_DIR` the keyboard has no swipe typing and long drags
 across the letters are taps. The keyboard loads the bundle off the main
-thread when it starts; any missing or invalid file, or decode settings out of
-range, leaves swipe typing off. `bundle.json` is read once per process and
+thread when it starts; any missing or invalid file (as far as the checks below
+reach), or decode settings out of range, leaves swipe typing off. `bundle.json` is read once per process and
 each section decoded on its own (`SwipeBundle`), so an invalid section turns
 off only its own feature; swipe typing, soft key edges and autocorrect each
 load through their own `BundleModelLoader`, in parallel.
+
+**Checking the bundle's files** (`LFBinaryFile.Validation`). A file read in
+place (the swipe lexicon, the autocorrect lexicon and its word model) is
+validated in full by default: every entry, so a corrupt or hostile file
+throws and never traps. The keyboard extension's own bundle
+(`SwipeEngine.bundledDirectory`) is the one exception: the build checked
+each file's SHA-256 before the extension was signed, so its files are loaded
+`trustedBundle`, which checks the header (magic, version, sizes, header
+values, the lexicon a model was made for), the data's length and the end
+points of a lexicon's offset tables but reads no entry, except the swipe
+lexicon's edges, which it walks to rank the keys.
+The mapped pages of a word list or model are then read only when used, and
+stay clean and evictable. Any other directory, and every caller that names no level,
+gets full validation. The encoder's output shape is checked from the model's
+description; only a model that does not fix it there is run once, on zeros,
+when it loads. `CoreMLSwipeEncoder` makes its input arrays once and refills
+them on each swipe (the keys only when they change).
 
 **Inserting a swiped word** (`KeyboardEditor.insertSwipe`):
 
@@ -5128,7 +5145,8 @@ app reads only the count. The models are fixed.
 ### Host tests (`make -C iOS test`)
 
 - The host test binary is compiled for macOS 26 from `Shared/`, `HostCore/`,
-  `NotesCore/`, `ActivityCore/`, `KeyboardCore/`, `Keyboard/SwipeEngine.swift` (with a fake encoder),
+  `NotesCore/`, `ActivityCore/`, `KeyboardCore/`, `Keyboard/SwipeEngine.swift`
+  (with a fake encoder and small synthetic Core ML models),
   `Keyboard/AutocorrectLoader.swift`, `Keyboard/KeyboardMessages.swift`,
   `Keyboard/BundleModelLoader.swift` and `Tests/`, and links the Mac's build of
   `SorelloSpeech`. Every pure rule in this contract has tests there; the shared

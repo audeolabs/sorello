@@ -52,8 +52,9 @@ struct WordFileSections {
 ///   first), then code point order.
 /// - The hash is the SHA-256 of the sorted forms joined by "\n"; word model files carry it.
 ///
-/// The initializer validates the whole structure (and the hash), so readers never go out of bounds.
-/// Immutable after loading, so it is shared unchecked.
+/// With `.full` validation (the default) the initializer validates the whole structure (and the hash), so readers
+/// never go out of bounds; with `.trustedBundle` it checks the header, the data's length and the offset tables' end
+/// points only (`LFBinaryFile.Validation`). Immutable after loading, so it is shared unchecked.
 final class WordLexicon: @unchecked Sendable {
     static let version: UInt32 = 1
     static let headerSize = 80
@@ -61,8 +62,6 @@ final class WordLexicon: @unchecked Sendable {
     /// Display forms.
     let formCount: Int
     let nodeCount: Int
-    /// Keys: nodes with forms.
-    let keyCount: Int
     /// The longest key's length in letters.
     let longestKey: Int
     /// W0 (`UnigramWordModel`): the AOSP prior's exponent per frequency step and the "<unk>" mass.
@@ -79,7 +78,7 @@ final class WordLexicon: @unchecked Sendable {
             formList = 0
     }
 
-    init(data input: Data) throws {
+    init(data input: Data, validation: LFBinaryFile.Validation = .full) throws {
         try LFBinaryFile.checkHeader(input, magic: "LFWL", version: Self.version, header: Self.headerSize,
                                      as: WordFileError.self)
         let data = LFBinaryFile.aligned(input)
@@ -101,25 +100,34 @@ final class WordLexicon: @unchecked Sendable {
         offsets.formList = try sections.next(count: n, size: 4)
         guard sections.end == data.count else { throw WordFileError.wrongSize }
         guard beta.isFinite, beta >= 0, unknownMass > 0, unknownMass < 1 else { throw WordFileError.invalidValues }
-
-        let keys = try data.withUnsafeBytes { raw in
-            try View(raw: raw, offsets: offsets, forms: n, nodes: m).validate(textBytes: textBytes, longest: longest)
-        }
-        // The hash covers the forms joined by "\n".
-        var hasher = SHA256()
-        data.withUnsafeBytes { raw in
+        // At every level: the offset tables' end points (a page or two each), and a longest key the text could hold.
+        let ends = data.withUnsafeBytes { raw in
             let view = View(raw: raw, offsets: offsets, forms: n, nodes: m)
-            for form in 0 ..< n {
-                if form > 0 { hasher.update(data: [0x0A]) }
-                hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: raw[view.textRange(form)]))
-            }
+            return view.u32(offsets.formOffsets, 0) == 0 && view.u32(offsets.formOffsets, n) == textBytes
+                && view.u32(offsets.nodeEdges, 0) == 0 && view.u32(offsets.nodeEdges, m) == m - 1
+                && view.u32(offsets.nodeForms, 0) == 0 && view.u32(offsets.nodeForms, m) == n
         }
-        guard Data(hasher.finalize()) == hash else { throw WordFileError.lexiconMismatch }
+        guard ends, longest <= textBytes else { throw WordFileError.invalidStructure }
+
+        if validation == .full {
+            try data.withUnsafeBytes { raw in
+                try View(raw: raw, offsets: offsets, forms: n, nodes: m).validate(textBytes: textBytes, longest: longest)
+            }
+            // The hash covers the forms joined by "\n".
+            var hasher = SHA256()
+            data.withUnsafeBytes { raw in
+                let view = View(raw: raw, offsets: offsets, forms: n, nodes: m)
+                for form in 0 ..< n {
+                    if form > 0 { hasher.update(data: [0x0A]) }
+                    hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: raw[view.textRange(form)]))
+                }
+            }
+            guard Data(hasher.finalize()) == hash else { throw WordFileError.lexiconMismatch }
+        }
         self.data = data
         self.offsets = offsets
         formCount = n
         nodeCount = m
-        keyCount = keys
         longestKey = longest
         unigramBeta = beta
         unigramUnknownMass = unknownMass
@@ -127,8 +135,13 @@ final class WordLexicon: @unchecked Sendable {
     }
 
     /// Maps a lexicon file. Call off the main thread.
-    static func load(from url: URL) throws -> WordLexicon {
-        try WordLexicon(data: Data(contentsOf: url, options: .alwaysMapped))
+    static func load(from url: URL, validation: LFBinaryFile.Validation = .full) throws -> WordLexicon {
+        try WordLexicon(data: Data(contentsOf: url, options: .alwaysMapped), validation: validation)
+    }
+
+    /// Keys: nodes with forms. Counted on each call, from the trie's form ranges.
+    var keyCount: Int {
+        withView { view in (0 ..< nodeCount).reduce(0) { $0 + (view.formRange($1).isEmpty ? 0 : 1) } }
     }
 
     // MARK: Forms
@@ -343,12 +356,10 @@ final class WordLexicon: @unchecked Sendable {
             return nil
         }
 
-        /// Validates everything a reader relies on; returns the number of keys.
-        func validate(textBytes: Int, longest: Int) throws -> Int {
-            // Forms: offsets from 0 to T, non-empty a–z and "'" with a letter, strictly increasing.
-            guard u32(offsets.formOffsets, 0) == 0, u32(offsets.formOffsets, forms) == textBytes else {
-                throw WordFileError.invalidStructure
-            }
+        /// Validates everything a reader relies on.
+        func validate(textBytes: Int, longest: Int) throws {
+            // Forms (their offsets' end points are checked already): non-empty a–z and "'" with a letter, strictly
+            // increasing.
             var longestFound = 0
             for form in 0 ..< forms {
                 let start = u32(offsets.formOffsets, form), end = u32(offsets.formOffsets, form + 1)
@@ -370,12 +381,9 @@ final class WordLexicon: @unchecked Sendable {
                 }
             }
             guard longest == longestFound else { throw WordFileError.invalidStructure }
-            // The trie: breadth first, edge e to node e + 1, letters strictly increasing within a node.
-            guard u32(offsets.nodeEdges, 0) == 0, u32(offsets.nodeEdges, nodes) == nodes - 1,
-                  u32(offsets.nodeForms, 0) == 0, u32(offsets.nodeForms, 1) == 0, u32(offsets.nodeForms, nodes) == forms else {
-                throw WordFileError.invalidStructure
-            }
-            var keys = 0
+            // The trie: breadth first, edge e to node e + 1, letters strictly increasing within a node; the root has no
+            // forms.
+            guard u32(offsets.nodeForms, 1) == 0 else { throw WordFileError.invalidStructure }
             for node in 0 ..< nodes {
                 // The integers first: a range of decreasing bounds would trap.
                 let edgeStart = u32(offsets.nodeEdges, node), edgeEnd = u32(offsets.nodeEdges, node + 1)
@@ -388,7 +396,6 @@ final class WordLexicon: @unchecked Sendable {
                 guard edges.isEmpty || edges.lowerBound >= node, !(edges.isEmpty && list.isEmpty && node > 0) else {
                     throw WordFileError.invalidStructure
                 }
-                if !list.isEmpty { keys += 1 }
                 var previous: UInt8 = 0
                 for edge in edges {
                     let letter = raw[offsets.edgeLetters + edge]
@@ -418,7 +425,6 @@ final class WordLexicon: @unchecked Sendable {
                     previous = form
                 }
             }
-            return keys
         }
     }
 }
