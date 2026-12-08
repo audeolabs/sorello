@@ -937,25 +937,26 @@ private final class SwipeTrailView: UIView {
         defer { CATransaction.commit() }
         let outline = SwipeTrail.outline(of: points)
         let color = BrandPalette(traitCollection).trail
-        let disc = outline.cap.map { end in
-            CGPath(ellipseIn: CGRect(x: end.x - end.radius, y: end.y - end.radius, width: 2 * end.radius, height: 2 * end.radius),
-                   transform: nil)
+        let capBox = outline.cap.map { end in
+            CGRect(x: end.x - end.radius, y: end.y - end.radius, width: 2 * end.radius, height: 2 * end.radius)
         }
+        let disc = capBox.map { CGPath(ellipseIn: $0, transform: nil) }
         for (fill, shape) in zip(outline.fills, fills) {
-            guard !fill.segments.isEmpty else {
+            guard !fill.polygons.isEmpty else {
                 Self.clear(shape)
                 continue
             }
             let path = CGMutablePath()
-            for segment in fill.segments {
-                path.addLines(between: segment.map { CGPoint(x: $0.x, y: $0.y) })
+            for polygon in fill.polygons {
+                path.addLines(between: polygon.map { CGPoint(x: $0.x, y: $0.y) })
                 path.closeSubpath()
             }
-            if let disc, path.boundingBoxOfPath.intersects(disc.boundingBoxOfPath) {
-                shape.path = path.subtracting(disc)
-            } else {
-                shape.path = path
+            let cut = if let disc, let capBox, path.boundingBoxOfPath.intersects(capBox) { path.subtracting(disc) } else { path as CGPath }
+            guard !cut.isEmpty else {
+                Self.clear(shape)
+                continue
             }
+            shape.path = cut
             shape.fillColor = UIColor(color, alpha: fill.alpha).cgColor
             shape.isHidden = false
         }

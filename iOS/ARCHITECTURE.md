@@ -4058,7 +4058,7 @@ finger to nothing, fades from the palette's opacity (50%,
 (`BrandPalette.trail`: white on the dark keyboard, black on the light one). The finger's round end replaces the last segment under
 it rather than doubling it. Each segment is drawn at the mean of its ends'
 opacities, rounded to the nearest of 16 equal steps of the finger's
-(`SwipeTrail.outline`). The key area draws no bitmap for it: a fixed set of
+(`SwipeTrail.outline`); one fainter than half a step is not drawn. The key area draws no bitmap for it: a fixed set of
 shape layers, one per step and one for the finger's end, holds the outline,
 and the GPU composites them.
 It follows every move, and fades out over about 0.15 s when the swipe ends or

@@ -44,6 +44,7 @@ enum KeyTouchModelTests {
             ("swipeTrailOutlineHasAFixedSetOfOpacityLevels", testSwipeTrailOutlineHasAFixedSetOfOpacityLevels),
             ("swipeTrailOutlineTapersWithoutGaps", testSwipeTrailOutlineTapersWithoutGaps),
             ("swipeTrailOutlineWindsEverySegmentAlike", testSwipeTrailOutlineWindsEverySegmentAlike),
+            ("swipeTrailOutlineDrawsEachSegmentWithinHalfAStep", testSwipeTrailOutlineDrawsEachSegmentWithinHalfAStep),
             ("softTapsComeAtReleaseWithTheTouchDownPoint", testSoftTapsComeAtReleaseWithTheTouchDownPoint),
             ("softTapsComeAtRollover", testSoftTapsComeAtRollover),
             ("softTapsAreOnlyLetterTouches", testSoftTapsAreOnlyLetterTouches),
@@ -951,7 +952,7 @@ extension KeyTouchModelTests {
         for empty in [[], SwipeTrail.points(from: samples([0, 0.125, 0.25]), window: 0.25).suffix(1)] {
             let outline = SwipeTrail.outline(of: Array(empty))
             TestSupport.expectEqual(outline.fills.count, levels)
-            TestSupport.expect(outline.fills.allSatisfy(\.segments.isEmpty) && outline.cap == nil, "an empty trail drew \(outline)")
+            TestSupport.expect(outline.fills.allSatisfy(\.polygons.isEmpty) && outline.cap == nil, "an empty trail drew \(outline)")
         }
         // Each fill's opacity is a step of the finger's; the last is the finger's own.
         let trail = SwipeTrail.points(from: samples([0, 0.125, 0.25]), window: 0.25)
@@ -962,7 +963,7 @@ extension KeyTouchModelTests {
             TestSupport.expect(close(fill.alpha, step * Double(index + 1)), "fill \(index) at \(fill.alpha)")
         }
         // Each segment is drawn at its ends' mean opacity, to within half a step: 0.1125 at the tail's, 0.3375 at the finger's.
-        let drawn = outline.fills.flatMap { fill in fill.segments.map { (fill.alpha, $0) } }
+        let drawn = outline.fills.flatMap { fill in fill.polygons.map { (fill.alpha, $0) } }
         TestSupport.expectEqual(drawn.count, 2)
         for (alpha, segment) in drawn {
             let expected = segment.contains { $0.x == 0 } ? 0.1125 : 0.3375
@@ -974,13 +975,25 @@ extension KeyTouchModelTests {
         let invisible = [SwipeTrail.Point(x: 0, y: 0, width: 8, alpha: 0, fraction: 0),
                          SwipeTrail.Point(x: 10, y: 0, width: 8, alpha: 0, fraction: 1)]
         let none = SwipeTrail.outline(of: invisible)
-        TestSupport.expect(none.fills.allSatisfy(\.segments.isEmpty) && none.cap == nil, "an invisible trail drew \(none)")
+        TestSupport.expect(none.fills.allSatisfy(\.polygons.isEmpty) && none.cap == nil, "an invisible trail drew \(none)")
+        let pointed = [SwipeTrail.Point(x: 0, y: 0, width: 8, alpha: 0.2, fraction: 0),
+                       SwipeTrail.Point(x: 10, y: 0, width: 0, alpha: 0.4, fraction: 1)]
+        let tip = SwipeTrail.outline(of: pointed)
+        TestSupport.expect(tip.cap == nil && tip.fills.flatMap(\.polygons).count == 1, "a pointed finger drew \(tip)")
+        // A finger opacity that is not a finite number draws nothing rather than trapping.
+        for alpha in [Double.infinity, .nan, -0.4] {
+            var odd = pointed
+            odd[1].alpha = alpha
+            let outline = SwipeTrail.outline(of: odd)
+            TestSupport.expect(outline.fills.count == levels && outline.fills.allSatisfy(\.polygons.isEmpty) && outline.cap == nil,
+                               "finger at \(alpha) drew \(outline)")
+        }
     }
 
     fileprivate static func testSwipeTrailOutlineTapersWithoutGaps() {
         // Each segment spans its ends' widths across the trail, and neighbours share the edge between them.
         let straight = SwipeTrail.outline(of: SwipeTrail.points(from: samples([0, 0.125, 0.25]), window: 0.25))
-        let segments = straight.fills.flatMap(\.segments).sorted { $0.map(\.x).min()! < $1.map(\.x).min()! }
+        let segments = straight.fills.flatMap(\.polygons).sorted { $0.map(\.x).min()! < $1.map(\.x).min()! }
         TestSupport.expectEqual(segments.count, 2)
         TestSupport.expectEqual(corners(segments[0]), corners([.init(x: 0, y: 50), .init(x: 0, y: 50), .init(x: 10, y: 48), .init(x: 10, y: 52)]))
         TestSupport.expectEqual(corners(segments[1]), corners([.init(x: 10, y: 48), .init(x: 10, y: 52), .init(x: 20, y: 46), .init(x: 20, y: 54)]))
@@ -988,7 +1001,7 @@ extension KeyTouchModelTests {
         let bent = [SwipeTrail.Point(x: 0, y: 0, width: 0, alpha: 0, fraction: 0),
                     SwipeTrail.Point(x: 10, y: 0, width: 4, alpha: 0.2, fraction: 0.5),
                     SwipeTrail.Point(x: 10, y: 10, width: 8, alpha: 0.4, fraction: 1)]
-        let elbow = SwipeTrail.outline(of: bent).fills.flatMap(\.segments)
+        let elbow = SwipeTrail.outline(of: bent).fills.flatMap(\.polygons)
         TestSupport.expectEqual(elbow.count, 2)
         let shared = Set(corners(elbow[0])).intersection(corners(elbow[1]))
         TestSupport.expectEqual(shared.count, 2)
@@ -996,9 +1009,35 @@ extension KeyTouchModelTests {
         TestSupport.expectEqual(shared, Set(corners([.init(x: 10 + half, y: -half), .init(x: 10 - half, y: half)])))
     }
 
+    /// How many times a polygon winds around a point (positive for positive signed area).
+    private static func winding(of polygon: [SwipeTrail.Vertex], around x: Double, _ y: Double) -> Int {
+        var count = 0
+        for (a, b) in zip(polygon, polygon.dropFirst() + polygon.prefix(1)) {
+            let side = (b.x - a.x) * (y - a.y) - (x - a.x) * (b.y - a.y)
+            if a.y <= y, b.y > y, side > 0 { count += 1 }
+            if a.y > y, b.y <= y, side < 0 { count -= 1 }
+        }
+        return count
+    }
+
+    /// Whether any two sides of a polygon that share no corner cross.
+    private static func crosses(_ polygon: [SwipeTrail.Vertex]) -> Bool {
+        func orient(_ a: SwipeTrail.Vertex, _ b: SwipeTrail.Vertex, _ c: SwipeTrail.Vertex) -> Double {
+            (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        }
+        let n = polygon.count
+        for i in 0 ..< n {
+            for j in stride(from: i + 2, to: n, by: 1) where !(i == 0 && j == n - 1) {
+                let a = polygon[i], b = polygon[(i + 1) % n], c = polygon[j], d = polygon[(j + 1) % n]
+                if orient(a, b, c) * orient(a, b, d) < 0, orient(c, d, a) * orient(c, d, b) < 0 { return true }
+            }
+        }
+        return false
+    }
+
     fileprivate static func testSwipeTrailOutlineWindsEverySegmentAlike() {
-        // Every segment has the same winding whichever way the finger travels, so overlapping segments of one
-        // opacity fill once rather than cancelling out.
+        // Every polygon is simple and has the same winding whichever way the finger travels, so overlapping polygons of
+        // one opacity fill once rather than cancelling out.
         func trail(_ positions: [(Double, Double)]) -> [SwipeTrail.Point] {
             let last = Double(positions.count - 1)
             return positions.enumerated().map { index, position in
@@ -1013,15 +1052,47 @@ extension KeyTouchModelTests {
             [(0, 20), (0, 10), (0, 0)],
             [(0, 0), (20, 0), (20, 20), (0, 20), (0, 5)],
             [(0, 0), (20, 5), (0, 10), (20, 15)],
+            [(0, 50), (10, 50), (20, 50), (10, 50), (0, 50)],
+            [(80, 100), (100, 100), (80, 100)],
         ]
         for path in paths {
-            let segments = SwipeTrail.outline(of: trail(path)).fills.flatMap(\.segments)
-            TestSupport.expectEqual(segments.count, path.count - 1)
-            for segment in segments {
-                TestSupport.expectEqual(segment.count, 4)
-                TestSupport.expect(signedArea(segment) >= 0, "segment wound backwards on \(path): \(segment)")
+            let polygons = SwipeTrail.outline(of: trail(path)).fills.flatMap(\.polygons)
+            TestSupport.expect(polygons.count >= path.count - 1, "segments missing on \(path): \(polygons)")
+            for polygon in polygons {
+                TestSupport.expect(signedArea(polygon) > 0 && !crosses(polygon), "polygon not simple and positive on \(path): \(polygon)")
             }
         }
+        // A finger that doubles straight back: the segments either side of the turn cross their own sides there, and
+        // what they cover stays covered (the old drawing filled it) rather than cancelling to a hole.
+        let uTurn = (0 ..< 37).map { SwipeSample(x: Double(2 * min($0, 36 - $0)), y: 50, t: Double($0) / 240) }
+        let outline = SwipeTrail.outline(of: SwipeTrail.points(from: uTurn, maximumAlpha: 0.5))
+        for polygon in outline.fills.flatMap(\.polygons) {
+            TestSupport.expect(signedArea(polygon) > 0 && !crosses(polygon), "polygon not simple and positive at the U-turn: \(polygon)")
+        }
+        let windings = outline.fills.map { fill in fill.polygons.reduce(0) { $0 + winding(of: $1, around: 34.25, 50) } }
+        TestSupport.expect(windings.allSatisfy { $0 >= 0 } && windings.contains { $0 > 0 }, "the U-turn has a hole: \(windings)")
+    }
+
+    fileprivate static func testSwipeTrailOutlineDrawsEachSegmentWithinHalfAStep() {
+        // Every drawn segment is within half a step of its ends' mean opacity, the faintest too; one fainter than half
+        // a step is not drawn at all.
+        let samples = (0 ..< 37).map { SwipeSample(x: Double($0) * 3, y: 50, t: Double($0) / 240) }
+        let points = SwipeTrail.points(from: samples, maximumAlpha: 0.5)
+        let outline = SwipeTrail.outline(of: points)
+        let step = 0.5 / Double(SwipeTrail.opacityLevels)
+        var drawn = 0
+        for (a, b) in zip(points, points.dropFirst()) {
+            let alpha = (a.alpha + b.alpha) / 2, middle = ((a.x + b.x) / 2, (a.y + b.y) / 2)
+            let fills = outline.fills.filter { fill in fill.polygons.contains { winding(of: $0, around: middle.0, middle.1) > 0 } }
+            if alpha < step / 2 {
+                TestSupport.expect(fills.isEmpty, "a segment at \(alpha) was drawn")
+            } else {
+                drawn += 1
+                TestSupport.expect(fills.count == 1 && abs(fills[0].alpha - alpha) <= step / 2 + 1e-9,
+                                   "segment at \(alpha) drawn at \(fills.map(\.alpha))")
+            }
+        }
+        TestSupport.expect(drawn >= points.count - 2, "only \(drawn) of \(points.count - 1) segments drawn")
     }
 
     // MARK: Soft key edges
