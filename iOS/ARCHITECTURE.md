@@ -116,7 +116,7 @@ iOS/
 - `Shared/`, `HostCore/`, `ActivityCore/`, `KeyboardCore/` and `NotesCore/` import only Foundation, plus
   CoreFoundation for Darwin notifications and Synchronization for the
   shared-memory level slot in `Shared/`, Accelerate for the
-  tap and word models in `KeyboardCore/`, CryptoKit in `KeyboardCore/` (a
+  tap and word models and the in-keyboard dictation's audio in `KeyboardCore/`, CryptoKit in `KeyboardCore/` (a
   digest) and `NotesCore/` (sealing), and two of Sorello's shared modules,
   which are Foundation-only too: `TextRules` in `Shared/` and `HostCore/`, and
   `DictionaryKit` in `HostCore/` and `KeyboardCore/`. So they compile for the
@@ -2501,12 +2501,27 @@ unchanged and always wins.
   - The page posts the samples in chunks of at most 0.25 s through the one
     message handler. Swift accepts only well-formed chunks of at most that
     size from that web view's main frame, in order, and converts them
-    continuously to 16 kHz mono Float (the engine's input). At most
+    continuously to 16 kHz mono (the engine's rate). At most
     `KeyboardDictationTiming.maxQueuedAudio` (2 s) of accepted audio may
     wait in Swift unconverted; more is `captureLost`. Messages WebKit has
     not yet delivered are WebKit's, and are dropped once the attempt ends.
+  - The main thread judges each message on what its text shows
+    (`CaptureMessageReader`), and the machine takes it there on its
+    arrival: a chunk as its `audio` event, a failure or ended track at
+    once. Decoding a chunk's samples, the wave's level and the record's
+    input levels, and the conversion run on the pipeline's own queue
+    (`KeyboardAudioPipeline`, `KeyboardCaptureAudio`); the main thread hears
+    back, in order, each chunk's level (the machine's `level` event, which
+    changes only the level shown) and the seal. A chunk whose text proves
+    not to be base64 once decoded is malformed then, if capture is still
+    open.
   - The recording is kept in memory only, at most `maxDictationDuration` of
-    it, and dropped when its dictation ends. Nothing is written to disk.
+    it, and dropped when its dictation ends. Nothing is written to disk. It
+    is kept as 16-bit samples (`PCM16`, the page's own precision), half the
+    memory of Float, room for all of it set aside at the first chunk so it
+    is never copied to grow; the stream is fed it as Float, and a batch
+    after a failed stream converts it whole only then, letting the 16-bit
+    copy go as it does.
   - Stop and every end stop every track and the audio context, and the web
     view is torn down; iOS's microphone indicator goes with it.
   - The keyboard does not touch the audio session; it only reads the
@@ -3116,7 +3131,7 @@ the highlighted candidate's text 4.5:1 on its pill.
 ## Keyboard core (KeyboardCore/)
 
 Everything here is Foundation-only (plus Accelerate for the tap and word
-models), pure where possible, and tested on the Mac through the same entry points the UIKit layer calls. Context read from the
+models and the in-keyboard dictation's audio), pure where possible, and tested on the Mac through the same entry points the UIKit layer calls. Context read from the
 proxy (`documentContextBeforeInput`, `documentContextAfterInput`,
 `documentIdentifier`, whether text is selected) is held in memory only, never
 stored, logged or transmitted, and dropped when the operation ends or the
