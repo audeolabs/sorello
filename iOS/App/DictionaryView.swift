@@ -13,7 +13,13 @@ struct DictionaryView: View {
 
     var body: some View {
         List {
-            if dictionary.loadFailed {
+            if !dictionary.isLoaded {
+                // The load runs off the main actor from launch, so this shows for a moment at most.
+                Section {
+                    ProgressView().frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .listRowBackground(Theme.cardBackground)
+            } else if dictionary.loadFailed {
                 recoverySection
             } else {
                 entriesSection

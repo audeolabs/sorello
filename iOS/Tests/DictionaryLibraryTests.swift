@@ -15,6 +15,10 @@ enum DictionaryLibraryTests {
             ("earlierBuildsPayloadLoadsAndIsWrittenAsBefore", isolated(testEarlierBuildsPayloadLoadsAndIsWrittenAsBefore)),
             ("setStrengthKeepsText", isolated(testSetStrengthKeepsText)),
             ("strengthSteps", isolated(testStrengthSteps)),
+            ("loadsOffTheMainActorOnce", isolated(testLoadsOffTheMainActorOnce)),
+            ("aMemberUsedBeforeTheLoadWaitsForIt", isolated(testAMemberUsedBeforeTheLoadWaitsForIt)),
+            ("loadWaitsWithoutBlocking", isolated(testLoadWaitsWithoutBlocking)),
+            ("loadedSnapshotIsTheDictionaryAsLoaded", isolated(testLoadedSnapshotIsTheDictionaryAsLoaded)),
         ]
     }
 
@@ -220,5 +224,106 @@ enum DictionaryLibraryTests {
         TestSupport.expectEqual(DictionaryLibrary.strength(below: 3), 2.83)
         TestSupport.expectEqual(DictionaryLibrary.strength(above: 0.25), 0.5)
         TestSupport.expectEqual(DictionaryLibrary.strength(below: 0.25), nil)
+    }
+
+    // MARK: Loading
+
+    /// A library whose load waits for `gate`, counting the vocabulary reads and whether one ran on the main thread.
+    private final class GatedLoad: Sendable {
+        let gate = DispatchSemaphore(value: 0)
+        let reads = Locked(0)
+        let readOnMain = Locked(false)
+
+        func loadEncoder() -> BPEEncoder? {
+            reads.update { $0 += 1 }
+            if Thread.isMainThread { readOnMain.update { $0 = true } }
+            gate.wait()
+            return DictionaryLibraryTests.encoder
+        }
+    }
+
+    /// `init` returns while the vocabulary and the saved dictionary are still loading, on a thread that is not the main
+    /// one, and the load runs once however many ask for it.
+    @MainActor
+    private static func testLoadsOffTheMainActorOnce() {
+        withDefaults { defaults in
+            DictionaryStorage.save(CustomDictionary(entries: [DictionaryEntry(text: "Zorblax", strength: 2)], ignore: [])!,
+                                   to: defaults)
+            let load = GatedLoad()
+            let library = DictionaryLibrary(defaults: defaults, loadEncoder: { load.loadEncoder() })
+            TestSupport.expect(TestSupport.waitUntil(timeout: 2) { load.reads.current == 1 }, "the load never started")
+            load.gate.signal()
+            TestSupport.expectEqual(library.entries, [DictionaryEntry(text: "Zorblax", strength: 2)])
+            _ = library.loading.snapshot()
+            TestSupport.expectEqual(load.reads.current, 1)
+            TestSupport.expect(!load.readOnMain.current, "the vocabulary was read on the main thread")
+        }
+    }
+
+    /// An edit made before the load has finished waits for it, then applies to the dictionary as saved: no entry and no
+    /// edit is lost.
+    @MainActor
+    private static func testAMemberUsedBeforeTheLoadWaitsForIt() {
+        withDefaults { defaults in
+            let saved = DictionaryEntry(text: "Zorblax", strength: 2)
+            DictionaryStorage.save(CustomDictionary(entries: [saved], ignore: [])!, to: defaults)
+            let load = GatedLoad()
+            let library = DictionaryLibrary(defaults: defaults, loadEncoder: { load.loadEncoder() })
+            // The load has begun on its own thread and holds; the edit below waits for it.
+            TestSupport.expect(TestSupport.waitUntil(timeout: 2) { load.reads.current == 1 }, "the load never started")
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { load.gate.signal() }
+            TestSupport.expect(library.canEdit, "edits refused before the load")
+            TestSupport.expectEqual(library.save(text: "Quint Morrow", strength: 1, replacing: nil), nil)
+            let both = [saved, DictionaryEntry(text: "Quint Morrow", strength: 1)]
+            TestSupport.expectEqual(library.entries, both)
+            TestSupport.expectEqual(DictionaryLibrary(defaults: defaults, encoder: encoder).entries, both)
+        }
+    }
+
+    /// `load()` waits for the load while the main actor goes on.
+    @MainActor
+    private static func testLoadWaitsWithoutBlocking() {
+        withDefaults { defaults in
+            let load = GatedLoad()
+            let library = DictionaryLibrary(defaults: defaults, loadEncoder: { load.loadEncoder() })
+            var loaded = false
+            Task {
+                await library.load()
+                loaded = true
+            }
+            _ = TestSupport.waitUntil(timeout: 0.1) { false }
+            TestSupport.expect(!loaded, "load() returned before the load")
+            load.gate.signal()
+            TestSupport.expect(TestSupport.waitUntil(timeout: 2) { loaded }, "load() never returned")
+            TestSupport.expect(library.canEdit, "the vocabulary did not load")
+        }
+    }
+
+    /// From any thread, `loading.snapshot()` waits for the load and is the dictionary as loaded, at the library's first
+    /// revision; empty while the saved data is unreadable.
+    @MainActor
+    private static func testLoadedSnapshotIsTheDictionaryAsLoaded() {
+        withDefaults { defaults in
+            let saved = DictionaryEntry(text: "Zorblax", strength: 2)
+            DictionaryStorage.save(CustomDictionary(entries: [saved], ignore: [])!, to: defaults)
+            let load = GatedLoad()
+            let library = DictionaryLibrary(defaults: defaults, loadEncoder: { load.loadEncoder() })
+            let loading = library.loading
+            let snapshots = Locked<[DictionarySnapshot]>([])
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { load.gate.signal() }
+            Concurrently.run(3) { _ in
+                let snapshot = loading.snapshot()
+                snapshots.update { $0.append(snapshot) }
+            }
+            let expected = DictionarySnapshot(revision: library.revision, entries: [saved])
+            TestSupport.expectEqual(snapshots.current, [expected, expected, expected])
+            TestSupport.expectEqual(load.reads.current, 1)
+        }
+        withDefaults { defaults in
+            defaults.set(Data("not json".utf8), forKey: DictionaryStorage.entriesKey)
+            let library = DictionaryLibrary(defaults: defaults, encoder: encoder)
+            TestSupport.expectEqual(library.loading.snapshot().entries, [])
+            TestSupport.expectEqual(library.loading.snapshot().revision, library.revision)
+        }
     }
 }

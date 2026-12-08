@@ -170,6 +170,8 @@ final class AddedWordInbox {
     }
 
     private func decide(_ word: AddedWord) async {
+        // A word taken at launch waits for the dictionary's load without blocking the main actor.
+        await library.load()
         // 1. The dictionary cannot take it.
         guard library.canEdit, !library.isFull,
               let entry = library.validatedEntry(text: word.word, strength: DictionaryValidation.defaultStrength) else {

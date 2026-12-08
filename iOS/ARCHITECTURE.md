@@ -115,8 +115,8 @@ iOS/
 
 - `Shared/`, `HostCore/`, `ActivityCore/`, `KeyboardCore/` and `NotesCore/` import only Foundation, plus
   CoreFoundation for Darwin notifications, Synchronization for the
-  shared-memory level slot in `Shared/` and the capture atomics in
-  `HostCore/`, Accelerate for the level meter in `Shared/` and the
+  shared-memory level slot in `Shared/` and the capture atomics and the
+  custom dictionary's load in `HostCore/`, Accelerate for the level meter in `Shared/` and the
   tap and word models and the in-keyboard dictation's audio in `KeyboardCore/`, CryptoKit in `KeyboardCore/` (a
   digest) and `NotesCore/` (sealing), and two of Sorello's shared modules,
   which are Foundation-only too: `TextRules` in `Shared/` and `HostCore/`, and
@@ -1266,6 +1266,15 @@ word's strength from that dictation's audio before it saves it.
   data that fails validation makes the dictionary empty for decoding and
   refuses edits; it is never overwritten, and only an explicit reset removes
   it.
+  - **Loading.** The model's vocabulary and the saved dictionary load once,
+    on a background thread started by `init`, so a launch (one in the
+    background for a control included) never waits for them on the main
+    thread. Every member reads the loaded dictionary: one used before the
+    load has finished waits for it, so nothing is decided against a
+    dictionary that is not there yet and no entry or edit is lost. `load()`
+    waits without blocking the main actor; `AddedWordInbox` awaits it before
+    it decides a word. The Dictionary screen shows a progress indicator until
+    the load is published to it.
 - **Strength arrows.** ▲ and ▼ step through `DictionaryValidation.presets`
   (×0.5 to ×8) and save at once. From a value between presets they move to
   the next preset in that direction; at either end the arrow is disabled.
@@ -1273,7 +1282,13 @@ word's strength from that dictation's audio before it saves it.
   `DictionarySnapshot` taken when its decoding starts (a streaming session:
   at admission). An edit made after that applies from the next dictation; a
   stream whose snapshot is outdated at the end falls back to the batch path.
-  An empty dictionary takes the unbiased path.
+  An empty dictionary takes the unbiased path. Until the app hands the
+  transcriber its first snapshot, a transcription that starts waits for the
+  library's load and decodes with the dictionary as loaded
+  (`DictionaryLibrary.Loading.snapshot()`, at the first revision), never
+  with none (`DictionarySnapshotBox`, HostCore, tested). It waits without
+  holding the box, so a snapshot set meanwhile is neither delayed nor
+  overwritten.
 - **Find strength.** The app records one sentence of at most 15 s, in the
   foreground only and in memory only, with its own `MicrophoneCapture` and
   `DictationSampleBuffer`. A running dictation session is ended first and
@@ -1424,7 +1439,10 @@ Notes).
     made over notes that are only out of reach.
 - **Making one** needs a device passcode (`canMakeVault`); without one a
   vault cannot be made. It stores a new secret, writes the public key and
-  leaves the vault unlocked with no notes.
+  leaves the vault unlocked with no notes. `status()` reads the state and
+  `canMakeVault` together: it asks the key store once whether it holds a
+  secret, and whether the iPhone has a passcode only when there is no vault,
+  since each is a Keychain or LocalAuthentication round trip.
 - **Unlock** reads the secret through the port, so the user authenticates. It
   blocks while they do, so callers run it off the main thread. It checks the
   public key, removes leftover staging files, opens every note's body into
@@ -1612,8 +1630,9 @@ Notes).
     building, recovery-code restore and erase run off the main thread; a lock
     after unlock or restore is asked for wins, even one before authentication
     begins. A recovery code typed and not used is cleared when the app leaves
-    the screen. The vault's state is read again when the app becomes active,
-    so a passcode set meanwhile counts; while the vault stays unlocked,
+    the screen. A new library reads the vault's `status()` once, one
+    Keychain query. The state is read again when the app becomes active, so
+    a passcode set meanwhile counts; while the vault stays unlocked,
     `refreshState()` updates metadata without rebuilding the search index.
   - It builds a full `searchIndex()` at unlock and restore, then updates it
     incrementally via `upsert(_:)` and `remove(_:)` when individual notes

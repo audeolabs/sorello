@@ -2,8 +2,19 @@ import Foundation
 
 /// The key store of the tests: a secret in memory, a passcode switch, and the user's answer to authentication.
 final class FakeNoteKeyStore: NoteKeyStore, @unchecked Sendable {
-    var deviceHasPasscode = true
+    var deviceHasPasscode: Bool {
+        get {
+            passcodeChecks += 1
+            return hasPasscode
+        }
+        set { hasPasscode = newValue }
+    }
     var secret: Data?
+    /// How often the vault asked whether a secret is stored, and whether the iPhone has a passcode: in the app each
+    /// is a Keychain or LocalAuthentication round trip.
+    var secretChecks = 0
+    var passcodeChecks = 0
+    private var hasPasscode = true
     /// What the user does when asked: authenticate, or cancel.
     var userCancels = false
     /// Runs while the user is asked, before they answer.
@@ -12,7 +23,15 @@ final class FakeNoteKeyStore: NoteKeyStore, @unchecked Sendable {
     var whileDeleting: (() -> Void)?
     private(set) var prompts: [String] = []
 
-    func hasSecret() -> Bool { secret != nil }
+    func hasSecret() -> Bool {
+        secretChecks += 1
+        return secret != nil
+    }
+
+    func resetChecks() {
+        secretChecks = 0
+        passcodeChecks = 0
+    }
 
     func storeSecret(_ secret: Data) throws { self.secret = secret }
 
