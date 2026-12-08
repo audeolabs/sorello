@@ -3,14 +3,18 @@ import Foundation
 import UIKit
 
 /// `DictionaryLibrary` (HostCore) as SwiftUI state. Every change hands the transcriber a new snapshot.
+///
+/// The library loads off the main actor (contract: "Custom dictionary"), so a launch, including one in the background
+/// for a control, never waits for the vocabulary or the saved entries. Until the load is published here `isLoaded` is
+/// false and the screen shows nothing to edit; a transcription that starts meanwhile waits for the load and decodes
+/// with the dictionary as loaded.
 @MainActor
 final class DictionaryModel: ObservableObject {
     @Published private(set) var entries: [DictionaryEntry] = []
     @Published private(set) var loadFailed = false
     @Published private(set) var canEdit = false
+    @Published private(set) var isLoaded = false
 
-    /// The carried model's vocabulary, so entries the model can't produce are rejected.
-    let encoder: BPEEncoder?
     /// The library itself, for the words from corrections the session decides (`AddedWordInbox`).
     let library: DictionaryLibrary
     private let transcriber: ParakeetTranscriber
@@ -18,19 +22,24 @@ final class DictionaryModel: ObservableObject {
     var onEdit: (@MainActor () -> Void)?
 
     init(transcriber: ParakeetTranscriber, defaults: UserDefaults = .standard) {
-        encoder = CarriedModel.directory.flatMap {
-            try? BPEEncoder(vocabularyFile: $0.appendingPathComponent("vocabulary.json"))
-        }
-        library = DictionaryLibrary(defaults: defaults, encoder: encoder)
+        // The carried model's vocabulary, so entries the model can't produce are rejected.
+        library = DictionaryLibrary(defaults: defaults, loadEncoder: {
+            CarriedModel.directory.flatMap { try? BPEEncoder(vocabularyFile: $0.appendingPathComponent("vocabulary.json")) }
+        })
         self.transcriber = transcriber
+        transcriber.useDictionary(untilHandedOver: library.loading)
         library.onChange = { [weak self] in
             self?.sync()
             self?.onEdit?()
         }
-        sync()
+        let library = library
+        Task { [weak self] in
+            await library.load()
+            self?.sync()
+        }
     }
 
-    var hasVocabulary: Bool { encoder != nil }
+    var hasVocabulary: Bool { library.encoder != nil }
     var isFull: Bool { library.isFull }
 
     func save(text: String, strength: Float, replacing original: DictionaryKey?) -> String? {
@@ -52,13 +61,14 @@ final class DictionaryModel: ObservableObject {
     /// Inline validation for the editor; nil while the text is blank.
     func validationMessage(text: String, strength: Float) -> String? {
         guard !text.unicodeScalars.allSatisfy(\.properties.isWhitespace) else { return nil }
-        if case .failure(let error) = DictionaryValidation.validate(text: text, strength: strength, encoder: encoder) {
+        if case .failure(let error) = DictionaryValidation.validate(text: text, strength: strength, encoder: library.encoder) {
             return error.message
         }
         return nil
     }
 
     private func sync() {
+        isLoaded = true
         entries = library.entries
         loadFailed = library.loadFailed
         canEdit = library.canEdit

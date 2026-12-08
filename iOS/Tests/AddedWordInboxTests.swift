@@ -16,6 +16,7 @@ enum AddedWordInboxTests {
             ("aRangeThatDoesNotFitIsSavedAtOne", isolated(testARangeThatDoesNotFitIsSavedAtOne)),
             ("aKeyAddedDuringTheCheckIsNeverChanged", isolated(testAKeyAddedDuringTheCheckIsNeverChanged)),
             ("aFullDictionaryDuringTheCheckSavesNothing", isolated(testAFullDictionaryDuringTheCheckSavesNothing)),
+            ("aWordTakenBeforeTheLoadWaitsForIt", isolated(testAWordTakenBeforeTheLoadWaitsForIt)),
             ("theTakenCopyIsDecidedAndWordsWaitTheirTurn", isolated(testTheTakenCopyIsDecidedAndWordsWaitTheirTurn)),
             ("staleAndMalformedCopiesAreIgnored", isolated(testStaleAndMalformedCopiesAreIgnored)),
             ("anUnreadableCopyIsHeldUntilReadOrExpired", isolated(testAnUnreadableCopyIsHeldUntilReadOrExpired)),
@@ -67,11 +68,16 @@ enum AddedWordInboxTests {
         let inbox: AddedWordInbox
         var outcomes = 0
 
-        init(encoder: BPEEncoder? = AddedWordInboxTests.encoder, entries: [DictionaryEntry] = []) {
+        /// `loadGate`, when given, holds the library's load until it is signalled.
+        init(encoder: BPEEncoder? = AddedWordInboxTests.encoder, entries: [DictionaryEntry] = [],
+             loadGate: DispatchSemaphore? = nil) {
             store = SharedDictationStore(directory: directory)
             defaults = UserDefaults(suiteName: suite)!
             if !entries.isEmpty { DictionaryStorage.save(CustomDictionary(entries: entries, ignore: [])!, to: defaults) }
-            library = DictionaryLibrary(defaults: defaults, encoder: encoder)
+            library = DictionaryLibrary(defaults: defaults, loadEncoder: {
+                loadGate?.wait()
+                return encoder
+            })
             let clock = self.clock
             inbox = AddedWordInbox(store: store, library: library, verifier: transcriber, now: { clock.now },
                                    uptime: { clock.uptime })
@@ -209,6 +215,29 @@ enum AddedWordInboxTests {
         TestSupport.expectEqual(h.transcriber.verifications.count, 0)
         TestSupport.expectEqual(h.transcriber.correctionLog, [])
         TestSupport.expectEqual(h.inbox.kept?.correctionID, 9)
+    }
+
+    /// A word taken at launch, before the dictionary has loaded, waits for the load without holding the main actor,
+    /// then is decided against the dictionary as saved: nothing already there is lost.
+    @MainActor
+    private static func testAWordTakenBeforeTheLoadWaitsForIt() {
+        let gate = DispatchSemaphore(value: 0)
+        let saved = DictionaryEntry(text: "Zorblax", strength: 2)
+        let h = Harness(entries: [saved], loadGate: gate)
+        defer { h.cleanup() }
+        try! h.store.writeAddedWord(word("Xylo"))
+        h.inbox.take()
+        // The load is released later, from another thread: a decision that held the main actor for it would be made
+        // by the time the main loop has run for a while.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { gate.signal() }
+        _ = TestSupport.waitUntil(timeout: 0.1) { false }
+        TestSupport.expectEqual(h.inbox.outcome, nil)
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.inbox.outcome != nil && !h.inbox.isDeciding },
+                           "the word was never decided")
+        TestSupport.expectEqual(h.inbox.outcome, outcome(.added, strength: 1))
+        let both = [saved, DictionaryEntry(text: "Xylo", strength: 1)]
+        TestSupport.expectEqual(h.library.entries, both)
+        TestSupport.expectEqual(DictionaryLibrary(defaults: h.defaults, encoder: encoder).entries, both)
     }
 
     /// The range is judged against the kept text: past its words, or more than three words (punctuation-only pieces

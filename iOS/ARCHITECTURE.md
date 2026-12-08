@@ -1266,6 +1266,15 @@ word's strength from that dictation's audio before it saves it.
   data that fails validation makes the dictionary empty for decoding and
   refuses edits; it is never overwritten, and only an explicit reset removes
   it.
+  - **Loading.** The model's vocabulary and the saved dictionary load once,
+    on a background thread started by `init`, so a launch (one in the
+    background for a control included) never waits for them on the main
+    thread. Every member reads the loaded dictionary: one used before the
+    load has finished waits for it, so nothing is decided against a
+    dictionary that is not there yet and no entry or edit is lost. `load()`
+    waits without blocking the main actor; `AddedWordInbox` awaits it before
+    it decides a word. The Dictionary screen shows a progress indicator until
+    the load is published to it.
 - **Strength arrows.** ▲ and ▼ step through `DictionaryValidation.presets`
   (×0.5 to ×8) and save at once. From a value between presets they move to
   the next preset in that direction; at either end the arrow is disabled.
@@ -1273,7 +1282,11 @@ word's strength from that dictation's audio before it saves it.
   `DictionarySnapshot` taken when its decoding starts (a streaming session:
   at admission). An edit made after that applies from the next dictation; a
   stream whose snapshot is outdated at the end falls back to the batch path.
-  An empty dictionary takes the unbiased path.
+  An empty dictionary takes the unbiased path. Until the app hands the
+  transcriber its first snapshot, a transcription that starts waits for the
+  library's load and decodes with the dictionary as loaded
+  (`DictionaryLibrary.Loading.snapshot()`, at the first revision), never
+  with none.
 - **Find strength.** The app records one sentence of at most 15 s, in the
   foreground only and in memory only, with its own `MicrophoneCapture` and
   `DictationSampleBuffer`. A running dictation session is ended first and

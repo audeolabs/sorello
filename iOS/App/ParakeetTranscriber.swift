@@ -78,6 +78,12 @@ final class ParakeetTranscriber: ObservableObject {
         dictionary.set(snapshot)
     }
 
+    /// Until the first `useDictionary(_:)`, a transcription that starts waits for `library` to load and decodes with
+    /// the dictionary as loaded, never with none.
+    func useDictionary(untilHandedOver loading: DictionaryLibrary.Loading) {
+        dictionary.setLoaded { loading.snapshot() }
+    }
+
     /// "Find strength" on the loaded model (contract: "Custom dictionary"). Not a dictation: no measurement.
     func probeStrength(samples: [Float], word: String) async throws -> StrengthProbe.Result {
         try await engine.withReadyRuntime { runtime in
@@ -323,20 +329,32 @@ private final class ParakeetStream: SpeechStream {
     }
 }
 
-/// The current dictionary snapshot, set on the main actor and read when a transcription starts.
+/// The current dictionary snapshot, set on the main actor and read when a transcription starts. Before one is set, a
+/// read waits for the library's load and keeps what it made; a snapshot set later replaces it.
 private final class DictionarySnapshotBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var snapshot = DictionarySnapshot.empty
+    private var snapshot: DictionarySnapshot?
+    private var loaded: (@Sendable () -> DictionarySnapshot)?
 
     var current: DictionarySnapshot {
         lock.lock()
         defer { lock.unlock() }
-        return snapshot
+        if let snapshot { return snapshot }
+        guard let loaded else { return .empty }
+        let made = loaded()
+        snapshot = made
+        return made
     }
 
     func set(_ snapshot: DictionarySnapshot) {
         lock.lock()
         self.snapshot = snapshot
+        lock.unlock()
+    }
+
+    func setLoaded(_ loaded: @escaping @Sendable () -> DictionarySnapshot) {
+        lock.lock()
+        self.loaded = loaded
         lock.unlock()
     }
 }
