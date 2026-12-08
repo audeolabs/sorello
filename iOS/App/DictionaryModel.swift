@@ -182,10 +182,13 @@ final class StrengthProbeModel: ObservableObject {
             host.endSession()
         }
         do {
-            try recorder.start(useBuiltInMicrophone: host.preferences.useBuiltInMicrophone)
+            try await recorder.start(useBuiltInMicrophone: host.preferences.useBuiltInMicrophone)
         } catch {
+            // A close, a retry or leaving the screen while it started has already said what happened.
+            guard !Task.isCancelled, phase == .starting else { return }
             return fail("The microphone couldn’t start. Try again.")
         }
+        guard !Task.isCancelled, phase == .starting else { return recorder.cancel() }
         phase = .recording
         startLevelTimer()
     }

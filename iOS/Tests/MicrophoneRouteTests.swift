@@ -376,8 +376,7 @@ enum MicrophoneRouteTests {
 }
 
 /// Records what the router asked of the audio session, and answers preferred-input requests like iOS
-/// might: at once, later (at `deliverPendingRoute`), never, or by failing.
-@MainActor
+/// might: at once, later (at `deliverPendingRoute`), never, or by failing. Used on one thread, as the router is.
 final class FakeRouteSession: AudioRouteSession {
     enum Answer { case immediately, later, never, fail }
 

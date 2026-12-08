@@ -26,6 +26,14 @@ enum HostSessionCoreTests {
             ("interruptionEndsSession", isolated(testInterruptionEndsSession)),
             ("engineFailureWaitsForGraceAndRestartsInBackground", isolated(testEngineFailureWaitsForGraceAndRestartsInBackground)),
             ("staleEngineFailureIsIgnored", isolated(testStaleEngineFailureIsIgnored)),
+            ("sessionIsActiveOnlyOnceCaptureReportsRunning", isolated(testSessionIsActiveOnlyOnceCaptureReportsRunning)),
+            ("aLateStartFailureEndsTheSession", isolated(testALateStartFailureEndsTheSession)),
+            ("aStartReportArrivingAfterTheSessionEndedIsIgnored", isolated(testAStartReportArrivingAfterTheSessionEndedIsIgnored)),
+            ("oneRecoveryAtATime", isolated(testOneRecoveryAtATime)),
+            ("aRecoveryReportAfterAnInterruptionIsIgnored", isolated(testARecoveryReportAfterAnInterruptionIsIgnored)),
+            ("aLateReconfigurationFailureEndsTheSession", isolated(testALateReconfigurationFailureEndsTheSession)),
+            ("controlAnswersOnceTheBackgroundStartReports", isolated(testControlAnswersOnceTheBackgroundStartReports)),
+            ("aChoiceMadeWhileStartingAppliesOnceActive", isolated(testAChoiceMadeWhileStartingAppliesOnceActive)),
             ("starvedEngineIsRestartedThenGivenUp", isolated(testStarvedEngineIsRestartedThenGivenUp)),
             ("stalledRecordingFails", isolated(testStalledRecordingFails)),
             ("conversionFailureFailsRecording", isolated(testConversionFailureFailsRecording)),
@@ -732,6 +740,175 @@ enum HostSessionCoreTests {
         h.clock.now += grace + 0.1
         h.core.tick()
         TestSupport.expectEqual(h.capture.startCount, 2)
+        TestSupport.expectEqual(h.core.session, .active)
+    }
+
+    // MARK: Capture requests (asynchronous, as the microphone's audio queue reports them)
+
+    /// The audio session is configured off the main thread: the session stays `starting`, with a request admitted
+    /// meanwhile waiting in it, until capture reports that it runs, and that report is published at once.
+    @MainActor
+    private static func testSessionIsActiveOnlyOnceCaptureReportsRunning() {
+        let h = CoreHarness()
+        defer { h.cleanup() }
+        h.capture.defersCompletions = true
+        h.writeIntent(.record, R)
+        h.core.reconcile(.activation)
+        TestSupport.expectEqual(h.status?.session, .starting)
+        TestSupport.expectEqual(h.core.current?.phase, .starting)
+        TestSupport.expectEqual(h.capture.pendingRequests, 1)
+        h.clock.now += 0.3
+        h.core.tick()   // nothing to supervise yet
+        TestSupport.expectEqual(h.capture.startCount, 1)
+        h.capture.finishRequests()
+        TestSupport.expectEqual(h.status?.session, .active)
+        h.deliver()
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.core.current?.phase == .recording }, "never recorded")
+    }
+
+    @MainActor
+    private static func testALateStartFailureEndsTheSession() {
+        let h = CoreHarness()
+        defer { h.cleanup() }
+        h.capture.defersCompletions = true
+        h.writeIntent(.record, R)
+        h.core.reconcile(.activation)
+        h.capture.finishRequests(running: false)
+        TestSupport.expectEqual(h.status?.session, .inactive)
+        TestSupport.expectEqual(h.status?.error, .audioSessionFailed)
+        TestSupport.expectEqual(h.status?.dictation?.error, .audioSessionFailed)
+    }
+
+    /// The user ends a session whose audio session is still being configured: the start's report, success or not,
+    /// changes nothing afterwards, and the next session starts on its own.
+    @MainActor
+    private static func testAStartReportArrivingAfterTheSessionEndedIsIgnored() {
+        let h = CoreHarness()
+        defer { h.cleanup() }
+        h.capture.defersCompletions = true
+        h.core.userStartSession()
+        h.core.userEndSession()
+        TestSupport.expectEqual(h.status?.session, .inactive)
+        h.capture.finishRequests()
+        TestSupport.expectEqual(h.core.session, .inactive)
+        TestSupport.expectEqual(h.status?.session, .inactive)
+        TestSupport.expectEqual(h.status?.error, nil)
+        TestSupport.expectEqual(h.capture.isRunning, false)
+        h.core.userStartSession()
+        h.capture.finishRequests()
+        TestSupport.expectEqual(h.status?.session, .active)
+        TestSupport.expectEqual(h.capture.startCount, 2)
+    }
+
+    /// While a recovery is being carried out, the stopped engine waits for its report instead of starting another.
+    @MainActor
+    private static func testOneRecoveryAtATime() {
+        let h = CoreHarness()
+        defer { h.cleanup() }
+        h.record(R)
+        h.capture.defersCompletions = true
+        h.core.captureFailed(generation: h.capture.engineGeneration)
+        h.clock.now += grace
+        h.core.tick()
+        TestSupport.expectEqual(h.capture.startCount, 2)
+        TestSupport.expectEqual(h.capture.pendingRequests, 1)
+        TestSupport.expectEqual(h.capture.isRunning, false)   // stopped for the full start, and not yet started
+        for _ in 0..<10 {   // twice the grace; short of failing the recording for want of samples
+            h.clock.now += 0.1
+            h.core.tick()
+        }
+        TestSupport.expectEqual(h.capture.startCount, 2)
+        TestSupport.expectEqual(h.core.session, .active)
+        h.capture.finishRequests()
+        h.feed()
+        h.core.tick()
+        TestSupport.expectEqual(h.core.session, .active)
+        TestSupport.expectEqual(h.core.current?.phase, .recording)
+        TestSupport.expectEqual(h.capture.startCount, 2)
+    }
+
+    @MainActor
+    private static func testARecoveryReportAfterAnInterruptionIsIgnored() {
+        let h = CoreHarness()
+        defer { h.cleanup() }
+        h.record(R)
+        h.clock.isForeground = false
+        try! h.store.writePresence(Fixture.presence(seenAt: h.clock.now))
+        h.capture.defersCompletions = true
+        h.core.captureFailed(generation: h.capture.engineGeneration)
+        h.clock.now += grace
+        h.core.tick()
+        TestSupport.expectEqual(h.capture.restartCount, 1)
+        h.core.captureInterrupted()
+        h.capture.finishRequests()
+        TestSupport.expectEqual(h.status?.session, .inactive)
+        TestSupport.expectEqual(h.status?.error, .interrupted)
+        TestSupport.expectEqual(h.status?.dictation?.error, .interrupted)
+    }
+
+    @MainActor
+    private static func testALateReconfigurationFailureEndsTheSession() {
+        let h = CoreHarness()
+        defer { h.cleanup() }
+        h.record(R)
+        h.capture.defersCompletions = true
+        h.core.captureSettingsChanged()
+        TestSupport.expectEqual(h.core.session, .active)
+        h.capture.finishRequests(running: false)
+        TestSupport.expectEqual(h.status?.session, .inactive)
+        TestSupport.expectEqual(h.status?.error, .audioSessionFailed)
+        TestSupport.expectEqual(h.status?.dictation?.error, .audioSessionFailed)
+    }
+
+    /// The session control's intent must leave a running session (or none) behind when it returns: it waits for the
+    /// capture start, then reports a background start, or a refused one as needing the app.
+    @MainActor
+    private static func testControlAnswersOnceTheBackgroundStartReports() {
+        let h = CoreHarness(launch: false)
+        defer { h.cleanup() }
+        h.clock.isForeground = false
+        h.core.launch()
+        h.capture.defersCompletions = true
+        h.clock.controlRunning = true
+        var outcome: SessionControlOutcome?
+        Task { @MainActor in outcome = await h.core.controlToggleSession() }
+        _ = TestSupport.waitUntil(timeout: 0.2) { outcome != nil }
+        TestSupport.expectEqual(outcome, nil)
+        TestSupport.expectEqual(h.core.session, .starting)
+        h.capture.finishRequests()
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { outcome != nil }, "the control never returned")
+        TestSupport.expectEqual(outcome, .startedInBackground)
+        TestSupport.expectEqual(h.core.session, .active)
+        TestSupport.expectEqual(h.control(), .ended)
+
+        // iOS refuses the start: the session ends and the press asks for the app.
+        h.clock.controlRunning = true   // `control()` cleared it
+        outcome = nil
+        Task { @MainActor in outcome = await h.core.controlToggleSession() }
+        _ = TestSupport.waitUntil(timeout: 0.2) { outcome != nil }
+        TestSupport.expectEqual(outcome, nil)
+        h.capture.finishRequests(running: false)
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { outcome != nil }, "the control never returned")
+        TestSupport.expectEqual(outcome, .needsForeground)
+        TestSupport.expectEqual(h.core.session, .inactive)
+        h.clock.controlRunning = false
+    }
+
+    /// The microphone choice changes in front while the session starts: it applies as soon as the session is active.
+    @MainActor
+    private static func testAChoiceMadeWhileStartingAppliesOnceActive() {
+        let h = CoreHarness()
+        defer { h.cleanup() }
+        h.capture.defersCompletions = true
+        h.core.userStartSession()
+        h.capture.router.setDesired(false)
+        h.core.captureSettingsChanged()   // not yet active: nothing to reconfigure
+        TestSupport.expectEqual(h.capture.reconfigureCount, 0)
+        h.capture.finishRequests()
+        TestSupport.expectEqual(h.core.session, .active)
+        TestSupport.expectEqual(h.capture.reconfigureCount, 1)
+        h.capture.finishRequests()
+        TestSupport.expectEqual(h.capture.needsReconfiguration, false)
         TestSupport.expectEqual(h.core.session, .active)
     }
 
@@ -1937,14 +2114,20 @@ final class CoreHarness {
     func control() -> SessionControlOutcome {
         clock.controlRunning = true
         defer { clock.controlRunning = false }
-        return core.controlToggleSession()
+        var outcome: SessionControlOutcome?
+        Task { @MainActor in outcome = await core.controlToggleSession() }
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { outcome != nil }, "the control never returned")
+        return outcome!
     }
 
     /// A press of the "Voice Note" control, an `AudioRecordingIntent` as the session control's.
     func controlNote(_ target: NoteRunTarget = .newNote) -> NoteStartOutcome {
         clock.controlRunning = true
         defer { clock.controlRunning = false }
-        return core.controlToggleNote(target)
+        var outcome: NoteStartOutcome?
+        Task { @MainActor in outcome = await core.controlToggleNote(target) }
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { outcome != nil }, "the control never returned")
+        return outcome!
     }
 
     /// The stream of the latest voice note.
@@ -2004,37 +2187,70 @@ final class FakeCapture: HostCapture {
         pendingRequest = nil
     }
 
-    func start() throws {
+    func start(completion: @escaping CaptureCompletion) {
         TestSupport.expect(clock.isForeground || clock.controlRunning,
                            "a session was started in the background outside the session control")
-        guard !failStart else { throw CocoaError(.featureUnsupported) }
+        guard !failStart else { return report(completion, running: false) }
         startCount += 1
-        try router.configureCategory(routeSession)
-        router.applyInput(routeSession)
-        isRunning = true
         engineGeneration += 1
+        // The choice in effect is the one asked for, as `MicrophoneCapture` takes it when the start is requested.
+        try? router.configureCategory(routeSession)
+        router.applyInput(routeSession)
+        report(completion) { capture in capture.isRunning = true }
     }
 
-    func restart() throws {
+    func restart(completion: @escaping CaptureCompletion) {
         TestSupport.expect(isRunning, "restart without a running session")
-        guard !failRestart else { throw CocoaError(.featureUnsupported) }
+        guard !failRestart else { return report(completion, running: false) }
         restartCount += 1
         engineGeneration += 1
+        report(completion)
     }
 
-    func reconfigure() throws {
+    func reconfigure(completion: @escaping CaptureCompletion) {
         TestSupport.expect(clock.isForeground, "capture reconfigured in the background")
         TestSupport.expect(isRunning, "reconfigured without a session")
-        guard !failReconfigure else { throw CocoaError(.featureUnsupported) }
+        guard !failReconfigure else { return report(completion, running: false) }
         reconfigureCount += 1
-        try router.configureCategory(routeSession)
-        router.applyInput(routeSession)
         engineGeneration += 1
+        try? router.configureCategory(routeSession)
+        router.applyInput(routeSession)
+        report(completion)
     }
 
     func stop() {
+        request += 1   // what is still queued reports false, as `MicrophoneCapture`'s does
         isRunning = false
         router.sessionEnded()
+    }
+
+    /// Holds every report until `finishRequests()`, as the microphone's audio queue does; otherwise each reports
+    /// before its call returns.
+    var defersCompletions = false
+    var pendingRequests: Int { pending.count }
+    private var request = 0
+    private var pending: [(request: Int, running: Bool, apply: (FakeCapture) -> Void, completion: CaptureCompletion)] = []
+
+    /// Reports every held request in order. One that a later request or a stop replaced reports false and changes
+    /// nothing.
+    func finishRequests(running: Bool = true) {
+        let held = pending
+        pending = []
+        for entry in held {
+            let current = entry.request == request
+            if current, entry.running, running { entry.apply(self) }
+            entry.completion(current && entry.running && running)
+        }
+    }
+
+    private func report(_ completion: @escaping CaptureCompletion, running: Bool = true,
+                        apply: @escaping (FakeCapture) -> Void = { _ in }) {
+        request += 1
+        guard defersCompletions else {
+            if running { apply(self) }
+            return completion(running)
+        }
+        pending.append((request, running, apply, completion))
     }
 
     func recordingBoundary() { boundaryCount += 1 }

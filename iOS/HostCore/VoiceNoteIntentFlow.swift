@@ -9,7 +9,7 @@ enum VoiceNoteIntentFlow {
     /// The "Voice Note" control: stops the note in progress, or starts one in a new note, and shows the session's Live
     /// Activity for it. A background start whose activity does not show ends at once.
     static func toggleFromControl(_ core: HostSessionCore, showActivity: () async -> Bool) async -> VoiceNoteIntentStep {
-        let outcome = core.controlToggleNote(.newNote)
+        let outcome = await core.controlToggleNote(.newNote)
         // What this press started: only that is ended when its activity does not show. ActivityKit answers later, and
         // the note or its session may have been replaced by then.
         let sessionID = core.sessionID, noteID = core.voiceNoteID

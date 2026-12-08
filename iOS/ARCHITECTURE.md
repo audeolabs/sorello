@@ -948,7 +948,19 @@ synthetic source in self-test builds, a fake in tests.
   session control or the "Voice Note" control, and is what starts a session.
 - `restart()` rebuilds the engine inside the audio session that is already
   active, without activating anything, so it is allowed in the background and
-  while locked. It throws when that audio session is gone.
+  while locked. It fails when that audio session is gone.
+- **Off the main thread.** `start()`, `restart()` and `reconfigure()` return
+  at once and report on main whether the engine runs; `stop()` returns at
+  once. The microphone does the audio session and engine work, which can
+  block for hundreds of milliseconds, on one serial audio queue, so requests
+  run in the order made and a stop waits for any start before it. A report
+  for a request that a stop or a later request replaced says it failed and
+  changes nothing. The core waits for one request at a time: the session
+  stays `starting` until its start reports, supervision does not recover
+  while a request is out, and a report that arrives after the session ended
+  is ignored. The session and "Voice Note" controls return only once the
+  start they made has reported, so their intent ends with the session
+  running, or ended.
 - **Supervision.** A stopped engine, no input for
   `captureStarvationTimeout`, a reported engine failure or configuration
   change, or a recording's conversion failure, waits out
@@ -956,7 +968,7 @@ synthetic source in self-test builds, a fake in tests.
   is reported as `.interrupted`. Then the engine is recovered: in the
   foreground and unlocked by a full stop and `start()`, otherwise by
   `restart()`. After `maxRecoveriesWithoutInput` (2) recoveries in a row that
-  produce no input, or when a recovery throws, the session ends as an engine
+  produce no input, or when a recovery fails, the session ends as an engine
   failure. Failure reports carry the engine generation, and one for a
   replaced engine is ignored. A voice note's conversion failures only start
   this supervision; its recording outlives the engine.
@@ -1642,6 +1654,12 @@ Notes).
     with it.
 - **`MicrophoneCapture`** implements `HostCapture` with one `AVAudioEngine`
   input tap for the whole session ([Capture](#capture)).
+  - Category, preferred input, activation and the engine's start and stop
+    run on one serial audio queue that every `MicrophoneCapture` in the
+    process shares, as the process has one audio session. So does the
+    microphone choice's router. Main keeps the running engine, its pipeline
+    and whether the object holds the audio session, and takes reports by
+    request number and session.
   - It requests a 0.2 s (else 0.1 s) I/O buffer, a 16 kHz sample rate, mono
     input where the route allows, and a 0.2 s tap buffer, so an idle session
     wakes the app rarely. What iOS granted is read back and shown in

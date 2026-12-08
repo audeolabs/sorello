@@ -42,8 +42,8 @@ enum MicrophoneRoute {
     }
 }
 
-/// The audio session as `MicrophoneRouter` needs it: `AVAudioSession` in the app, a fake in tests.
-@MainActor
+/// The audio session as `MicrophoneRouter` needs it: `AVAudioSession` in the app, a fake in tests. Used on the
+/// router's thread.
 protocol AudioRouteSession: AnyObject {
     var availableInputs: [InputPortKind] { get }
     var currentInput: InputPortKind? { get }
@@ -146,7 +146,8 @@ struct RouteChange: Equatable, Sendable {
 /// on an identifiable external change (a device came or went, or the available inputs differ from the
 /// ones that request saw), never on the notifications a request itself causes, however late or often they
 /// arrive, so an unsatisfiable request cannot loop.
-@MainActor
+///
+/// Confined to one thread: `MicrophoneCapture`'s audio queue in the app, since every request blocks on the audio session.
 final class MicrophoneRouter {
     /// How long to wait for iOS to report the route after a request before calling it unresolved.
     static let requestSettleTime: TimeInterval = 1

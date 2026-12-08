@@ -209,7 +209,7 @@ enum VoiceNoteIntentTests {
             step = await VoiceNoteIntentFlow.toggleFromControl(rig.h.core) {
                 // While ActivityKit is asked, the press's note is stopped and another started.
                 rig.h.core.stopNote()
-                _ = rig.h.core.controlToggleNote(.newNote)
+                _ = await rig.h.core.controlToggleNote(.newNote)
                 replacement = rig.h.core.voiceNoteID
                 return false
             }

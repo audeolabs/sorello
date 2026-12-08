@@ -19,6 +19,8 @@ final class VoiceSampleRecorder {
     private var capture: MicrophoneCapture?
     private var requestID: UUID?
     private var generation: UInt64 = 0
+    /// Numbers each engine restart, so only the latest one's report counts.
+    private var restarts = 0
     private var tailWaiter: CheckedContinuation<Void, Never>?
 
     var level: Float { buffer.level }
@@ -27,17 +29,29 @@ final class VoiceSampleRecorder {
 
     func requestPermission() async -> Bool { await MicrophoneCapture.requestRecordPermission() }
 
-    func start(useBuiltInMicrophone: Bool) throws {
+    /// Returns once the microphone runs and the recording has begun; throws if it could not start, or if `cancel()`
+    /// came first.
+    func start(useBuiltInMicrophone: Bool) async throws {
         cancel()
         let capture = MicrophoneCapture(buffer: buffer) { [weak self] event in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.handle(event) } }
         }
-        capture.router.setDesired(useBuiltInMicrophone)
+        capture.setUseBuiltInMicrophone(useBuiltInMicrophone)
         capture.onInterruption = { [weak self] in self?.interrupted() }
         capture.onMediaServicesReset = { [weak self] in self?.interrupted() }
         capture.onFailure = { [weak self] generation in self?.engineFailed(generation) }
-        try capture.start()
+        // Held while it starts, so a `cancel()` meanwhile stops it.
         self.capture = capture
+        let running = await withCheckedContinuation { continuation in
+            capture.start { continuation.resume(returning: $0) }
+        }
+        guard self.capture === capture else { throw StartFailure() }
+        // An engine that stopped while it started (a configuration change, reported before the start was) never
+        // records: this recording has no supervision to rebuild it.
+        guard running, capture.isRunning else {
+            stopCapture()
+            throw StartFailure()
+        }
         let id = UUID()
         generation = buffer.begin(requestID: id)
         capture.recordingBoundary()
@@ -95,18 +109,23 @@ final class VoiceSampleRecorder {
     /// session core does; if that fails, the recording ends.
     private func engineFailed(_ engineGeneration: UInt64) {
         guard let capture, requestID != nil, engineGeneration == capture.engineGeneration else { return }
-        do {
-            try capture.restart()
-        } catch {
-            interrupted()
+        restarts &+= 1
+        let restart = restarts
+        capture.restart { [weak self] running in
+            // A later restart replaced this one, which then reports false: only the latest one's failure counts.
+            guard !running, let self, self.capture === capture, self.restarts == restart else { return }
+            self.interrupted()
         }
     }
 
+    /// While the microphone starts too: its report then says it failed.
     private func interrupted() {
-        guard requestID != nil else { return }
+        guard capture != nil else { return }
         cancel()
         onInterrupted?()
     }
+
+    private struct StartFailure: Error {}
 
     private func resumeTailWaiter() {
         tailWaiter?.resume()
