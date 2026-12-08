@@ -9,8 +9,9 @@ import Foundation
 ///
 /// Node 0 is the root and a node's key is the path of edge letters from it. With `.full` validation (the
 /// default) the initializer validates the whole structure, so readers never go out of bounds. With
-/// `.trustedBundle` (`LFBinaryFile.Validation`) it checks the header, the data's length and the edges it walks
-/// to rank the keys (edge offsets and children), not the letters, words, text offsets or UTF-8.
+/// `.trustedBundle` (`LFBinaryFile.Validation`) it checks the header, the data's length, the edges it walks to
+/// rank the keys (edge offsets and children) and the end points of the word and text offsets, not the letters,
+/// the offsets between, or UTF-8.
 final class SwipeLexicon: @unchecked Sendable {   // immutable after init
     enum FormatError: LFBinaryFileError, Equatable {
         case badMagic
@@ -50,7 +51,7 @@ final class SwipeLexicon: @unchecked Sendable {   // immutable after init
         let rank = try data.withUnsafeBytes { raw -> [UInt32] in
             let view = View(raw: raw, layout: layout)
             try view.validateEdgeOffsets()
-            if validation == .full { try view.validateLettersAndWords() }
+            if validation == .full { try view.validateLettersAndWords() } else { try view.validateOffsetEnds() }
             let rank = try view.rankTree()
             if validation == .full { try view.validateText() }
             return rank
@@ -130,6 +131,15 @@ final class SwipeLexicon: @unchecked Sendable {   // immutable after init
             guard validOffsets(at: layout.edgeStart, count: layout.nodes, total: layout.edges) else {
                 throw FormatError.badEdgeOffsets
             }
+        }
+
+        /// The word and text offsets' first and last entries.
+        fileprivate func validateOffsetEnds() throws {
+            func ends(_ table: Int, _ count: Int, _ total: Int) -> Bool {
+                LFBinaryFile.u32(raw, table) == 0 && Int(LFBinaryFile.u32(raw, table + 4 * count)) == total
+            }
+            guard ends(layout.wordStart, layout.nodes, layout.words) else { throw FormatError.badWordOffsets }
+            guard ends(layout.textStart, layout.words, layout.blob) else { throw FormatError.badTextOffsets }
         }
 
         fileprivate func validateLettersAndWords() throws {

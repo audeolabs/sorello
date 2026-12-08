@@ -231,6 +231,11 @@ enum SwipeCoreTests {
         trusted(mutated { data, layout in setU32(&data, layout.edgeChild, UInt32(layout.nodes)) }, .badChild, "child out of range")
         trusted(mutated { data, layout in setU32(&data, layout.edgeChild + 4, u32(data, layout.edgeChild)) }, .badChild,
                 "node with two parents")
+        trusted(mutated { data, layout in setU32(&data, layout.wordStart + 4 * layout.nodes, UInt32(layout.words + 1)) },
+                .badWordOffsets, "last word offset past the word count")
+        trusted(mutated { data, layout in setU32(&data, layout.textStart, 1) }, .badTextOffsets, "text not starting at 0")
+        trusted(mutated { data, layout in setU32(&data, layout.textStart + 4 * layout.words, UInt32(layout.blob - 1)) },
+                .badTextOffsets, "last text offset short of the blob")
 
         // The words are not read: invalid UTF-8 loads trusted and is refused by default.
         let badText = mutated { data, layout in data[layout.blobStart] = 0xFF }

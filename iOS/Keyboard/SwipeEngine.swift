@@ -103,8 +103,9 @@ struct SwipeBundle: Sendable {
 }
 
 /// Decodes a swipe into candidate words: the frame from the letter keys, the samples normalized and
-/// resampled, the encoder, then the lexicon-constrained beam search. Loaded once off the main thread;
-/// immutable afterwards and used on the main thread only, so it is shared unchecked. Samples,
+/// resampled, the encoder, then the lexicon-constrained beam search. Loaded once off the main thread, handed to
+/// the main thread once and used there only (its encoder refills the same input arrays on each swipe), so it is
+/// shared unchecked. Samples,
 /// candidates and decoder state stay in memory: nothing here logs, stores or sends them.
 final class SwipeEngine: @unchecked Sendable {
     /// The bundle's directory inside the keyboard extension.
@@ -155,8 +156,8 @@ final class SwipeEngine: @unchecked Sendable {
 
 /// `SwipeEncoder.mlmodelc`: inputs `traj` Float32 [1, 64, 2] and `keys` Float32 [1, 26, 2], output
 /// `log_probs` Float32 [1, 32, 27]; CPU only. The initializer checks the inputs' shapes and the output's shape
-/// from the model's description; only a model that does not declare the output's shape is run once, on zeros,
-/// to check it. The input arrays and their feature provider are made once and refilled on each call (the keys
+/// from the model's description; only a model that does not fix the output's shape there (none, a range, or
+/// several) is run once, on zeros, to check it. The input arrays and their feature provider are made once and refilled on each call (the keys
 /// only when they change), so one encoder serves one caller at a time (the main thread).
 final class CoreMLSwipeEncoder: SwipeEncoding {
     static let frames = 32
@@ -177,19 +178,34 @@ final class CoreMLSwipeEncoder: SwipeEncoding {
         guard Self.isArray(inputs["traj"], shape: [1, SwipeResampler.points, 2]),
               Self.isArray(inputs["keys"], shape: [1, 26, 2]),
               let output = outputs["log_probs"], output.type == .multiArray else { throw SwipeEngineError.invalidModel }
+        let declared = Self.fixedShape(output.multiArrayConstraint)
+        guard declared == nil || declared == Self.outputShape else { throw SwipeEngineError.invalidModel }
         trajectory = try Self.array(shape: [1, SwipeResampler.points, 2])
         keys = try Self.array(shape: [1, 26, 2])
         input = try MLDictionaryFeatureProvider(dictionary: [
             "traj": MLFeatureValue(multiArray: trajectory),
             "keys": MLFeatureValue(multiArray: keys),
         ])
-        let declared = output.multiArrayConstraint?.shape.map(\.intValue) ?? []
-        if declared.isEmpty {
+        if declared == nil {
             let probe = try logProbs(trajectory: [Float](repeating: 0, count: SwipeResampler.points * 2),
                                      keys: [Float](repeating: 0, count: 52))
             guard probe.count == Self.frames * SwipeDecoder.columns else { throw SwipeEngineError.invalidOutput }
-        } else if declared != Self.outputShape {
-            throw SwipeEngineError.invalidModel
+        }
+    }
+
+    /// The shape a model's description fixes for an output, or nil when it fixes none. Core ML describes a fixed
+    /// shape as one enumerated shape.
+    private static func fixedShape(_ constraint: MLMultiArrayConstraint?) -> [Int]? {
+        guard let constraint, !constraint.shape.isEmpty else { return nil }
+        let shape = constraint.shape.map(\.intValue)
+        switch constraint.shapeConstraint.type {
+        case .unspecified:
+            return shape
+        case .enumerated:
+            let shapes = constraint.shapeConstraint.enumeratedShapes
+            return shapes.count == 1 && shapes[0].map(\.intValue) == shape ? shape : nil
+        default:
+            return nil
         }
     }
 
@@ -213,11 +229,12 @@ final class CoreMLSwipeEncoder: SwipeEncoding {
             throw SwipeEngineError.invalidOutput
         }
         let count = Self.frames * SwipeDecoder.columns
-        let strides = logProbs.strides.map(\.intValue)
-        if logProbs.dataType == .float32, strides == [count, SwipeDecoder.columns, 1] {
-            return logProbs.withUnsafeBufferPointer(ofType: Float.self) { buffer in
-                (0 ..< count).map { Double(buffer[$0]) }
-            }
+        // The first dimension has one entry, so its stride does not matter.
+        if logProbs.dataType == .float32, logProbs.strides.dropFirst().map(\.intValue) == [SwipeDecoder.columns, 1],
+           let values = logProbs.withUnsafeBufferPointer(ofType: Float.self, { buffer in
+               buffer.count >= count ? (0 ..< count).map { Double(buffer[$0]) } : nil
+           }) {
+            return values
         }
         // Contiguous Float32 whatever the output's strides or type.
         return MLShapedArray<Float>(converting: logProbs).scalars.map(Double.init)

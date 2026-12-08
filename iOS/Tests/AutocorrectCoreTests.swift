@@ -1255,6 +1255,12 @@ enum AutocorrectCoreTests {
         for offset in [8, 12, 20] {
             TestSupport.expect(lexiconError(patched(lexicon, at: offset, huge)) != nil, "trusted lexicon header \(offset)")
         }
+        // The offset tables' end points, and a longest key longer than the text.
+        let n = AutocorrectFixtures.forms.count, t = AutocorrectFixtures.forms.map(\.utf8.count).reduce(0, +)
+        func le(_ value: Int) -> [UInt8] { withUnsafeBytes(of: UInt32(value).littleEndian) { Array($0) } }
+        TestSupport.expectEqual(lexiconError(patched(lexicon, at: 80, le(1))), .invalidStructure)
+        TestSupport.expectEqual(lexiconError(patched(lexicon, at: 80 + 4 * n, le(t - 1))), .invalidStructure)
+        TestSupport.expectEqual(lexiconError(patched(lexicon, at: 24, le(t + 1))), .invalidStructure)
 
         func ngramError(_ data: Data, _ lexicon: WordLexicon = fixtureLexicon) -> WordFileError? {
             error { _ = try NGramWordModel(data: data, lexicon: lexicon, validation: .trustedBundle) }

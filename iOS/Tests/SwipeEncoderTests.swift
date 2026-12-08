@@ -98,6 +98,7 @@ enum SwipeEncoderTests {
     }
 
     /// The output's shape comes from the model's description; a model that declares none is run once to check it.
+    /// Either way a model with the wrong shape does not load.
     private static func testEncoderChecksTheOutputShape() {
         let (trajectory, keys) = inputs(4)
         let declared = withEncoder(SwipeEncoderFixtures.declared) { try! CoreMLSwipeEncoder(url: $0).logProbs(trajectory: trajectory, keys: keys) }
@@ -105,14 +106,18 @@ enum SwipeEncoderTests {
             let encoder = try! CoreMLSwipeEncoder(url: url)
             TestSupport.expectEqual(try! encoder.logProbs(trajectory: trajectory, keys: keys), declared)
         }
-        withEncoder(SwipeEncoderFixtures.wrongShape) { url in
-            do {
-                _ = try CoreMLSwipeEncoder(url: url)
-                TestSupport.expect(false, "a model declaring [1, 32, 26] loaded")
-            } catch {
-                TestSupport.expectEqual(error as? SwipeEngineError, .invalidModel)
+        func loadError(_ model: Data) -> SwipeEngineError? {
+            withEncoder(model) { url in
+                do {
+                    _ = try CoreMLSwipeEncoder(url: url)
+                    return nil
+                } catch {
+                    return error as? SwipeEngineError
+                }
             }
         }
+        TestSupport.expectEqual(loadError(SwipeEncoderFixtures.wrongShape), .invalidModel)
+        TestSupport.expectEqual(loadError(SwipeEncoderFixtures.undeclaredWrongShape), .invalidOutput)
     }
 
     private static func bundle(in directory: URL) {
@@ -126,17 +131,22 @@ enum SwipeEncoderTests {
         let directory = TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         bundle(in: directory)
-        let engine = try? SwipeBundle(directory: directory).map(SwipeEngine.load(from:))
-        TestSupport.expect(engine != nil, "a complete bundle did not load")
-        TestSupport.expectEqual(engine?.config.beam, 16)
+        func load() -> Result<SwipeEngine, Error>? {
+            SwipeBundle.decoded(at: directory).map { bundle in Result { try SwipeEngine.load(from: bundle) } }
+        }
+        TestSupport.expectEqual((try? load()?.get())?.config.beam, 16)
+        func failure() -> Error? {
+            guard case .failure(let error)? = load() else { return nil }
+            return error
+        }
         // A lexicon with invalid UTF-8, which only full validation reads, leaves swipe typing off outside the keyboard.
         var lexicon = Data(base64Encoded: SwipeFixtures.lexiconBase64)!
         lexicon[lexicon.count - 1] = 0xFF
         try! lexicon.write(to: directory.appendingPathComponent("lexicon.bin"))
-        TestSupport.expect((try? SwipeBundle.decoded(at: directory).map(SwipeEngine.load(from:))) == nil, "an invalid lexicon loaded")
+        TestSupport.expectEqual(failure() as? SwipeLexicon.FormatError, .invalidUTF8)
         // So does a model that declares the wrong output shape.
         bundle(in: directory)
         compile(SwipeEncoderFixtures.wrongShape, into: directory)
-        TestSupport.expect((try? SwipeBundle(directory: directory).map(SwipeEngine.load(from:))) == nil, "a wrong model loaded")
+        TestSupport.expectEqual(failure() as? SwipeEngineError, .invalidModel)
     }
 }

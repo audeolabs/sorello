@@ -20,10 +20,10 @@ enum LFBinaryFile {
         /// default, and the only level for a file from anywhere but the keyboard's own bundle.
         case full
         /// A file in the keyboard extension's code-signed bundle, whose SHA-256 the build checked against its
-        /// `bundle.json`: the header (magic, version, sizes, header values, the lexicon a model was made for) and the
-        /// data's length only. Nothing past the header is read except tables a reader derives at load (the swipe
-        /// lexicon's key order), so a mapped file's pages stay unread until used, clean and evictable. A file that
-        /// passes these checks but is corrupt inside may trap later.
+        /// `bundle.json`: the header (magic, version, sizes, header values, the lexicon a model was made for), the
+        /// data's length and the end points of a lexicon's offset tables only. No entry is read except in tables a
+        /// reader derives at load (the swipe lexicon's key order), so a mapped file's pages stay unread until used,
+        /// clean and evictable. A file that passes these checks but is corrupt inside may trap later.
         case trustedBundle
     }
 
