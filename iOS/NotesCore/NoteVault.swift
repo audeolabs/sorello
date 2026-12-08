@@ -53,6 +53,13 @@ enum NoteVaultState: Equatable {
     case secretMissing
 }
 
+/// The vault's state with whether a vault can be made, as `NoteVault.status()` reads them together.
+struct NoteVaultStatus: Equatable {
+    var state: NoteVaultState
+    /// There is no vault and the iPhone has a passcode.
+    var canMakeVault: Bool
+}
+
 /// A note's body, sealed in its `body` record. Part of the stored format (ARCHITECTURE.md, "Notes", Body).
 struct NoteBody: Codable, Equatable {
     static let schema = 1
@@ -142,7 +149,14 @@ final class NoteVault: @unchecked Sendable {
     }
 
     /// Whether a vault can be made: there is none, and the iPhone has a passcode.
-    var canMakeVault: Bool { state == .noVault && keyStore.deviceHasPasscode }
+    var canMakeVault: Bool { status().canMakeVault }
+
+    /// The state and whether a vault can be made, in one look: the key store is asked once whether it holds a
+    /// secret, and whether the iPhone has a passcode only when there is no vault.
+    func status() -> NoteVaultStatus {
+        let state = mutex.withLock { currentState() }
+        return NoteVaultStatus(state: state, canMakeVault: state == .noVault && keyStore.deviceHasPasscode)
+    }
 
     /// Makes a vault: stores a new secret, writes the public key, and leaves the vault unlocked with no notes.
     func makeVault() throws {

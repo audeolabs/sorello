@@ -64,6 +64,7 @@ enum NotesLibraryTests {
         [
             ("firstUseMakesTheVaultAndOffersTheRecoveryCode", isolated(testFirstUseMakesTheVaultAndOffersTheRecoveryCode)),
             ("withoutAPasscodeNothingIsMade", isolated(testWithoutAPasscodeNothingIsMade)),
+            ("launchReadsTheVaultOnce", isolated(testLaunchReadsTheVaultOnce)),
             ("aRecoveryCodeShowsUntilDoneOrLocked", isolated(testARecoveryCodeShowsUntilDoneOrLocked)),
             ("lockingLeavesNoNoteText", isolated(testLockingLeavesNoNoteText)),
             ("unlockShowsWhatWasRecordedMeanwhile", isolated(testUnlockShowsWhatWasRecordedMeanwhile)),
@@ -185,6 +186,27 @@ enum NotesLibraryTests {
         TestSupport.expectEqual(h.library.state, .noVault)
         TestSupport.expectEqual(h.library.message, NoteError.noPasscode.message)
         TestSupport.expect(h.notes.files().isEmpty, "a vault without a passcode wrote files")
+    }
+
+    /// A new library, as at the app's launch, asks the key store once whether it holds a secret, and whether the
+    /// iPhone has a passcode only when there is no vault: in the app each is a Keychain or LocalAuthentication round
+    /// trip on the main thread.
+    @MainActor
+    private static func testLaunchReadsTheVaultOnce() {
+        let empty = Harness(vault: false)
+        empty.notes.keyStore.resetChecks()
+        empty.relaunch()
+        TestSupport.expectEqual(empty.library.screen, .firstUse)
+        TestSupport.expect(empty.notes.keyStore.secretChecks == 1, "no vault: secretChecks")
+        TestSupport.expect(empty.notes.keyStore.passcodeChecks == 1, "no vault: passcodeChecks")
+
+        let locked = Harness()
+        locked.notes.keyStore.resetChecks()
+        locked.relaunch()
+        TestSupport.expectEqual(locked.library.state, .locked)
+        TestSupport.expect(!locked.library.canMakeVault, "a second vault can be made")
+        TestSupport.expect(locked.notes.keyStore.secretChecks == 1, "locked: secretChecks")
+        TestSupport.expect(locked.notes.keyStore.passcodeChecks == 0, "locked: passcodeChecks")
     }
 
     @MainActor

@@ -161,8 +161,9 @@ final class NotesLibrary {
         self.host = host
         self.format = format
         self.after = after
-        state = vault.state
-        canMakeVault = vault.canMakeVault
+        // Placeholders until `refresh()` below reads the vault once: each read asks the key store (the Keychain).
+        state = .noVault
+        canMakeVault = false
         recordingNoteID = host.voiceNoteID
         host.onNoteChange = { [weak self] in self?.noteChanged($0) }
         refresh()
@@ -267,17 +268,16 @@ final class NotesLibrary {
     /// When the vault stayed unlocked, updates metadata without rebuilding the search index.
     func refreshState() {
         guard !isUnlocking, !isRestoring else { return }
-        let nextState = vault.state
-        let nextCanMake = vault.canMakeVault
-        if state == .unlocked, nextState == .unlocked, index != nil {
+        let next = vault.status()
+        if state == .unlocked, next.state == .unlocked, index != nil {
             let nextRecovery = vault.hasRecoveryCode
-            let changed = canMakeVault != nextCanMake || hasRecoveryCode != nextRecovery
-            canMakeVault = nextCanMake
+            let changed = canMakeVault != next.canMakeVault || hasRecoveryCode != nextRecovery
+            canMakeVault = next.canMakeVault
             hasRecoveryCode = nextRecovery
             if changed { onChange?() }
             return
         }
-        refresh()
+        refresh(next)
     }
 
     func makeRecoveryCode() {
@@ -714,9 +714,11 @@ final class NotesLibrary {
 
     /// Reads the vault's state; unlocked, takes a new listing and re-reads the open note, and locked, drops every
     /// note's text.
-    private func refresh() {
-        state = vault.state
-        canMakeVault = vault.canMakeVault
+    /// `status`, when the caller has just read it, saves asking the key store again.
+    private func refresh(_ status: NoteVaultStatus? = nil) {
+        let status = status ?? vault.status()
+        state = status.state
+        canMakeVault = status.canMakeVault
         if state == .unlocked {
             hasRecoveryCode = vault.hasRecoveryCode
             reload()
@@ -730,8 +732,9 @@ final class NotesLibrary {
     }
 
     private func applyLoadedVault(_ loaded: LoadedVault) {
-        state = vault.state
-        canMakeVault = vault.canMakeVault
+        let status = vault.status()
+        state = status.state
+        canMakeVault = status.canMakeVault
         guard state == .unlocked else {
             dropText()
             if state != .locked { openNoteID = nil }

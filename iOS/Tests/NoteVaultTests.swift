@@ -8,6 +8,7 @@ enum NoteVaultTests {
         [
             ("noVaultUntilOneIsMade", testNoVaultUntilOneIsMade),
             ("noPasscodeNoVault", testNoPasscodeNoVault),
+            ("statusAsksTheKeyStoreOnce", testStatusAsksTheKeyStoreOnce),
             ("makingAVaultLeavesItUnlockedAndEmpty", testMakingAVaultLeavesItUnlockedAndEmpty),
             ("unlockingAsksTheUser", testUnlockingAsksTheUser),
             ("cancelledAuthenticationLeavesItLocked", testCancelledAuthenticationLeavesItLocked),
@@ -42,6 +43,29 @@ enum NoteVaultTests {
         TestSupport.expectEqual(Result { try fixture.vault.makeVault() }.noteError, .noPasscode)
         TestSupport.expectEqual(fixture.vault.state, .noVault)
         TestSupport.expect(fixture.keyStore.secret == nil, "a secret was stored")
+    }
+
+    /// `status()` is the state and `canMakeVault` together, from one question to the key store whether it holds a
+    /// secret, and one whether the iPhone has a passcode only when there is no vault.
+    private static func testStatusAsksTheKeyStoreOnce() {
+        let fixture = NoteFixture()
+        func status(_ expected: NoteVaultStatus, secretChecks: Int, passcodeChecks: Int, _ label: String) {
+            fixture.keyStore.resetChecks()
+            TestSupport.expectEqual(fixture.vault.status(), expected)
+            TestSupport.expect(fixture.keyStore.secretChecks == secretChecks, "\(label): \(fixture.keyStore.secretChecks)")
+            TestSupport.expect(fixture.keyStore.passcodeChecks == passcodeChecks, "\(label): \(fixture.keyStore.passcodeChecks)")
+        }
+        status(NoteVaultStatus(state: .noVault, canMakeVault: true), secretChecks: 1, passcodeChecks: 1, "no vault")
+        fixture.keyStore.deviceHasPasscode = false
+        status(NoteVaultStatus(state: .noVault, canMakeVault: false), secretChecks: 1, passcodeChecks: 1, "no passcode")
+        fixture.keyStore.deviceHasPasscode = true
+        try! fixture.vault.makeVault()
+        status(NoteVaultStatus(state: .unlocked, canMakeVault: false), secretChecks: 0, passcodeChecks: 0, "unlocked")
+        fixture.vault.lock()
+        status(NoteVaultStatus(state: .locked, canMakeVault: false), secretChecks: 1, passcodeChecks: 0, "locked")
+        fixture.keyStore.secret = nil
+        status(NoteVaultStatus(state: .secretMissing, canMakeVault: false), secretChecks: 1, passcodeChecks: 0,
+               "secret missing")
     }
 
     private static func testMakingAVaultLeavesItUnlockedAndEmpty() {
