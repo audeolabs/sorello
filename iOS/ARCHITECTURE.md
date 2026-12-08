@@ -4056,8 +4056,11 @@ and taking no touches: a round-capped stroke that tapers from 8 pt at the
 finger to nothing, fades from the palette's opacity (50%,
 `BrandPalette.trailAlpha`) to transparent, in the label colour's grey
 (`BrandPalette.trail`: white on the dark keyboard, black on the light one). The finger's round end replaces the last segment under
-it rather than doubling it. Its drawing is bounded: only the area
-the trace covered and covers is redrawn.
+it rather than doubling it. Each segment is drawn at the mean of its ends'
+opacities, rounded to the nearest of 16 equal steps of the finger's
+(`SwipeTrail.outline`); one fainter than half a step is not drawn. The key area draws no bitmap for it: a fixed set of
+shape layers, one per step and one for the finger's end, holds the outline,
+and the GPU composites them.
 It follows every move, and fades out over about 0.15 s when the swipe ends or
 is cancelled (at once with Reduce Motion). It is drawn from the samples in
 memory only.
