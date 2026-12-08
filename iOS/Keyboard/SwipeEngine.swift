@@ -64,6 +64,10 @@ struct SwipeBundleManifest: Decodable {
 /// "Word autocorrect"). Holds the manifests only, never model data.
 struct SwipeBundle: Sendable {
     let directory: URL
+    /// How its model files are checked as they load: `.trustedBundle` only for the keyboard extension's own
+    /// code-signed bundle (`decoded(at:)` of `SwipeEngine.bundledDirectory`), whose hashes the build checked;
+    /// `.full` for every other directory.
+    let validation: LFBinaryFile.Validation
     /// The swipe decoder's settings; nil when they are invalid (swipe typing stays off).
     let swipe: SwipeDecodeConfig?
     /// The `tap` section; nil without a valid one (no soft key edges).
@@ -71,20 +75,27 @@ struct SwipeBundle: Sendable {
     /// The `autocorrect` section; nil without a valid one (no corrector).
     let autocorrect: AutocorrectManifest?
 
-    /// The bundle in `directory`, or nil when its `bundle.json` cannot be read. Reads a file: off the main thread.
+    /// The bundle in `directory`, its files fully validated, or nil when its `bundle.json` cannot be read. Reads a
+    /// file: off the main thread.
     init?(directory: URL) {
+        self.init(directory: directory, validation: .full)
+    }
+
+    private init?(directory: URL, validation: LFBinaryFile.Validation) {
         guard let data = try? Data(contentsOf: directory.appendingPathComponent("bundle.json")) else { return nil }
         self.directory = directory
+        self.validation = validation
         swipe = try? SwipeBundleManifest.decodeConfig(from: data)
         tap = (try? SoftKeyEdgesManifest.decode(from: data)) ?? nil
         autocorrect = (try? AutocorrectManifest.decode(from: data)) ?? nil
     }
 
     /// The keyboard extension's own bundle (`SwipeEngine.bundledDirectory`), decoded once per process on first
-    /// use; its files never change while the process runs.
-    private static let bundled = SwipeEngine.bundledDirectory.flatMap(SwipeBundle.init(directory:))
+    /// use; its files never change while the process runs, and the build checked each one's hash before signing.
+    private static let bundled = SwipeEngine.bundledDirectory.flatMap { SwipeBundle(directory: $0, validation: .trustedBundle) }
 
-    /// The bundle in `directory`: the extension's own, decoded once, or any other read afresh. Off the main thread.
+    /// The bundle in `directory`: the extension's own, decoded once and trusted, or any other read afresh and fully
+    /// validated. Off the main thread.
     static func decoded(at directory: URL) -> SwipeBundle? {
         if let bundled, bundled.directory == directory { return bundled }
         return SwipeBundle(directory: directory)
@@ -109,14 +120,14 @@ final class SwipeEngine: @unchecked Sendable {
         self.config = config
     }
 
-    /// Loads `lexicon.bin` (memory-mapped) and `SwipeEncoder.mlmodelc` (CPU only) from the bundle, with the
-    /// decoder settings of its `bundle.json`, and runs the encoder once to check its output. Slow: call off the
-    /// main thread.
+    /// Loads `lexicon.bin` (memory-mapped, checked as the bundle's `validation` says) and `SwipeEncoder.mlmodelc`
+    /// (CPU only) from the bundle, with the decoder settings of its `bundle.json`, and runs the encoder once to check
+    /// its output. Slow: call off the main thread.
     static func load(from bundle: SwipeBundle) throws -> SwipeEngine {
         guard let config = bundle.swipe else { throw SwipeEngineError.invalidSettings }
         let directory = bundle.directory
         let lexicon = try SwipeLexicon(data: Data(contentsOf: directory.appendingPathComponent("lexicon.bin"),
-                                                  options: .alwaysMapped))
+                                                  options: .alwaysMapped), validation: bundle.validation)
         let encoder = try CoreMLSwipeEncoder(url: directory.appendingPathComponent("SwipeEncoder.mlmodelc"))
         let probe = try encoder.logProbs(trajectory: [Float](repeating: 0, count: SwipeResampler.points * 2),
                                          keys: [Float](repeating: 0, count: 52))

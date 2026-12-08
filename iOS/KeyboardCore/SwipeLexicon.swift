@@ -7,8 +7,10 @@ import Foundation
 ///     edge_start u32[N+1], edge_letter u8[E], edge_child u32[E]
 ///     word_start u32[N+1], word_freq u8[W], text_start u32[W+1], blob u8[B]
 ///
-/// Node 0 is the root and a node's key is the path of edge letters from it. The initializer
-/// validates the whole structure, so readers never go out of bounds.
+/// Node 0 is the root and a node's key is the path of edge letters from it. With `.full` validation (the
+/// default) the initializer validates the whole structure, so readers never go out of bounds. With
+/// `.trustedBundle` (`LFBinaryFile.Validation`) it checks the header, the data's length and the edges it walks
+/// to rank the keys (edge offsets and children), not the letters, words, text offsets or UTF-8.
 final class SwipeLexicon: @unchecked Sendable {   // immutable after init
     enum FormatError: LFBinaryFileError, Equatable {
         case badMagic
@@ -38,7 +40,7 @@ final class SwipeLexicon: @unchecked Sendable {   // immutable after init
     /// nodes' ranks compares their keys as byte strings.
     private let keyRank: [UInt32]
 
-    init(data: Data) throws {
+    init(data: Data, validation: LFBinaryFile.Validation = .full) throws {
         try LFBinaryFile.checkHeader(data, magic: "LFLX", version: Self.version, header: 24, as: FormatError.self)
         let layout = data.withUnsafeBytes { raw in
             Layout(nodes: Int(LFBinaryFile.u32(raw, 8)), edges: Int(LFBinaryFile.u32(raw, 12)),
@@ -47,9 +49,10 @@ final class SwipeLexicon: @unchecked Sendable {   // immutable after init
         guard layout.nodes >= 1, layout.blobStart + layout.blob == data.count else { throw FormatError.wrongSize }
         let rank = try data.withUnsafeBytes { raw -> [UInt32] in
             let view = View(raw: raw, layout: layout)
-            try view.validateOffsets()
+            try view.validateEdgeOffsets()
+            if validation == .full { try view.validateLettersAndWords() }
             let rank = try view.rankTree()
-            try view.validateText()
+            if validation == .full { try view.validateText() }
             return rank
         }
         self.data = data
@@ -123,10 +126,13 @@ final class SwipeLexicon: @unchecked Sendable {   // immutable after init
             return true
         }
 
-        fileprivate func validateOffsets() throws {
+        fileprivate func validateEdgeOffsets() throws {
             guard validOffsets(at: layout.edgeStart, count: layout.nodes, total: layout.edges) else {
                 throw FormatError.badEdgeOffsets
             }
+        }
+
+        fileprivate func validateLettersAndWords() throws {
             for node in 0 ..< layout.nodes {
                 var previous: UInt8 = 0
                 for edge in edges(of: node) {

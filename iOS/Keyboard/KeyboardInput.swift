@@ -306,7 +306,8 @@ final class KeyboardInput: KeyAreaViewDelegate {
     /// without a valid section or when the model cannot be built. Slow: off the main thread.
     private nonisolated static func loadAutocorrect(from bundle: SwipeBundle) -> LoadedAutocorrect? {
         guard let manifest = bundle.autocorrect,
-              let corrector = AutocorrectLoader.load(manifest: manifest, bundleURL: bundle.directory, model: manifest.defaultModel)
+              let corrector = AutocorrectLoader.load(manifest: manifest, bundleURL: bundle.directory, model: manifest.defaultModel,
+                                                     validation: bundle.validation)
         else { return nil }
         return LoadedAutocorrect(params: manifest.defaultParams, corrector: corrector)
     }

@@ -80,7 +80,9 @@ final class UnigramWordModel: WordModel {
 /// log P(w | context): p = p1[w]; for k = 2 ... n, h the code of the history's last k − 1 ids (the context's
 /// last n − 1 words, left-padded with "<s>"), if h is a stored context i, p = max(c − D_k, 0) / total_i +
 /// gamma_i p, c the stored count of (h << b) | w or 0. Computed in Float64 from the Float32 tables. The
-/// initializer validates the file against its lexicon (the hash and form count).
+/// initializer checks the file against its lexicon (the hash and form count) and, with `.full` validation (the
+/// default), every value and the order of every table; with `.trustedBundle` the header and length only
+/// (`LFBinaryFile.Validation`).
 final class NGramWordModel: WordModel {
     static let version: UInt32 = 1
 
@@ -97,7 +99,7 @@ final class NGramWordModel: WordModel {
         var contextCodes = 0, contextTotal = 0, contextGamma = 0, gramCodes = 0, gramCounts = 0
     }
 
-    init(data input: Data, lexicon: WordLexicon) throws {
+    init(data input: Data, lexicon: WordLexicon, validation: LFBinaryFile.Validation = .full) throws {
         try LFBinaryFile.checkHeader(input, magic: "LFWN", version: Self.version, header: 72, as: WordFileError.self)
         let data = LFBinaryFile.aligned(input)
         let (header, alpha, beta, hash) = data.withUnsafeBytes { raw in
@@ -130,13 +132,28 @@ final class NGramWordModel: WordModel {
             orders[index].gramCounts = try sections.next(count: orders[index].grams, size: 4)
         }
         guard sections.end == data.count else { throw WordFileError.wrongSize }
+        for table in orders {
+            guard table.discount.isFinite, table.discount >= 0 else { throw WordFileError.invalidValues }
+        }
+        if validation == .full {
+            try Self.validateTables(data, p1: p1, ids: ids, orders: orders, bits: bits)
+        }
+        self.lexicon = lexicon
+        self.order = order
+        self.bits = bits
+        self.data = data
+        self.p1 = p1
+        self.orders = orders
+    }
+
+    /// Every value finite and in its domain, codes strictly increasing, and every n-gram's context stored.
+    private static func validateTables(_ data: Data, p1: Int, ids: Int, orders: [Order], bits: Int) throws {
         try data.withUnsafeBytes { raw in
             for id in 0 ..< ids {
                 let p = LFBinaryFile.f32(raw, p1 + 4 * id)
                 guard p.isFinite, p >= 0 else { throw WordFileError.invalidValues }
             }
             for table in orders {
-                guard table.discount.isFinite, table.discount >= 0 else { throw WordFileError.invalidValues }
                 for i in 0 ..< table.contexts {
                     let total = LFBinaryFile.f32(raw, table.contextTotal + 4 * i)
                     let gamma = LFBinaryFile.f32(raw, table.contextGamma + 4 * i)
@@ -163,17 +180,11 @@ final class NGramWordModel: WordModel {
                 }
             }
         }
-        self.lexicon = lexicon
-        self.order = order
-        self.bits = bits
-        self.data = data
-        self.p1 = p1
-        self.orders = orders
     }
 
     /// Maps a model file made for `lexicon`. Call off the main thread.
-    static func load(from url: URL, lexicon: WordLexicon) throws -> NGramWordModel {
-        try NGramWordModel(data: Data(contentsOf: url, options: .alwaysMapped), lexicon: lexicon)
+    static func load(from url: URL, lexicon: WordLexicon, validation: LFBinaryFile.Validation = .full) throws -> NGramWordModel {
+        try NGramWordModel(data: Data(contentsOf: url, options: .alwaysMapped), lexicon: lexicon, validation: validation)
     }
 
     func inVocab(_ word: String) -> Bool {
@@ -296,6 +307,9 @@ final class NGramWordModel: WordModel {
 ///   normalizer and the scores are Float64.
 /// - States are cached by context (input ids), at most `cacheLimit`, least recently used out first, so
 ///   extending a cached context costs one step; results are the same as from a cold cache.
+/// - The initializer checks the file against its lexicon (the hash and form count) and, with `.full` validation
+///   (the default), that form_words inverts words and every weight is finite; with `.trustedBundle` the header and
+///   length only, so no weight page is read before it is used (`LFBinaryFile.Validation`).
 final class LSTMWordModel: WordModel {
     static let version: UInt32 = 1
     static let cacheLimit = 64
@@ -336,7 +350,7 @@ final class LSTMWordModel: WordModel {
     private var cache: [[Int32]: State] = [:]
     private var clock = 0
 
-    init(data input: Data, lexicon: WordLexicon) throws {
+    init(data input: Data, lexicon: WordLexicon, validation: LFBinaryFile.Validation = .full) throws {
         try LFBinaryFile.checkHeader(input, magic: "LFWR", version: Self.version, header: 80, as: WordFileError.self)
         let data = LFBinaryFile.aligned(input)
         let (header, u, beta, logZRare, hash) = data.withUnsafeBytes { raw in
@@ -358,19 +372,21 @@ final class LSTMWordModel: WordModel {
         offsets.proj = try sections.next(count: e * h, size: 4)
         offsets.outBias = try sections.next(count: v + 2, size: 4)
         guard sections.end == data.count else { throw WordFileError.wrongSize }
-        try data.withUnsafeBytes { raw in
-            // form_words is the inverse of words: model word k's form maps to k, every other form is rare.
-            var models = 0
-            for form in 0 ..< n {
-                let k = LFBinaryFile.u32(raw, offsets.formWords + 4 * form)
-                guard k == Self.rare || (Int(k) < v && Int(LFBinaryFile.u32(raw, words + 4 * Int(k))) == form) else {
-                    throw WordFileError.invalidStructure
+        if validation == .full {
+            try data.withUnsafeBytes { raw in
+                // form_words is the inverse of words: model word k's form maps to k, every other form is rare.
+                var models = 0
+                for form in 0 ..< n {
+                    let k = LFBinaryFile.u32(raw, offsets.formWords + 4 * form)
+                    guard k == Self.rare || (Int(k) < v && Int(LFBinaryFile.u32(raw, words + 4 * Int(k))) == form) else {
+                        throw WordFileError.invalidStructure
+                    }
+                    if k != Self.rare { models += 1 }
                 }
-                if k != Self.rare { models += 1 }
-            }
-            guard models == v else { throw WordFileError.invalidStructure }
-            for offset in stride(from: offsets.embedding, to: offsets.outBias + 4 * (v + 2), by: 4) {
-                guard LFBinaryFile.f32(raw, offset).isFinite else { throw WordFileError.invalidValues }
+                guard models == v else { throw WordFileError.invalidStructure }
+                for offset in stride(from: offsets.embedding, to: offsets.outBias + 4 * (v + 2), by: 4) {
+                    guard LFBinaryFile.f32(raw, offset).isFinite else { throw WordFileError.invalidValues }
+                }
             }
         }
         self.lexicon = lexicon
@@ -384,8 +400,8 @@ final class LSTMWordModel: WordModel {
     }
 
     /// Maps a model file made for `lexicon`. Call off the main thread.
-    static func load(from url: URL, lexicon: WordLexicon) throws -> LSTMWordModel {
-        try LSTMWordModel(data: Data(contentsOf: url, options: .alwaysMapped), lexicon: lexicon)
+    static func load(from url: URL, lexicon: WordLexicon, validation: LFBinaryFile.Validation = .full) throws -> LSTMWordModel {
+        try LSTMWordModel(data: Data(contentsOf: url, options: .alwaysMapped), lexicon: lexicon, validation: validation)
     }
 
     /// How many contexts are cached (at most `cacheLimit`).

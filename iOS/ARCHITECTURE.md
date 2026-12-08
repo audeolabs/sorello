@@ -3975,6 +3975,19 @@ each section decoded on its own (`SwipeBundle`), so an invalid section turns
 off only its own feature; swipe typing, soft key edges and autocorrect each
 load through their own `BundleModelLoader`, in parallel.
 
+**Checking the bundle's files** (`LFBinaryFile.Validation`). A file read in
+place (the swipe lexicon, the autocorrect lexicon and its word model) is
+validated in full by default: every entry, so a corrupt or hostile file
+throws and never traps. The keyboard extension's own bundle
+(`SwipeEngine.bundledDirectory`) is the one exception: the build checked
+each file's SHA-256 before the extension was signed, so its files are loaded
+`trustedBundle`, which checks the header (magic, version, sizes, header
+values, the lexicon a model was made for) and the data's length but reads no
+entry, except the swipe lexicon's edges, which it walks to rank the keys.
+The mapped pages of a word list or model are then read only when used, and
+stay clean and evictable. Any other directory, and every test, gets full
+validation.
+
 **Inserting a swiped word** (`KeyboardEditor.insertSwipe`):
 
 - The best candidate is inserted; with no candidate nothing happens.

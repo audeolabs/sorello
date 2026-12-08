@@ -11,10 +11,13 @@ enum SwipeCoreTests {
             ("decodeRefusesAnInvalidConfig", testDecodeRefusesAnInvalidConfig),
             ("decodeSurvivesUnboundedSettings", testDecodeSurvivesUnboundedSettings),
             ("bundleRejectsOutOfRangeSettings", testBundleRejectsOutOfRangeSettings),
+            ("bundleOutsideTheKeyboardIsFullyValidated", testBundleOutsideTheKeyboardIsFullyValidated),
             ("lexiconReadsADataSlice", testLexiconReadsADataSlice),
             ("lexiconRejectsHeaderAndSizeCorruption", testLexiconRejectsHeaderAndSizeCorruption),
             ("lexiconRejectsBadEdges", testLexiconRejectsBadEdges),
             ("lexiconRejectsBadWords", testLexiconRejectsBadWords),
+            ("trustedLexiconDecodesAsAValidatedOne", testTrustedLexiconDecodesAsAValidatedOne),
+            ("trustedLexiconStillChecksHeaderSizeAndTree", testTrustedLexiconStillChecksHeaderSizeAndTree),
             ("frameMatchesTrainingLayout", testFrameMatchesTrainingLayout),
             ("frameNeedsEveryLetter", testFrameNeedsEveryLetter),
         ]
@@ -123,6 +126,15 @@ enum SwipeCoreTests {
                            "a huge beam accepted")
     }
 
+    /// Only the keyboard extension's own bundle is trusted; a bundle in any other directory has every file checked.
+    private static func testBundleOutsideTheKeyboardIsFullyValidated() {
+        let directory = TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try! bundleManifest().write(to: directory.appendingPathComponent("bundle.json"))
+        TestSupport.expectEqual(SwipeBundle(directory: directory)?.validation, .full)
+        TestSupport.expectEqual(SwipeBundle.decoded(at: directory)?.validation, .full)
+    }
+
     private static func testDecodeRefusesAnInvalidConfig() {
         let lexicon = try! SwipeLexicon(data: lexiconBytes)
         let fixture = SwipeFixtures.decode[0]
@@ -170,9 +182,10 @@ enum SwipeCoreTests {
     }
 
     private static func expectRejected(_ data: Data, _ expected: SwipeLexicon.FormatError, _ what: String,
+                                       validation: LFBinaryFile.Validation = .full,
                                        file: StaticString = #filePath, line: UInt = #line) {
         do {
-            _ = try SwipeLexicon(data: data)
+            _ = try SwipeLexicon(data: data, validation: validation)
             TestSupport.expect(false, "\(what): accepted", file: file, line: line)
         } catch let error as SwipeLexicon.FormatError {
             TestSupport.expect(error == expected, "\(what): \(error), expected \(expected)", file: file, line: line)
@@ -185,6 +198,45 @@ enum SwipeCoreTests {
         var data = lexiconBytes
         change(&data, Layout(data))
         return data
+    }
+
+    /// A valid lexicon loaded as `.trustedBundle` decodes every reference fixture as a validated one does.
+    private static func testTrustedLexiconDecodesAsAValidatedOne() {
+        let trusted = try! SwipeLexicon(data: lexiconBytes, validation: .trustedBundle)
+        let full = try! SwipeLexicon(data: lexiconBytes)
+        TestSupport.expectEqual([trusted.nodeCount, trusted.edgeCount, trusted.wordCount], [full.nodeCount, full.edgeCount, full.wordCount])
+        expectReference(trusted)
+        let padded = Data([0xEE, 0xEE, 0xEE]) + lexiconBytes + Data([0xEE])
+        expectReference(try! SwipeLexicon(data: padded[3 ..< padded.count - 1], validation: .trustedBundle))
+    }
+
+    /// `.trustedBundle` checks the header, the length and the edges it walks to rank the keys; without a level the
+    /// words are checked too.
+    private static func testTrustedLexiconStillChecksHeaderSizeAndTree() {
+        let good = lexiconBytes
+        let layout = Layout(good)
+        func trusted(_ data: Data, _ expected: SwipeLexicon.FormatError, _ what: String, line: UInt = #line) {
+            expectRejected(data, expected, what, validation: .trustedBundle, line: line)
+        }
+        trusted(mutated { data, _ in data[0] = UInt8(ascii: "X") }, .badMagic, "bad magic")
+        trusted(mutated { data, _ in setU32(&data, 4, 2) }, .unsupportedVersion, "version 2")
+        trusted(good.prefix(20), .wrongSize, "truncated header")
+        trusted(good.dropLast(), .wrongSize, "truncated blob")
+        trusted(good + Data([0]), .wrongSize, "trailing byte")
+        trusted(mutated { data, _ in setU32(&data, 8, 0) }, .wrongSize, "no root node")
+        trusted(mutated { data, _ in setU32(&data, 12, .max) }, .wrongSize, "huge edge count")
+        trusted(mutated { data, layout in setU32(&data, layout.edgeStart, 1) }, .badEdgeOffsets, "edges not starting at 0")
+        trusted(mutated { data, layout in setU32(&data, layout.edgeStart + 4, u32(data, layout.edgeStart + 8) + 1) },
+                .badEdgeOffsets, "decreasing edge offsets")
+        trusted(mutated { data, layout in setU32(&data, layout.edgeChild, UInt32(layout.nodes)) }, .badChild, "child out of range")
+        trusted(mutated { data, layout in setU32(&data, layout.edgeChild + 4, u32(data, layout.edgeChild)) }, .badChild,
+                "node with two parents")
+
+        // The words are not read: invalid UTF-8 loads trusted and is refused by default.
+        let badText = mutated { data, layout in data[layout.blobStart] = 0xFF }
+        expectRejected(badText, .invalidUTF8, "invalid byte, default validation")
+        TestSupport.expect((try? SwipeLexicon(data: badText, validation: .trustedBundle)) != nil, "trusted lexicon read its words")
+        TestSupport.expectEqual(layout.blobStart + layout.blob, good.count)
     }
 
     private static func testLexiconRejectsHeaderAndSizeCorruption() {
