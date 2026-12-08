@@ -54,8 +54,10 @@ struct KeyboardDictationMachine: Sendable {
     enum Event: Equatable, Sendable {
         /// The user's mic tap that the route sent here, in the field `documentID` (nil: no field identity).
         case tap(attempt: UUID, documentID: UUID?)
-        /// A well-formed chunk was accepted, with its level.
-        case audio(attempt: UUID, level: Float)
+        /// A chunk was accepted, on its arrival.
+        case audio(attempt: UUID)
+        /// An accepted chunk's level, metered off the main thread after its `audio`: only the level shown changes.
+        case level(attempt: UUID, level: Float)
         /// Capture failed (the web view could not capture, a track ended by itself, a malformed chunk, an overflow).
         /// `mayRetry`: the failure came from a held or standby web view while the host does not own the microphone;
         /// the machine allows one fresh-capture retry while still in `starting`.
@@ -156,9 +158,14 @@ struct KeyboardDictationMachine: Sendable {
             shown = nil
             return [.step(.tapped, id), .openCapture(id), .step(.captureRequested, id), .loadModel(id)]
 
-        case let .audio(id, level):
-            guard var current = running(id), current.phase == .starting || current.phase == .recording else { return [] }
+        case let .level(id, level):
+            guard var current = running(id), current.phase == .recording else { return [] }
             current.level = level.isFinite ? min(max(level, 0), 1) : 0
+            attempt = current
+            return []
+
+        case let .audio(id):
+            guard var current = running(id), current.phase == .starting || current.phase == .recording else { return [] }
             current.lastAudioAt = now
             var effects: [Effect] = []
             if current.phase == .starting {

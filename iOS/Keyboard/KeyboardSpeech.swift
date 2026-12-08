@@ -72,6 +72,20 @@ final class KeyboardSpeech {
     }
 }
 
+/// The sealed recording, held for a batch only until the batch converts it.
+@MainActor
+private final class KeptRecording {
+    private var recording: PCM16?
+
+    init(_ recording: PCM16) { self.recording = recording }
+
+    /// The recording as `Float`, once; nothing is kept after.
+    func takeFloats() -> [Float] {
+        defer { recording = nil }
+        return recording?.floats() ?? []
+    }
+}
+
 /// Where a text came from.
 typealias KeyboardTextSource = KeyboardDictationRecord.TextSource
 
@@ -139,16 +153,18 @@ final class KeyboardTranscription {
                     }
                 })
             }
-            self.pipeline.attach(stream) { [weak self] samples in
-                Task { @MainActor in self?.finish(stream: stream, recording: samples) }
+            self.pipeline.attach({ stream.append($0) }) { [weak self] recording in
+                Task { @MainActor in self?.finish(stream: stream, recording: recording) }
             }
         })
     }
 
     /// The sealed recording is all in the stream: its text, or one batch of the same recording.
-    private func finish(stream: any SpeechStreaming, recording: [Float]) {
+    /// The recording stays 16-bit until a batch needs it as `Float`, and is let go as it is converted.
+    private func finish(stream: any SpeechStreaming, recording: PCM16) {
         guard report != nil, !finishing, let engine else { return }
         finishing = true
+        let kept = KeptRecording(recording)
         tasks.append(Task { [weak self] in
             do {
                 let result = try await stream.finish()
@@ -158,7 +174,7 @@ final class KeyboardTranscription {
                 await engine.waitUntilModelWorkEnds()
                 guard self?.report != nil else { return }
                 do {
-                    let text = try await engine.transcribe(recording)
+                    let text = try await engine.transcribe(kept.takeFloats())
                     self?.report?(.transcribed(text, .batch))
                 } catch {
                     self?.report?(.failed)
@@ -187,91 +203,6 @@ final class KeyboardTranscription {
         let running = tasks
         tasks = []
         return Task { for task in running { await task.value } }
-    }
-}
-
-/// The audio between the page and the engine (ARCHITECTURE.md, "In-keyboard dictation (experiment)", Capture): each
-/// accepted chunk is converted on a queue of its own into the `KeyboardRecording`, at most `maxQueuedAudio` of accepted
-/// audio waiting unconverted, and handed to the stream once one is attached. The seal converts what was accepted before
-/// it, once; then, once a stream is attached too, the recording is all in the stream and `ready` is called with it.
-final class KeyboardAudioPipeline: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "sorello.keyboard.audio", qos: .userInitiated)
-    private let lock = NSLock()
-    /// Accepted but not yet converted, in seconds; under `lock`.
-    private var queuedSeconds = 0.0
-    // Confined to `queue`.
-    private var recording = KeyboardRecording()
-    private var stream: (any SpeechStreaming)?
-    private var ready: (@Sendable ([Float]) -> Void)?
-    private var sealed: (@Sendable (_ seconds: Double, _ rate: Double?) -> Void)?
-    private var cancelled = false
-
-    /// Accepts a chunk for conversion; false, taking nothing, when more than `maxQueuedAudio` would wait.
-    /// `converted` runs on the queue once it is converted.
-    func accept(_ chunk: [Float], rate: Double, converted: @escaping @Sendable () -> Void) -> Bool {
-        let seconds = Double(chunk.count) / rate
-        lock.lock()
-        let fits = queuedSeconds + seconds <= KeyboardDictationTiming.maxQueuedAudio
-        if fits { queuedSeconds += seconds }
-        lock.unlock()
-        guard fits else { return false }
-        queue.async { [self] in
-            defer {
-                lock.lock()
-                queuedSeconds -= seconds
-                lock.unlock()
-            }
-            guard !cancelled, recording.append(chunk, rate: rate) else { return }
-            feed()
-            converted()
-        }
-        return true
-    }
-
-    /// The stream, once the model is ready: it takes all the recording so far, then each chunk. `ready` gets the
-    /// sealed recording once both the seal and the stream have come.
-    func attach(_ stream: any SpeechStreaming, ready: @escaping @Sendable ([Float]) -> Void) {
-        queue.async { [self] in
-            guard !cancelled else { return }
-            self.stream = stream
-            self.ready = ready
-            feed()
-            finishIfReady()
-        }
-    }
-
-    /// Stop: what was accepted before it is converted, and nothing later is kept. `sealed` runs on the queue with the
-    /// recording's length and the capture's rate.
-    func seal(_ sealed: @escaping @Sendable (_ seconds: Double, _ rate: Double?) -> Void) {
-        queue.async { [self] in
-            guard !cancelled else { return }
-            recording.seal()
-            sealed(recording.seconds, recording.captureRate)
-            feed()
-            finishIfReady()
-        }
-    }
-
-    /// Every end: the recording is dropped and nothing more is converted or fed.
-    func cancel() {
-        queue.async { [self] in
-            cancelled = true
-            recording = KeyboardRecording()
-            stream = nil
-            ready = nil
-        }
-    }
-
-    private func feed() {
-        guard let stream else { return }
-        let samples = recording.takeForStream()
-        if !samples.isEmpty { stream.append(samples) }
-    }
-
-    private func finishIfReady() {
-        guard recording.isSealed, stream != nil, let ready else { return }
-        self.ready = nil
-        ready(recording.samples)
     }
 }
 #endif

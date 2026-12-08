@@ -53,14 +53,14 @@ enum KeyboardDictationMachineTests {
         var machine = Machine()
         let id = UUID()
         _ = machine.handle(.tap(attempt: id, documentID: document), at: 0)
-        if recording { _ = machine.handle(.audio(attempt: id, level: 0.5), at: 1) }
+        if recording { _ = machine.handle(.audio(attempt: id), at: 1) }
         return (machine, id)
     }
 
     /// Recorded from 1 to 3 and stopped at 3.
     private static func transcribing(in document: UUID? = Fixture.documentA) -> (Machine, UUID) {
         var (machine, id) = started(in: document, recording: true)
-        _ = machine.handle(.audio(attempt: id, level: 0.4), at: 2)
+        _ = machine.handle(.audio(attempt: id), at: 2)
         _ = machine.handle(.stop(attempt: id), at: 3)
         return (machine, id)
     }
@@ -82,11 +82,11 @@ enum KeyboardDictationMachineTests {
         TestSupport.expectEqual(machine.phase, .starting)
         TestSupport.expect(machine.isCaptureOpen, "capture is closed while starting")
         TestSupport.expectEqual(machine.handle(.modelLoading(attempt: id), at: 0.01), [.step(.modelLoading, id)])
-        TestSupport.expectEqual(machine.handle(.audio(attempt: id, level: 0.3), at: 0.4), [.step(.firstAudio, id)])
-        TestSupport.expectEqual(machine.handle(.audio(attempt: id, level: 0.6), at: 0.5), [])
+        TestSupport.expectEqual(machine.handle(.audio(attempt: id), at: 0.4), [.step(.firstAudio, id)])
+        TestSupport.expectEqual(machine.handle(.audio(attempt: id), at: 0.5), [])
         TestSupport.expectEqual(machine.phase, .recording)
         TestSupport.expectEqual(machine.handle(.modelReady(attempt: id), at: 1.5), [.step(.modelReady, id)])
-        TestSupport.expectEqual(machine.handle(.audio(attempt: id, level: 0.4), at: 2), [])
+        TestSupport.expectEqual(machine.handle(.audio(attempt: id), at: 2), [])
         TestSupport.expectEqual(machine.handle(.stop(attempt: id), at: 3), [.seal(id), .step(.stopped, id)])
         TestSupport.expectEqual(machine.phase, .transcribing)
         TestSupport.expect(!machine.isCaptureOpen, "capture is open while transcribing")
@@ -104,14 +104,27 @@ enum KeyboardDictationMachineTests {
     private static func testPhasesShowAsTheHostsModes() {
         var (machine, id) = started()
         TestSupport.expectEqual(machine.mode(at: 0.5, wallNow: wall), .starting)
-        _ = machine.handle(.audio(attempt: id, level: 0.2), at: 1)
-        _ = machine.handle(.audio(attempt: id, level: 0.7), at: 2.5)
+        _ = machine.handle(.audio(attempt: id), at: 1)
+        TestSupport.expectEqual(machine.handle(.level(attempt: id, level: 0.2), at: 1.01), [])
+        _ = machine.handle(.audio(attempt: id), at: 2.5)
+        TestSupport.expectEqual(machine.mode(at: 2.5, wallNow: wall), .recording(level: 0.2, startedAt: wall - 1.5))
+        _ = machine.handle(.level(attempt: id, level: 0.7), at: 2.51)
         TestSupport.expectEqual(machine.mode(at: 4, wallNow: wall), .recording(level: 0.7, startedAt: wall - 3))
-        _ = machine.handle(.audio(attempt: id, level: 5), at: 4.1)
+        _ = machine.handle(.level(attempt: id, level: 5), at: 4.1)
         TestSupport.expectEqual(machine.mode(at: 4.1, wallNow: wall), .recording(level: 1, startedAt: wall - 3.1))
-        _ = machine.handle(.audio(attempt: id, level: .nan), at: 4.2)
+        _ = machine.handle(.level(attempt: id, level: .nan), at: 4.2)
         TestSupport.expectEqual(machine.mode(at: 4.2, wallNow: wall), .recording(level: 0, startedAt: wall - 3.2))
-        _ = machine.handle(.stop(attempt: id), at: 5)
+        // A level is not audio: it neither starts recording nor holds off the audio gap.
+        var (starting, startingID) = started()
+        TestSupport.expectEqual(starting.handle(.level(attempt: startingID, level: 0.5), at: 1), [])
+        TestSupport.expectEqual(starting.mode(at: 1, wallNow: wall), .starting)
+        _ = machine.handle(.stop(attempt: id), at: 4.3)
+        TestSupport.expectEqual(machine.handle(.level(attempt: id, level: 0.9), at: 4.4), [])
+        TestSupport.expectEqual(machine.mode(at: 4.4, wallNow: wall), .transcribing)
+        var (gap, gapID) = started(recording: true)
+        _ = gap.handle(.level(attempt: gapID, level: 0.5), at: 1 + KeyboardDictationTiming.audioGap - 0.5)
+        TestSupport.expectEqual(gap.handle(.tick, at: 1 + KeyboardDictationTiming.audioGap + 0.1),
+                                [.tearDown(gapID), .outcome(.captureLost, gapID)])
         TestSupport.expectEqual(machine.mode(at: 5, wallNow: wall), .transcribing)
         TestSupport.expectEqual(Machine().mode(at: 0, wallNow: wall), nil)
     }
@@ -133,7 +146,7 @@ enum KeyboardDictationMachineTests {
         var (machine, id) = transcribing()
         // Mic taps in transcribing do nothing; audio after the seal is not kept.
         TestSupport.expectEqual(machine.handle(.stop(attempt: id), at: 4), [])
-        TestSupport.expectEqual(machine.handle(.audio(attempt: id, level: 1), at: 4.1), [])
+        TestSupport.expectEqual(machine.handle(.audio(attempt: id), at: 4.1), [])
         TestSupport.expectEqual(machine.handle(.captureFailed(attempt: id), at: 4.2), [])
         TestSupport.expectEqual(machine.phase, .transcribing)
     }
@@ -198,7 +211,7 @@ enum KeyboardDictationMachineTests {
         // Recording, it no longer counts.
         var (recording, _) = started(recording: true)
         for second in stride(from: 2.0, through: 8, by: 1) {
-            _ = recording.handle(.audio(attempt: recording.runningAttemptID!, level: 0.2), at: second)
+            _ = recording.handle(.audio(attempt: recording.runningAttemptID!), at: second)
             TestSupport.expectEqual(recording.handle(.tick, at: second + 0.5), [])
         }
         TestSupport.expectEqual(recording.phase, .recording)
@@ -253,7 +266,7 @@ enum KeyboardDictationMachineTests {
         var (recovered, recoveredID) = started()
         TestSupport.expectEqual(recovered.handle(.captureFailed(attempt: recoveredID, mayRetry: true), at: 1),
                                 [.reopenCapture(recoveredID)])
-        TestSupport.expectEqual(recovered.handle(.audio(attempt: recoveredID, level: 0.4), at: 1.5),
+        TestSupport.expectEqual(recovered.handle(.audio(attempt: recoveredID), at: 1.5),
                                 [.step(.firstAudio, recoveredID)])
         TestSupport.expectEqual(recovered.phase, .recording)
         // Recording never retries even when mayRetry is true.
@@ -263,7 +276,7 @@ enum KeyboardDictationMachineTests {
 
     private static func testAnAudioGapLosesCaptureOnlyWhileItIsOpen() {
         var (machine, id) = started(recording: true)
-        _ = machine.handle(.audio(attempt: id, level: 0.2), at: 2)
+        _ = machine.handle(.audio(attempt: id), at: 2)
         TestSupport.expectEqual(machine.handle(.tick, at: 2 + KeyboardDictationTiming.audioGap - 0.01), [])
         TestSupport.expectEqual(machine.handle(.tick, at: 2 + KeyboardDictationTiming.audioGap),
                                 [.tearDown(id), .outcome(.captureLost, id)])
@@ -278,10 +291,10 @@ enum KeyboardDictationMachineTests {
         var second = 1.0
         while second < 1 + DictationProtocol.maxDictationDuration - 1 {
             second += 1
-            _ = machine.handle(.audio(attempt: id, level: 0.2), at: second)
+            _ = machine.handle(.audio(attempt: id), at: second)
             TestSupport.expectEqual(machine.handle(.tick, at: second + 0.5), [])
         }
-        _ = machine.handle(.audio(attempt: id, level: 0.2), at: 1 + DictationProtocol.maxDictationDuration - 0.1)
+        _ = machine.handle(.audio(attempt: id), at: 1 + DictationProtocol.maxDictationDuration - 0.1)
         TestSupport.expectEqual(machine.handle(.tick, at: 1 + DictationProtocol.maxDictationDuration),
                                 [.seal(id), .step(.stopped, id)])
         TestSupport.expectEqual(machine.phase, .transcribing)
@@ -323,7 +336,7 @@ enum KeyboardDictationMachineTests {
             var (machine, old) = transcribing()
             _ = machine.handle(makeEnd(old), at: 4)
             let late: [KeyboardDictationMachine.Event] = [
-                .audio(attempt: old, level: 1), .captureFailed(attempt: old), .modelLoading(attempt: old),
+                .audio(attempt: old), .level(attempt: old, level: 1), .captureFailed(attempt: old), .modelLoading(attempt: old),
                 .modelReady(attempt: old), .modelFailed(attempt: old), .firstChunkDecoded(attempt: old),
                 .transcribed(attempt: old, result: result(old)), .transcriptionFailed(attempt: old), .stop(attempt: old),
                 .cancel(attempt: old),
@@ -350,7 +363,8 @@ enum KeyboardDictationMachineTests {
         var machine = Machine()
         let id = UUID()
         for event in [KeyboardDictationMachine.Event.modelLoading(attempt: id), .modelReady(attempt: id),
-                      .firstChunkDecoded(attempt: id), .audio(attempt: id, level: 1), .stop(attempt: id)] {
+                      .firstChunkDecoded(attempt: id), .audio(attempt: id), .level(attempt: id, level: 1),
+                      .stop(attempt: id)] {
             TestSupport.expectEqual(machine.handle(event, at: 0), [])
         }
     }
@@ -439,7 +453,7 @@ enum KeyboardDictationMachineTests {
         _ = machine.handle(.transcribed(attempt: first, result: result(first)), at: 4)
         let second = UUID()
         _ = machine.handle(.tap(attempt: second, documentID: nil), at: 5)
-        _ = machine.handle(.audio(attempt: second, level: 0.3), at: 5.5)
+        _ = machine.handle(.audio(attempt: second), at: 5.5)
         _ = machine.handle(.stop(attempt: second), at: 6)
         TestSupport.expectEqual(machine.handle(.transcribed(attempt: second, result: result(second)), at: 7),
                                 [.step(.transcribed, second), .outcome(.text, second), .step(.offered, second)])
@@ -454,7 +468,7 @@ enum KeyboardDictationMachineTests {
         _ = bound.handle(.transcribed(attempt: a, result: result(a)), at: 4)
         let b = UUID()
         _ = bound.handle(.tap(attempt: b, documentID: Fixture.documentA), at: 5)
-        _ = bound.handle(.audio(attempt: b, level: 0.3), at: 5.5)
+        _ = bound.handle(.audio(attempt: b), at: 5.5)
         _ = bound.handle(.stop(attempt: b), at: 6)
         _ = bound.handle(.transcribed(attempt: b, result: result(b)), at: 7)
         TestSupport.expectEqual(bound.boundText(at: 8), result(a))
@@ -484,12 +498,12 @@ enum KeyboardDictationMachineTests {
     private static func testCallbacksAfterADeadlineFindItEnded() {
         // First audio after the startup timeout.
         var (starting, startingID) = started()
-        TestSupport.expectEqual(starting.handle(.audio(attempt: startingID, level: 0.5), at: KeyboardDictationTiming.startupTimeout + 0.1),
+        TestSupport.expectEqual(starting.handle(.audio(attempt: startingID), at: KeyboardDictationTiming.startupTimeout + 0.1),
                                 [.tearDown(startingID), .outcome(.startupTimeout, startingID), .handToHost(documentID: Fixture.documentA)])
         TestSupport.expectEqual(starting.phase, .idle)
         // A chunk after the audio gap.
         var (recording, recordingID) = started(recording: true)
-        TestSupport.expectEqual(recording.handle(.audio(attempt: recordingID, level: 0.5), at: 1 + KeyboardDictationTiming.audioGap + 0.1),
+        TestSupport.expectEqual(recording.handle(.audio(attempt: recordingID), at: 1 + KeyboardDictationTiming.audioGap + 0.1),
                                 [.tearDown(recordingID), .outcome(.captureLost, recordingID)])
         // A text after the finish timeout.
         var (late, lateID) = transcribing()
@@ -501,7 +515,7 @@ enum KeyboardDictationMachineTests {
         var second = 1.0
         while second < DictationProtocol.maxDictationDuration {
             second += 1
-            _ = long.handle(.audio(attempt: longID, level: 0.2), at: second)
+            _ = long.handle(.audio(attempt: longID), at: second)
         }
         TestSupport.expectEqual(long.handle(.stop(attempt: longID), at: 1 + DictationProtocol.maxDictationDuration + 0.5),
                                 [.seal(longID), .step(.stopped, longID)])
@@ -510,7 +524,7 @@ enum KeyboardDictationMachineTests {
     private static func testDeadlinesFollowThePhase() {
         var (machine, id) = started()
         TestSupport.expectEqual(machine.nextDeadline, KeyboardDictationTiming.startupTimeout)
-        _ = machine.handle(.audio(attempt: id, level: 0.2), at: 1)
+        _ = machine.handle(.audio(attempt: id), at: 1)
         TestSupport.expectEqual(machine.nextDeadline, 1 + KeyboardDictationTiming.audioGap)
         _ = machine.handle(.stop(attempt: id), at: 2)
         TestSupport.expectEqual(machine.nextDeadline, 2 + KeyboardDictationTiming.finishTimeout)
@@ -545,15 +559,15 @@ enum KeyboardDictationMachineTests {
         var second = 1.0
         while second < DictationProtocol.maxDictationDuration - 0.1 {
             second += 1
-            _ = machine.handle(.audio(attempt: id, level: 0.2), at: second)
+            _ = machine.handle(.audio(attempt: id), at: second)
         }
-        _ = machine.handle(.audio(attempt: id, level: 0.2), at: DictationProtocol.maxDictationDuration + 0.9)
+        _ = machine.handle(.audio(attempt: id), at: DictationProtocol.maxDictationDuration + 0.9)
         // Limit at 301, gap at 302.9: both past at 303.
         TestSupport.expectEqual(machine.handle(.tick, at: DictationProtocol.maxDictationDuration + 3),
                                 [.seal(id), .step(.stopped, id)])
         // The gap first: audio stopped at 2.5 (gap at 4.5), limit at 301, a callback at 302.
         var (lost, lostID) = started(recording: true)
-        _ = lost.handle(.audio(attempt: lostID, level: 0.2), at: 2.5)
+        _ = lost.handle(.audio(attempt: lostID), at: 2.5)
         TestSupport.expectEqual(lost.handle(.tick, at: DictationProtocol.maxDictationDuration + 2),
                                 [.tearDown(lostID), .outcome(.captureLost, lostID)])
     }

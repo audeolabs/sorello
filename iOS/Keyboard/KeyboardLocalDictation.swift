@@ -59,9 +59,6 @@ final class KeyboardLocalDictation {
     private(set) var standbyUnavailable = false
     private var pipeline: KeyboardAudioPipeline?
     private var transcription: KeyboardTranscription?
-    private var meter: LevelMeter?
-    /// The attempt's input levels, for the record (accepted chunks only, until the seal).
-    private var inputLevels = KeyboardInputLevels()
     private var timer: Timer?
     /// The last attempt's record, as this keyboard last wrote it, with its monotonic tap and stop.
     private var record: KeyboardDictationRecord?
@@ -291,11 +288,9 @@ final class KeyboardLocalDictation {
             reopenCapture(id)
         case .loadModel(let id):
             loadModel(id)
-        case .seal(let id):
+        case .seal:
             if !giveCaptureBack() { closeCapture() }
-            pipeline?.seal { [weak self] seconds, rate in
-                Task { @MainActor in self?.sealed(id, seconds: seconds, rate: rate) }
-            }
+            pipeline?.seal()
         case .tearDown:
             tearDown()
         case .handToHost(let documentID):
@@ -315,10 +310,11 @@ final class KeyboardLocalDictation {
     }
 
     private func openCapture(_ id: UUID) {
-        let pipeline = KeyboardAudioPipeline()
+        // Its reports come on the main queue, in order.
+        let pipeline = KeyboardAudioPipeline { [weak self] report in
+            MainActor.assumeIsolated { self?.piped(report, for: id) }
+        }
         self.pipeline = pipeline
-        meter = nil
-        inputLevels = KeyboardInputLevels()
         let handlers = attemptHandlers(id)
         // The held microphone chose the iPhone's as the built-in page would: the tap's dictation takes it and records
         // from now on (from when its page has loaded).
@@ -401,30 +397,52 @@ final class KeyboardLocalDictation {
         transcription.start()
     }
 
+    /// A message from the page, on the main thread, where the machine takes it at once; a chunk's samples are decoded,
+    /// metered and converted off it, by the pipeline (`piped`).
     private func received(_ message: CaptureMessageReader.Message, for id: UUID) {
         guard machine.runningAttemptID == id, machine.isCaptureOpen else { return }
         switch message {
-        case let .audio(samples, rate, input):
-            var meter = self.meter ?? LevelMeter.keyboardCapture(sampleRate: rate)
-            meter.update(with: samples)
+        case let .audio(chunk):
             // The machine judges the clock first: a chunk after the maximum duration or the audio gap finds capture
             // closed and is not kept.
-            handle(.audio(attempt: id, level: meter.level))
+            handle(.audio(attempt: id))
             guard machine.runningAttemptID == id, machine.isCaptureOpen else { return }
-            guard let pipeline, pipeline.accept(samples, rate: rate, converted: { [weak self] in
-                Task { @MainActor in self?.converted(id) }
-            }) else { handle(.captureFailed(attempt: id)); return }
-            self.meter = meter
-            if let input { record?.captureInput = input }
-            inputLevels.add(samples, rate: rate)
-            hooks.level(meter.level)
+            guard let pipeline, pipeline.accept(chunk) else { handle(.captureFailed(attempt: id)); return }
         case .failed, .ended, .malformed:
-            if hooks.hostOwnsMicrophone() {
-                handle(.hostOwnsMicrophone)
-                return
-            }
-            handle(.captureFailed(attempt: id, mayRetry: captureTookPrewarmed))
+            captureEnded(for: id)
         }
+    }
+
+    /// What the pipeline reports, in the order its chunks were accepted, on the main thread.
+    private func piped(_ report: KeyboardAudioPipeline.Report, for id: UUID) {
+        switch report {
+        case let .heard(level, input):
+            // The chunk was kept, even if Stop came since: the microphone it named counts.
+            if let input, machine.runningAttemptID == id, record?.attemptID == id { record?.captureInput = input }
+            if machine.runningAttemptID == id, machine.isCaptureOpen {
+                handle(.level(attempt: id, level: level))
+                if machine.runningAttemptID == id, machine.isCaptureOpen { hooks.level(level) }
+            }
+            converted(id)
+        case .malformed:
+            guard machine.runningAttemptID == id, machine.isCaptureOpen else { return }
+            captureEnded(for: id)
+        case let .sealed(seconds, rate, loudestDBFS, typicalDBFS):
+            guard machine.runningAttemptID == id, record?.attemptID == id else { return }
+            record?.audioSeconds = seconds
+            record?.captureSampleRate = rate
+            record?.inputLoudestDBFS = loudestDBFS
+            record?.inputTypicalDBFS = typicalDBFS
+        }
+    }
+
+    /// The page could not capture, a track ended, or a message or chunk was malformed.
+    private func captureEnded(for id: UUID) {
+        if hooks.hostOwnsMicrophone() {
+            handle(.hostOwnsMicrophone)
+            return
+        }
+        handle(.captureFailed(attempt: id, mayRetry: captureTookPrewarmed))
     }
 
     /// A chunk was converted: the memory then, written at most once a second when it changed.
@@ -432,14 +450,6 @@ final class KeyboardLocalDictation {
         guard machine.runningAttemptID == id, record?.attemptID == id else { return }
         if record?.note(KeyboardMemory.sample()) == true { schedule.figuresChanged() }
         writeIfDue()
-    }
-
-    private func sealed(_ id: UUID, seconds: Double, rate: Double?) {
-        guard machine.runningAttemptID == id, record?.attemptID == id else { return }
-        record?.audioSeconds = seconds
-        record?.captureSampleRate = rate
-        record?.inputLoudestDBFS = inputLevels.loudestDBFS
-        record?.inputTypicalDBFS = inputLevels.typicalDBFS
     }
 
     private func reported(_ report: KeyboardTranscription.Report, for id: UUID) {
@@ -477,7 +487,6 @@ final class KeyboardLocalDictation {
         pipeline = nil
         if let transcription { speech.attemptEnding(after: transcription.cancel()) }
         transcription = nil
-        meter = nil
     }
 
     private func closeCapture() {
