@@ -96,6 +96,7 @@ struct SorelloIOSTests {
             ("NeverCorrect", NeverCorrectTests.tests),
             ("ModelLoadSlot", ModelLoadSlotTests.tests),
             ("BundleModelLoader", BundleModelLoaderTests.tests),
+            ("TypingModelMemoryPolicy", TypingModelMemoryPolicyTests.tests),
             ("HostSessionLock", HostSessionLockTests.tests),
             ("HostSessionLockLatch", HostSessionLockLatchTests.tests),
             ("HostSessionNote", HostSessionNoteTests.tests),

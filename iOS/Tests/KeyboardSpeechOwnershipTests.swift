@@ -159,7 +159,9 @@ enum KeyboardSpeechOwnershipTests {
         let attemptTaskGate = Gate()
 
         // Controller A gets E1 and prepares it.
+        TestSupport.expect(!coordinator.isAttemptRunning, "coordinator reported running before attempt")
         coordinator.beginAttempt(owner: a)
+        TestSupport.expect(coordinator.isAttemptRunning, "coordinator did not report running attempt")
         var gotA: FakeEngine?
         Task { @MainActor in gotA = await coordinator.engineWhenFree(for: a) }
         TestSupport.expect(TestSupport.waitUntil(timeout: 2) { gotA != nil }, "A never got E1")
@@ -172,6 +174,7 @@ enum KeyboardSpeechOwnershipTests {
         // Controller A hides mid-work: attemptEnding waits on attemptTaskGate then e1.drainGate, then relinquish releases E1.
         let ending = Task { @MainActor in await attemptTaskGate.wait() }
         coordinator.attemptEnding(after: ending, owner: a)
+        TestSupport.expect(!coordinator.isAttemptRunning, "coordinator still reported running after attemptEnding")
         coordinator.relinquish(owner: a)
         // Duplicate hide from A (viewDidDisappear) must be a no-op.
         coordinator.relinquish(owner: a)

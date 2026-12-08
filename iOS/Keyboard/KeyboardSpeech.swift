@@ -14,6 +14,11 @@ import SpeechEngine
 final class KeyboardSpeech {
     private static var sharedByPath: [String: KeyboardSpeech] = [:]
 
+    /// Whether any shared `KeyboardSpeech` in this extension process currently has a running dictation attempt.
+    static var hasRunningAttempt: Bool {
+        sharedByPath.values.contains { $0.isAttemptRunning }
+    }
+
     /// The process-wide `KeyboardSpeech` for `modelDirectory` (canonicalized by path so equivalent URLs with or
     /// without trailing slashes share one engine).
     static func shared(for modelDirectory: URL) -> KeyboardSpeech {
@@ -43,6 +48,9 @@ final class KeyboardSpeech {
 
     /// An engine is loaded and prepared, and not on its way out: an attempt now starts warm.
     var isWarm: Bool { coordinator.isWarm }
+
+    /// Whether any controller currently has an active dictation attempt on this speech instance.
+    var isAttemptRunning: Bool { coordinator.isAttemptRunning }
 
     /// `owner` started a dictation attempt.
     func beginAttempt(owner: UUID) {

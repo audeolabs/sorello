@@ -4065,14 +4065,18 @@ each section decoded on its own (`SwipeBundle`), so an invalid section turns
 off only its own feature; swipe typing, soft key edges and autocorrect each
 load through their own process-wide `BundleModelLoader`, in parallel, and
 cached models are reused across `KeyboardViewController` instances without
-reloading or duplicating their memory. On `didReceiveMemoryWarning()`, all
-three loaders evict their cached models across every controller (an in-flight
-load is not installed when it finishes unless the same source is requested
-again before then, in which case that single load is kept rather than
-starting a second one), even while an in-keyboard dictation runs; plain
-nearest-key typing keeps working (an active swipe in progress at the moment
-of eviction ends without inserting a word), and each model reloads off the
-main thread when the keyboard next appears (`viewWillAppear`).
+reloading or duplicating their memory. On `didReceiveMemoryWarning()`,
+`TypingModelMemoryPolicy` (KeyboardCore; pure, tested) decides how typing
+models respond: when no keyboard controller is visible, or while an
+in-keyboard dictation is running, all three loaders evict their cached models
+across every controller (an in-flight load is not installed when it finishes
+unless the same source is requested again before then, in which case that
+single load is kept rather than starting a second one), and each model reloads
+off the main thread when the keyboard next appears (`viewWillAppear`); when a
+controller is visible and no dictation is running (active typing), only
+transient context caches (`Autocorrector.forgetContext()`, `TapPrior.clear()`)
+are cleared so swipe, soft key edges and autocorrect never silently turn off
+mid-sentence on a system-wide memory warning.
 
 **Checking the bundle's files** (`LFBinaryFile.Validation`). A file read in
 place (the swipe lexicon, the autocorrect lexicon and its word model) is
@@ -4991,7 +4995,8 @@ at most one load at a time per process, like the soft key edges model
 (`ModelLoadSlot` and the shared `BundleModelLoader`,
 [Soft key edges](#soft-key-edges)). The loaded typing models stay cached in
 the extension process across controller lifetimes until their setting turns
-off or `didReceiveMemoryWarning()` evicts them (reloading on the next
+off or `didReceiveMemoryWarning()` evicts them while hidden or during an
+in-keyboard dictation (`TypingModelMemoryPolicy`, reloading on the next
 `viewWillAppear`). The shared corrector's context caches (`forgetContext()`)
 are dropped whenever a keyboard appears, hides, receives a memory warning, or
 deallocates.

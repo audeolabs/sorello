@@ -80,6 +80,9 @@ final class KeyboardInput: KeyAreaViewDelegate {
     private static let sharedSwipeEngineLoad = BundleModelLoader<SwipeEngine>()
     private static let sharedSoftKeysLoad = BundleModelLoader<LoadedSoftKeyEdges>()
     private static let sharedAutocorrectLoad = BundleModelLoader<LoadedAutocorrect>()
+    /// Tracks visible keyboard controllers process-wide so `didReceiveMemoryWarning()` only evicts shared typing
+    /// models when no controller is visible or while an in-keyboard dictation is running (`TypingModelMemoryPolicy`).
+    private static var memoryPolicy = TypingModelMemoryPolicy()
     /// Identifies this controller to the shared model loaders (never reused across deallocations).
     private let modelOwner = UUID()
     /// The swipe engine, once loaded (`loadSwipeEngine`); nil keeps swipe typing off.
@@ -123,6 +126,7 @@ final class KeyboardInput: KeyAreaViewDelegate {
         let loaded = autocorrect.map { LoadedAutocorrect(params: $0.params, corrector: $0.corrector) }
         Task { @MainActor in
             loaded?.corrector.forgetContext()
+            Self.memoryPolicy.didHide(owner)
             Self.sharedSwipeEngineLoad.unregister(owner)
             Self.sharedSoftKeysLoad.unregister(owner)
             Self.sharedAutocorrectLoad.unregister(owner)
@@ -168,6 +172,7 @@ final class KeyboardInput: KeyAreaViewDelegate {
     /// ARCHITECTURE.md, "Word autocorrect", Owned words). Drops any prior app's cached autocorrect context before
     /// the new session types.
     func reset() {
+        Self.memoryPolicy.didAppear(modelOwner)
         editor.reset(numeric: isNumericField)
         stopUndoTimers()
         autocorrect?.corrector.forgetContext()
@@ -193,14 +198,17 @@ final class KeyboardInput: KeyAreaViewDelegate {
         updateCorrectionTimer()
         tapPrior?.clear()
         autocorrect?.corrector.forgetContext()
+        Self.memoryPolicy.didHide(modelOwner)
     }
 
-    /// Memory pressure: evicts the shared swipe, soft-key-edge, and autocorrect models across all controllers and
-    /// clears this controller's references and caches, even while an in-keyboard dictation runs. Plain nearest-key
-    /// typing keeps working; models reload off the main thread when the keyboard next appears.
-    func memoryWarning() {
+    /// Memory pressure (`TypingModelMemoryPolicy`): always clears transient context caches; evicts the shared swipe,
+    /// soft-key-edge, and autocorrect models across all controllers only when no controller is visible or while an
+    /// in-keyboard dictation is running (`dictationRunning`). Active typing keeps its models loaded so swipe, soft key
+    /// edges, and autocorrect never silently drop mid-sentence on a system-wide memory warning.
+    func memoryWarning(dictationRunning: Bool) {
         autocorrect?.corrector.forgetContext()
         tapPrior?.clear()
+        guard Self.memoryPolicy.actionOnMemoryWarning(dictationRunning: dictationRunning) == .evictModels else { return }
         Self.sharedSwipeEngineLoad.evict()
         Self.sharedSoftKeysLoad.evict()
         Self.sharedAutocorrectLoad.evict()

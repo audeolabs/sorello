@@ -260,6 +260,9 @@ final class KeyboardDictationClient: ObservableObject {
         chipLocalAttempt = nil
     }
 
+    /// Whether this controller currently has an active in-keyboard dictation attempt.
+    var isLocalDictationRunning: Bool { local?.isRunning == true }
+
     /// A memory warning: releases any standby web view and held Bluetooth capture (suppressing both until the next
     /// appearance, even before `local` is lazily created), counts the warning if a dictation runs, and releases the
     /// shared speech engine when no controller is running a dictation.

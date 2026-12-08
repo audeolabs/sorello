@@ -241,9 +241,12 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
-        input.memoryWarning()
         #if SORELLO_KEYBOARD_DICTATION
+        let dictationRunning = client.isLocalDictationRunning || KeyboardSpeech.hasRunningAttempt
+        input.memoryWarning(dictationRunning: dictationRunning)
         client.memoryWarning()
+        #else
+        input.memoryWarning(dictationRunning: false)
         #endif
     }
 
