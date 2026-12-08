@@ -285,7 +285,7 @@ struct CoreTests {
         ])
         let math = NativeMath(weights)
 
-        // Independent reference dot product via vDSP_dotpr (avoids 10+ s debug loops while testing BLAS/table0/w1cat/vForce).
+        // Independent reference dot product via vDSP_dotpr (avoids 10+ s debug loops while testing mapped BLAS/vForce).
         func dot(_ a: UnsafePointer<Float>, _ b: UnsafePointer<Float>, _ n: Int) -> Float {
             var result: Float = 0
             vDSP_dotpr(a, 1, b, 1, &result, vDSP_Length(n))
@@ -404,6 +404,118 @@ struct CoreTests {
             let expectedDur = (0..<5).max(by: { logitsRef[1025 + $0] < logitsRef[1025 + $1] }) ?? 0
             #expect(decision.0 == expectedTok && decision.1 == expectedDur)
         }
+
+        // Write the same tensors to disk and verify:
+        // 1. Owned-bytes NativeWeights(directory:) stays immune to later file mutation/truncation on disk.
+        // 2. A read-only `.alwaysMapped` file keeps its backing pointer zero-copy through NativeBlob -> NativeWeights.
+        // 3. A misaligned preloaded Data slice is copied into 4-byte-aligned storage and produces bit-identical math.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("MappedWeights-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let namedTensors: [(String, [Int], [Float])] = [
+            ("decoder.prediction.embed.weight", [v, h], embed),
+            ("decoder.prediction.dec_rnn.lstm.weight_ih_l0", [g, h], wih0),
+            ("decoder.prediction.dec_rnn.lstm.weight_hh_l0", [g, h], whh0),
+            ("decoder.prediction.dec_rnn.lstm.bias_ih_l0", [g], bih0),
+            ("decoder.prediction.dec_rnn.lstm.bias_hh_l0", [g], bhh0),
+            ("decoder.prediction.dec_rnn.lstm.weight_ih_l1", [g, h], wih1),
+            ("decoder.prediction.dec_rnn.lstm.weight_hh_l1", [g, h], whh1),
+            ("decoder.prediction.dec_rnn.lstm.bias_ih_l1", [g], bih1),
+            ("decoder.prediction.dec_rnn.lstm.bias_hh_l1", [g], bhh1),
+            ("joint.enc.weight", [h, d], encW),
+            ("joint.enc.bias", [h], encB),
+            ("joint.pred.weight", [h, h], predW),
+            ("joint.pred.bias", [h], predB),
+            ("joint.joint_net.2.weight", [o, h], outW),
+            ("joint.joint_net.2.bias", [o], outB),
+        ]
+        var blobData = Data()
+        var manifestTensors: [[String: Any]] = []
+        for (name, shape, values) in namedTensors {
+            let offset = blobData.count
+            let bytes = values.count * MemoryLayout<Float>.size
+            values.withUnsafeBytes { blobData.append(contentsOf: $0) }
+            manifestTensors.append(["name": name, "shape": shape, "offset": offset, "bytes": bytes])
+        }
+        let blobSHA = SpeechCore.sha256(blobData)
+        let blobURL = directory.appendingPathComponent("decoder_joint.f32bin")
+        try blobData.write(to: blobURL)
+        let manifestData = try JSONSerialization.data(withJSONObject: [
+            "file": "decoder_joint.f32bin", "sha256": blobSHA, "tensors": manifestTensors,
+        ])
+        try manifestData.write(to: directory.appendingPathComponent("decoder_joint.json"))
+
+        // Owned load from disk (separate copy in another file so we can truncate it while verifying mapped zero-copy).
+        let ownedDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("OwnedWeights-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: ownedDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: ownedDirectory) }
+        let ownedBlobURL = ownedDirectory.appendingPathComponent("decoder_joint.f32bin")
+        try blobData.write(to: ownedBlobURL)
+        try manifestData.write(to: ownedDirectory.appendingPathComponent("decoder_joint.json"))
+        let ownedMath = NativeMath(try NativeWeights(directory: ownedDirectory))
+        // Truncate and overwrite the on-disk file after loading: owned weights must remain valid and unchanged.
+        try Data().write(to: ownedBlobURL)
+
+        let mappedInput = try Data(contentsOf: blobURL, options: .alwaysMapped)
+        let mappedBlob = try NativeBlob(json: manifestData, preloadedBlob: mappedInput,
+                                        preloadedFile: "decoder_joint.f32bin", manifestSHA256: blobSHA,
+                                        directory: directory)
+        let mappedBase = mappedBlob.data.withUnsafeBytes(\.baseAddress)
+        let inputBase = mappedInput.withUnsafeBytes(\.baseAddress)
+        #expect(mappedBase != nil && mappedBase == inputBase, "Mapped blob must stay zero-copy")
+        let mappedMath = NativeMath(try NativeWeights(blob: mappedBlob))
+
+        let misalignedSlice = (Data([0x5A]) + blobData).dropFirst()
+        let misalignedBlob = try NativeBlob(json: manifestData, preloadedBlob: misalignedSlice,
+                                            preloadedFile: "decoder_joint.f32bin", manifestSHA256: blobSHA,
+                                            directory: directory)
+        let alignedBase = misalignedBlob.data.withUnsafeBytes(\.baseAddress)
+        let sliceBase = misalignedSlice.withUnsafeBytes(\.baseAddress)
+        #expect(alignedBase != nil && Int(bitPattern: alignedBase!) % MemoryLayout<Float>.alignment == 0,
+                "Misaligned slice must be re-aligned for Float access")
+        #expect(alignedBase != sliceBase, "Misaligned slice must be copied into aligned storage")
+        let misalignedMath = NativeMath(try NativeWeights(blob: misalignedBlob))
+
+        for (label, candidate) in [("owned-after-truncate", ownedMath), ("mapped", mappedMath), ("misaligned", misalignedMath)] {
+            let proj = FloatBuffer(count: framesCount * h)
+            candidate.project(try EncoderFrames(chanFirst, validLength: framesCount), length: framesCount, into: proj.pointer)
+            for i in 0..<(framesCount * h) {
+                #expect(proj.pointer[i].bitPattern == projCF.pointer[i].bitPattern, "\(label) project mismatch at \(i)")
+            }
+            var hCand = [Float](repeating: 0, count: 2 * h), cCand = hCand
+            var gCand = [Float](repeating: 0, count: h), zCand = gCand
+            let logitsCand = FloatBuffer(count: o)
+            var hBase = [Float](repeating: 0, count: 2 * h), cBase = hBase
+            var gBase = [Float](repeating: 0, count: h), zBase = gBase
+            let logitsBase = FloatBuffer(count: o)
+            for (step, token) in [1024, 7, 42].enumerated() {
+                math.predict(token, h: &hBase, c: &cBase, g: &gBase)
+                candidate.predict(token, h: &hCand, c: &cCand, g: &gCand)
+                #expect(zip(gBase, gCand).allSatisfy { $0.bitPattern == $1.bitPattern }, "\(label) predict mismatch at step \(step)")
+                let dBase = math.joint(f: projCF.pointer + step * h, g: &gBase, z: &zBase, logits: logitsBase.pointer)
+                let dCand = candidate.joint(f: proj.pointer + step * h, g: &gCand, z: &zCand, logits: logitsCand.pointer)
+                #expect(dBase == dCand, "\(label) joint decision mismatch at step \(step)")
+                for r in 0..<o {
+                    #expect(logitsBase.pointer[r].bitPattern == logitsCand.pointer[r].bitPattern,
+                            "\(label) logits mismatch at step \(step), row \(r)")
+                }
+            }
+        }
+
+        // A non-zero blank embedding row in a preloaded blob must be rejected.
+        var badEmbed = blobData
+        var nonZero: Float = 0.25
+        withUnsafeBytes(of: &nonZero) { raw in
+            badEmbed.replaceSubrange(((v - 1) * h * 4)..<((v - 1) * h * 4 + 4), with: raw)
+        }
+        let badSHA = SpeechCore.sha256(badEmbed)
+        let badManifest = try JSONSerialization.data(withJSONObject: [
+            "file": "decoder_joint.f32bin", "sha256": badSHA, "tensors": manifestTensors,
+        ])
+        let badBlob = try NativeBlob(json: badManifest, preloadedBlob: badEmbed,
+                                     preloadedFile: "decoder_joint.f32bin", manifestSHA256: badSHA,
+                                     directory: directory)
+        #expect(throws: TranscriptionError.invalidModelFile) { try NativeWeights(blob: badBlob) }
     }
 
     /// Model verification hashes files in bounded reads; the digest must match hashing the whole file at once.
@@ -449,7 +561,8 @@ struct CoreTests {
                            manifestSHA256: String(repeating: "0", count: 64), directory: directory)
         }
         for bad in [{ try manifest(offset: -4) }, { try manifest(offset: 2) }, { try manifest(shape: [Int.max, Int.max]) },
-                    { try manifest(file: "../synthetic.f32bin") }, { try manifest(sha: String(repeating: "0", count: 64)) }] {
+                    { try manifest(file: ".") }, { try manifest(file: "../synthetic.f32bin") },
+                    { try manifest(sha: String(repeating: "0", count: 64)) }] {
             try bad()
             #expect(throws: TranscriptionError.invalidModelFile) { try NativeBlob(directory: directory, stem: "synthetic") }
         }

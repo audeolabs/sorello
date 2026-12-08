@@ -112,7 +112,7 @@ struct ModelVerificationTests {
         try expect(.modelMissing, "A listed file that is not there") {
             try bundle.removeFile(InventedBundle.encoderFile)
         }
-        for name in ["frontend.f32bin", InventedBundle.encoderFile] {
+        for name in ["frontend.f32bin", "decoder_joint.f32bin", InventedBundle.encoderFile] {
             try expect(.modelCorrupt, "A listed file that is a link: \(name)") {
                 let target = bundle.directory.appendingPathComponent("elsewhere")
                 try FileManager.default.moveItem(at: bundle.url(name), to: target)
@@ -143,8 +143,52 @@ struct ModelVerificationTests {
         try expect(.modelCorrupt, "A truncated blob") {
             try bundle.write("decoder_joint.f32bin", Data(count: 1024))
         }
+        try expect(.modelCorrupt, "An empty blob") {
+            try bundle.write("decoder_joint.f32bin", Data())
+        }
         try expect(.modelCorrupt, "A vocabulary of the wrong size") {
             try bundle.write("vocabulary.json", Data("{\"0\":\"<unk>\"}".utf8))
+        }
+        // A non-zero blank embedding row keeps the blob's size, so patch only those four bytes in place.
+        let blankOffset = UInt64((NativeWeights.vocabPlusBlank - 1) * NativeWeights.hidden * MemoryLayout<Float>.size)
+        var nonZero: Float = 1
+        let patch = withUnsafeBytes(of: &nonZero) { Data($0) }
+        let handle = try FileHandle(forUpdating: bundle.url("decoder_joint.f32bin"))
+        defer { try? handle.close() }
+        try handle.seek(toOffset: blankOffset)
+        try handle.write(contentsOf: patch)
+        try handle.synchronize()
+        #expect(throws: EngineFailure.modelCorrupt, "A non-zero blank embedding row") { try load() }
+        try handle.seek(toOffset: blankOffset)
+        try handle.write(contentsOf: Data(count: 4))
+        try handle.synchronize()
+        try load()
+    }
+
+    /// Under `.everyFile`, native blobs are read into owned bytes and hashed, so a retained model survives later
+    /// in-place truncation of the file while a subsequent load rejects tampered bytes. Under `.signedAppBundle`,
+    /// a symlinked blob is rejected.
+    @Test func everyFileOwnsAndHashesItsBlob() throws {
+        let bundle = try InventedBundle(hashes: .right)
+        defer { bundle.remove() }
+        let outside = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let target = outside.appendingPathComponent("decoder_joint.f32bin")
+        try FileManager.default.moveItem(at: bundle.url("decoder_joint.f32bin"), to: target)
+        try FileManager.default.createSymbolicLink(at: bundle.url("decoder_joint.f32bin"), withDestinationURL: target)
+
+        let loaded = try CoreMLSpeechModel(directory: bundle.directory, compute: .cpu, verification: .everyFile)
+        #expect(throws: EngineFailure.modelCorrupt) {
+            try CoreMLSpeechModel(directory: bundle.directory, compute: .cpu, verification: .signedAppBundle)
+        }
+        // Truncate the on-disk target while `loaded` is still alive: decoding through owned bytes must still work.
+        try Data().write(to: target)
+        let projection = Projection(buffer: FloatBuffer(count: NativeWeights.hidden), frames: 1,
+                                    bytes: NativeWeights.hidden * MemoryLayout<Float>.size)
+        _ = try loaded.decode(projection, offset: 0, bias: nil, check: {})
+        // A new load rejects the truncated/modified target.
+        #expect(throws: EngineFailure.modelCorrupt) {
+            try CoreMLSpeechModel(directory: bundle.directory, compute: .cpu, verification: .everyFile)
         }
     }
 

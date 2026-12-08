@@ -81,6 +81,10 @@ final class CoreMLSpeechModel: SpeechModel {
     /// The files every bundle must list, beside the encoder.
     static let requiredFiles = ["frontend.json", "frontend.f32bin", "decoder_joint.json", "decoder_joint.f32bin",
                                 "vocabulary.json"]
+    /// The decoder/joint blob is memory-mapped read-only only under `.signedAppBundle` (read-only, code-signed iOS app
+    /// bundle) so its pages stay clean and evictable; under `.everyFile`, owned bytes are read so the load-time hash
+    /// pins the weights and a later in-place write or truncation cannot alter or fault inference.
+    private static let mappedBundleFile = "decoder_joint.f32bin"
     /// Cap for holding native files in memory, so neither hashing them in one pass nor a trusted load ever buffers an
     /// oversized corrupt file.
     private static let maxPreloadedFileBytes: off_t = 64 << 20
@@ -125,7 +129,8 @@ final class CoreMLSpeechModel: SpeechModel {
             guard FileManager.default.fileExists(atPath: url.path) else { throw .modelMissing }
             switch verification {
             case .everyFile:
-                if preloadNames.contains(name), let fileData = Self.preload(url, following: true) {
+                if preloadNames.contains(name),
+                   let fileData = Self.preload(url, following: true, mapped: false) {
                     guard SpeechCore.sha256(fileData) == digest else { throw .modelCorrupt }
                     preloaded[name] = (fileData, digest)
                     continue
@@ -135,7 +140,9 @@ final class CoreMLSpeechModel: SpeechModel {
                 var info = stat()
                 guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { throw .modelCorrupt }
                 guard preloadNames.contains(name) else { continue }
-                guard let fileData = Self.preload(url, following: false) else { throw .modelCorrupt }
+                guard let fileData = Self.preload(url, following: false, mapped: name == Self.mappedBundleFile) else {
+                    throw .modelCorrupt
+                }
                 preloaded[name] = (fileData, digest)
             }
         }
@@ -183,12 +190,13 @@ final class CoreMLSpeechModel: SpeechModel {
     }
 
     /// The contents of the regular file at `url`, when it is no larger than `maxPreloadedFileBytes`; nil otherwise.
-    /// Without `following`, a symbolic link is not followed and gives nil.
-    private static func preload(_ url: URL, following: Bool) -> Data? {
+    /// When `mapped` is true, maps the file read-only so its pages stay clean and evictable. Without `following`, a
+    /// symbolic link is not followed and gives nil.
+    private static func preload(_ url: URL, following: Bool, mapped: Bool) -> Data? {
         var info = stat()
         guard (following ? stat(url.path, &info) : lstat(url.path, &info)) == 0, (info.st_mode & S_IFMT) == S_IFREG,
               info.st_size <= maxPreloadedFileBytes else { return nil }
-        return try? Data(contentsOf: url)
+        return try? Data(contentsOf: url, options: mapped ? .alwaysMapped : [])
     }
 
     /// Loads the 15 s encoder function where `compute` says and warms it with invented zero features. No audio or

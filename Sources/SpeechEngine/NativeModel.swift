@@ -28,8 +28,17 @@ final class FloatBuffer {
 }
 
 /// A float32 blob and its JSON manifest (tensors with shapes and byte offsets, and the blob's SHA-256).
+/// Keeps one validated backing `Data` (owned bytes when hashed from disk, or memory-mapped when the caller passed a
+/// read-only mapping for a signed app bundle) so large weight tables can be read in place without copying per tensor.
 struct NativeBlob {
-    let tensors: [String: (shape: [Int], values: [Float])]
+    struct Entry {
+        let shape: [Int]
+        let offset: Int
+        let count: Int
+    }
+
+    let data: Data
+    let entries: [String: Entry]
 
     init(directory: URL, stem: String) throws(TranscriptionError) {
         guard let json = try? Data(contentsOf: directory.appendingPathComponent("\(stem).json")) else {
@@ -44,10 +53,10 @@ struct NativeBlob {
         }
     }
 
-    /// Parses `json` using a blob already read when `manifest["file"]` matches `preloadedFile`, avoiding a second read
-    /// and hash during model load. `manifestSHA256` is the SHA-256 the model bundle's manifest gives for that blob,
-    /// which the blob's own manifest must give too; the caller has hashed the blob against it, or trusts it unhashed
-    /// (`ModelVerification.signedAppBundle`). Any other blob is read and hashed here.
+    /// Parses `json` using a blob already read or mapped when `manifest["file"]` matches `preloadedFile`, avoiding a
+    /// second read and hash during model load. `manifestSHA256` is the SHA-256 the model bundle's manifest gives for
+    /// that blob, which the blob's own manifest must give too; the caller has hashed the blob against it, or trusts it
+    /// unhashed (`ModelVerification.signedAppBundle`). Any other blob is read into owned bytes and hashed here.
     init(json: Data, preloadedBlob: Data, preloadedFile: String, manifestSHA256: String,
          directory: URL) throws(TranscriptionError) {
         try self.init(json: json) { file, sha throws(TranscriptionError) in
@@ -63,51 +72,75 @@ struct NativeBlob {
         }
     }
 
+    /// Directly from already-validated, 4-byte-aligned backing storage (used to share one storage path with
+    /// in-memory test tensors).
+    fileprivate init(alignedData: Data, entries: [String: Entry]) {
+        self.data = alignedData
+        self.entries = entries
+    }
+
     private init(json: Data,
                  loadBlob: (_ file: String, _ expectedSHA: String) throws(TranscriptionError) -> Data)
         throws(TranscriptionError) {
         guard let manifest = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
-              let file = manifest["file"] as? String, !file.isEmpty, !file.contains("/"), file != "..",
+              let file = manifest["file"] as? String, !file.isEmpty, !file.contains("/"), file != ".", file != "..",
               let sha = manifest["sha256"] as? String,
               let list = manifest["tensors"] as? [[String: Any]] else {
             throw .invalidModelFile
         }
-        let data = try loadBlob(file, sha)
-        var out: [String: (shape: [Int], values: [Float])] = [:]
+        let rawBlob = try loadBlob(file, sha)
+        var out: [String: Entry] = [:]
         out.reserveCapacity(list.count)
-        let parsed: Bool = data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return list.isEmpty }
-            for tensor in list {
-                guard let name = tensor["name"] as? String, let shape = tensor["shape"] as? [Int],
-                      !shape.isEmpty, shape.allSatisfy({ $0 > 0 }),
-                      let offset = tensor["offset"] as? Int, offset >= 0, offset % 4 == 0,
-                      let bytes = tensor["bytes"] as? Int, bytes > 0, bytes % 4 == 0,
-                      offset <= data.count, bytes <= data.count - offset else {
-                    return false
-                }
-                var count = 1
-                for dimension in shape {
-                    let product = count.multipliedReportingOverflow(by: dimension)
-                    guard !product.overflow else { return false }
-                    count = product.partialValue
-                }
-                guard count == bytes / 4, out[name] == nil else { return false }
-                let values = Array<Float>(unsafeUninitializedCapacity: count) { buffer, initializedCount in
-                    guard let destination = buffer.baseAddress else { preconditionFailure("Non-empty buffer has no base") }
-                    memcpy(destination, base.advanced(by: offset), bytes)
-                    initializedCount = count
-                }
-                out[name] = (shape, values)
+        for tensor in list {
+            guard let name = tensor["name"] as? String, let shape = tensor["shape"] as? [Int],
+                  !shape.isEmpty, shape.allSatisfy({ $0 > 0 }),
+                  let offset = tensor["offset"] as? Int, offset >= 0, offset % 4 == 0,
+                  let bytes = tensor["bytes"] as? Int, bytes > 0, bytes % 4 == 0,
+                  offset <= rawBlob.count, bytes <= rawBlob.count - offset else {
+                throw .invalidModelFile
             }
-            return true
+            var count = 1
+            for dimension in shape {
+                let product = count.multipliedReportingOverflow(by: dimension)
+                guard !product.overflow else { throw .invalidModelFile }
+                count = product.partialValue
+            }
+            guard count == bytes / 4, out[name] == nil else { throw .invalidModelFile }
+            out[name] = Entry(shape: shape, offset: offset, count: count)
         }
-        guard parsed else { throw .invalidModelFile }
-        tensors = out
+        data = out.isEmpty ? rawBlob : Self.alignFloat32(rawBlob)
+        entries = out
+    }
+
+    /// Returns `data` unchanged when empty or already single-region, out-of-line (> 14-byte inline `Data` threshold)
+    /// and 4-byte aligned (always true for memory-mapped files and large heap buffers); otherwise copies into a
+    /// 16-byte-aligned heap buffer so `Float` rebinds inside `withUnsafeBytes` are always aligned.
+    private static func alignFloat32(_ data: Data) -> Data {
+        guard !data.isEmpty else { return data }
+        let aligned = data.withUnsafeBytes { raw in
+            raw.baseAddress.map { Int(bitPattern: $0) % MemoryLayout<Float>.alignment == 0 } ?? false
+        }
+        if aligned && data.count > 16 && data.regions.count == 1 { return data }
+        let pointer = UnsafeMutableRawPointer.allocate(byteCount: data.count, alignment: 16)
+        data.copyBytes(to: UnsafeMutableRawBufferPointer(start: pointer, count: data.count))
+        return Data(bytesNoCopy: pointer, count: data.count, deallocator: .custom { raw, _ in raw.deallocate() })
+    }
+
+    func slice(_ name: String, _ shape: [Int]) throws(TranscriptionError) -> Entry {
+        guard let entry = entries[name], entry.shape == shape else { throw .invalidModelFile }
+        return entry
     }
 
     func tensor(_ name: String, _ shape: [Int]) throws(TranscriptionError) -> [Float] {
-        guard let tensor = tensors[name], tensor.shape == shape else { throw .invalidModelFile }
-        return tensor.values
+        let entry = try slice(name, shape)
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { preconditionFailure("Non-empty tensor blob has no base") }
+            return Array<Float>(unsafeUninitializedCapacity: entry.count) { buffer, initializedCount in
+                guard let destination = buffer.baseAddress else { preconditionFailure("Non-empty buffer has no base") }
+                memcpy(destination, base.advanced(by: entry.offset), entry.count * MemoryLayout<Float>.size)
+                initializedCount = entry.count
+            }
+        }
     }
 }
 
@@ -285,98 +318,174 @@ final class VDSPFrontEnd {
     }
 }
 
-/// The decoder and joint weights (`decoder_joint.json` and its blob), checked against their expected shapes.
-/// Init-only tensors (`embed`, `wih0`, `bias0`) are folded into `table0` at load and not retained afterwards, and
-/// `encW` is multiplied directly with `CblasTrans` so no transposed copy is kept (~11.8 MB steady-state RAM saved).
+/// The decoder and joint weights (`decoder_joint.json` and its backing blob), checked against their expected shapes.
+/// All large matrices stay in one contiguous `Data` (memory-mapped read-only for a signed app bundle, or owned bytes
+/// when verified from a writable store) rather than being copied per tensor or pre-expanded into `table0`/`w1cat`;
+/// only the two 10 KB summed LSTM biases (`bias0`, `bias1`) live beside it.
 final class NativeWeights {
     static let hidden = 640, dModel = 1024, outputs = 1030, vocabPlusBlank = 1025
-    /// Layer-0 input contribution per token: embed[token] W_ih0ᵀ + b_ih0 + b_hh0, [1025, 2560].
-    let table0: [Float]
-    let whh0, w1cat, bias1, encW, encB, predW, predB, outW, outB: [Float]
+    private static let gateCount = 4 * hidden
+    private static let decoderPrefix = "decoder.prediction."
+
+    private static let tensorLayout: [(name: String, shape: [Int])] = [
+        (decoderPrefix + "embed.weight", [vocabPlusBlank, hidden]),
+        (decoderPrefix + "dec_rnn.lstm.weight_ih_l0", [gateCount, hidden]),
+        (decoderPrefix + "dec_rnn.lstm.weight_hh_l0", [gateCount, hidden]),
+        (decoderPrefix + "dec_rnn.lstm.bias_ih_l0", [gateCount]),
+        (decoderPrefix + "dec_rnn.lstm.bias_hh_l0", [gateCount]),
+        (decoderPrefix + "dec_rnn.lstm.weight_ih_l1", [gateCount, hidden]),
+        (decoderPrefix + "dec_rnn.lstm.weight_hh_l1", [gateCount, hidden]),
+        (decoderPrefix + "dec_rnn.lstm.bias_ih_l1", [gateCount]),
+        (decoderPrefix + "dec_rnn.lstm.bias_hh_l1", [gateCount]),
+        ("joint.enc.weight", [hidden, dModel]),
+        ("joint.enc.bias", [hidden]),
+        ("joint.pred.weight", [hidden, hidden]),
+        ("joint.pred.bias", [hidden]),
+        ("joint.joint_net.2.weight", [outputs, hidden]),
+        ("joint.joint_net.2.bias", [outputs]),
+    ]
+
+    fileprivate struct Pointers {
+        let embed: UnsafePointer<Float>
+        let wih0: UnsafePointer<Float>
+        let whh0: UnsafePointer<Float>
+        let wih1: UnsafePointer<Float>
+        let whh1: UnsafePointer<Float>
+        let encW: UnsafePointer<Float>
+        let encB: UnsafePointer<Float>
+        let predW: UnsafePointer<Float>
+        let predB: UnsafePointer<Float>
+        let outW: UnsafePointer<Float>
+        let outB: UnsafePointer<Float>
+    }
+
+    private let data: Data
+    private let embed: NativeBlob.Entry
+    private let wih0: NativeBlob.Entry
+    private let whh0: NativeBlob.Entry
+    private let wih1: NativeBlob.Entry
+    private let whh1: NativeBlob.Entry
+    private let encW: NativeBlob.Entry
+    private let encB: NativeBlob.Entry
+    private let predW: NativeBlob.Entry
+    private let predB: NativeBlob.Entry
+    private let outW: NativeBlob.Entry
+    private let outB: NativeBlob.Entry
+    let bias0: [Float]
+    let bias1: [Float]
 
     convenience init(directory: URL) throws(TranscriptionError) {
         try self.init(blob: try NativeBlob(directory: directory, stem: "decoder_joint"))
     }
 
-    convenience init(blob: NativeBlob) throws(TranscriptionError) {
-        try self.init(tensors: blob.tensors.mapValues { $0.values })
+    /// From NeMo-named tensors in memory, sizes checked; packed into one aligned blob so tests exercise the exact
+    /// same pointer path as a file-backed blob.
+    convenience init(tensors: [String: [Float]]) throws(TranscriptionError) {
+        var totalBytes = 0
+        var slices: [([Float], Int, [Int], String)] = []
+        slices.reserveCapacity(Self.tensorLayout.count)
+        for (name, shape) in Self.tensorLayout {
+            let expectedCount = shape.reduce(1, *)
+            guard let values = tensors[name], values.count == expectedCount else { throw .invalidModelFile }
+            slices.append((values, totalBytes, shape, name))
+            totalBytes += expectedCount * MemoryLayout<Float>.size
+        }
+        let pointer = UnsafeMutableRawPointer.allocate(byteCount: totalBytes, alignment: 16)
+        var entries: [String: NativeBlob.Entry] = [:]
+        entries.reserveCapacity(Self.tensorLayout.count)
+        for (values, offset, shape, name) in slices {
+            values.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    memcpy(pointer.advanced(by: offset), base, raw.count)
+                }
+            }
+            entries[name] = NativeBlob.Entry(shape: shape, offset: offset, count: values.count)
+        }
+        let data = Data(bytesNoCopy: pointer, count: totalBytes, deallocator: .custom { raw, _ in raw.deallocate() })
+        try self.init(blob: NativeBlob(alignedData: data, entries: entries))
     }
 
-    /// From NeMo-named tensors, sizes checked.
-    init(tensors: [String: [Float]]) throws(TranscriptionError) {
-        func tensor(_ name: String, _ shape: [Int]) throws(TranscriptionError) -> [Float] {
-            guard let values = tensors[name], values.count == shape.reduce(1, *) else { throw .invalidModelFile }
-            return values
+    init(blob: NativeBlob) throws(TranscriptionError) {
+        var validated: [NativeBlob.Entry] = []
+        validated.reserveCapacity(Self.tensorLayout.count)
+        for (name, shape) in Self.tensorLayout {
+            validated.append(try blob.slice(name, shape))
         }
-        let h = Self.hidden, g = 4 * h, v = Self.vocabPlusBlank
-        let p = "decoder.prediction."
-        let embed = try tensor(p + "embed.weight", [v, h])
-        let wih0 = try tensor(p + "dec_rnn.lstm.weight_ih_l0", [g, h])
-        whh0 = try tensor(p + "dec_rnn.lstm.weight_hh_l0", [g, h])
-        let bih0 = try tensor(p + "dec_rnn.lstm.bias_ih_l0", [g]), bhh0 = try tensor(p + "dec_rnn.lstm.bias_hh_l0", [g])
-        let wih1 = try tensor(p + "dec_rnn.lstm.weight_ih_l1", [g, h])
-        let whh1 = try tensor(p + "dec_rnn.lstm.weight_hh_l1", [g, h])
-        let bih1 = try tensor(p + "dec_rnn.lstm.bias_ih_l1", [g]), bhh1 = try tensor(p + "dec_rnn.lstm.bias_hh_l1", [g])
+        let embed = validated[0], wih0 = validated[1], whh0 = validated[2]
+        let bih0 = validated[3], bhh0 = validated[4]
+        let wih1 = validated[5], whh1 = validated[6]
+        let bih1 = validated[7], bhh1 = validated[8]
+        let encW = validated[9], encB = validated[10]
+        let predW = validated[11], predB = validated[12]
+        let outW = validated[13], outB = validated[14]
+
+        let h = Self.hidden, v = Self.vocabPlusBlank
+        let (blankRowZero, b0, b1): (Bool, [Float], [Float]) = Self.withFloatBase(of: blob.data) { floatBase in
+            guard let floatBase else { return (false, [], []) }
+            let embedPtr = floatBase.advanced(by: embed.offset / MemoryLayout<Float>.stride)
+            let blankRow = UnsafeBufferPointer(start: embedPtr + (v - 1) * h, count: h)
+            guard blankRow.allSatisfy({ $0 == 0 }) else { return (false, [], []) }
+            let bias0 = Self.addVectors(floatBase, bih0, bhh0)
+            let bias1 = Self.addVectors(floatBase, bih1, bhh1)
+            return (true, bias0, bias1)
+        }
         // The blank embedding row is the start symbol, and must be zero.
-        guard embed[(v - 1) * h..<v * h].allSatisfy({ $0 == 0 }) else {
-            throw .invalidModelFile
-        }
+        guard blankRowZero else { throw .invalidModelFile }
 
-        let bias0 = Self.addVectors(bih0, bhh0)
-        bias1 = Self.addVectors(bih1, bhh1)
-
-        // Precompute table0 [1025, 2560] = embed [1025, 640] × wih0ᵀ [640, 2560] + bias0, then release embed/wih0/bias0.
-        table0 = Array<Float>(unsafeUninitializedCapacity: v * g) { buffer, initializedCount in
-            embed.withUnsafeBufferPointer { ep in
-                wih0.withUnsafeBufferPointer { wp in
-                    bias0.withUnsafeBufferPointer { bp in
-                        guard let dst = buffer.baseAddress, let eb = ep.baseAddress,
-                              let wb = wp.baseAddress, let bb = bp.baseAddress else {
-                            preconditionFailure("Non-empty weight buffer has no base")
-                        }
-                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                                    Int32(v), Int32(g), Int32(h),
-                                    1.0, eb, Int32(h),
-                                    wb, Int32(h),
-                                    0.0, dst, Int32(g))
-                        for row in 0..<v {
-                            vDSP_vadd(dst + row * g, 1, bb, 1, dst + row * g, 1, vDSP_Length(g))
-                        }
-                    }
-                }
-            }
-            initializedCount = v * g
-        }
-
-        let rowBytes = h * MemoryLayout<Float>.size
-        w1cat = Array<Float>(unsafeUninitializedCapacity: g * 2 * h) { buffer, initializedCount in
-            wih1.withUnsafeBufferPointer { ih in
-                whh1.withUnsafeBufferPointer { hh in
-                    guard let dst = buffer.baseAddress, let ihBase = ih.baseAddress,
-                          let hhBase = hh.baseAddress else {
-                        preconditionFailure("Non-empty LSTM weight buffer has no base")
-                    }
-                    for r in 0..<g {
-                        memcpy(dst + r * 2 * h, ihBase + r * h, rowBytes)
-                        memcpy(dst + r * 2 * h + h, hhBase + r * h, rowBytes)
-                    }
-                }
-            }
-            initializedCount = g * 2 * h
-        }
-
-        encW = try tensor("joint.enc.weight", [h, Self.dModel]); encB = try tensor("joint.enc.bias", [h])
-        predW = try tensor("joint.pred.weight", [h, h]); predB = try tensor("joint.pred.bias", [h])
-        outW = try tensor("joint.joint_net.2.weight", [Self.outputs, h])
-        outB = try tensor("joint.joint_net.2.bias", [Self.outputs])
+        self.data = blob.data
+        self.embed = embed
+        self.wih0 = wih0
+        self.whh0 = whh0
+        self.wih1 = wih1
+        self.whh1 = whh1
+        self.encW = encW
+        self.encB = encB
+        self.predW = predW
+        self.predB = predB
+        self.outW = outW
+        self.outB = outB
+        self.bias0 = b0
+        self.bias1 = b1
     }
 
-    private static func addVectors(_ a: [Float], _ b: [Float]) -> [Float] {
+    fileprivate func withPointers<R>(_ body: (Pointers) -> R) -> R {
+        Self.withFloatBase(of: data) { floatBase in
+            guard let floatBase else { preconditionFailure("Non-empty weight blob has no base") }
+            @inline(__always) func pointer(_ entry: NativeBlob.Entry) -> UnsafePointer<Float> {
+                floatBase.advanced(by: entry.offset / MemoryLayout<Float>.stride)
+            }
+            return body(Pointers(
+                embed: pointer(embed), wih0: pointer(wih0), whh0: pointer(whh0),
+                wih1: pointer(wih1), whh1: pointer(whh1),
+                encW: pointer(encW), encB: pointer(encB),
+                predW: pointer(predW), predB: pointer(predB),
+                outW: pointer(outW), outB: pointer(outB)
+            ))
+        }
+    }
+
+    /// Scoped temporary `Float` rebind over the 4-byte-aligned prefix of `data` so backing `Data` storage is never
+    /// permanently rebound across callers.
+    private static func withFloatBase<R>(of data: Data, _ body: (UnsafePointer<Float>?) -> R) -> R {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return body(nil) }
+            let stride = MemoryLayout<Float>.stride
+            let alignedCount = (raw.count / stride) * stride
+            return UnsafeRawBufferPointer(start: base, count: alignedCount).withMemoryRebound(to: Float.self) { floats in
+                body(floats.baseAddress)
+            }
+        }
+    }
+
+    private static func addVectors(_ floatBase: UnsafePointer<Float>, _ a: NativeBlob.Entry,
+                                   _ b: NativeBlob.Entry) -> [Float] {
         precondition(a.count == b.count)
-        guard !a.isEmpty else { return [] }
+        let stride = MemoryLayout<Float>.stride
+        let pa = floatBase.advanced(by: a.offset / stride)
+        let pb = floatBase.advanced(by: b.offset / stride)
         return Array<Float>(unsafeUninitializedCapacity: a.count) { buffer, initializedCount in
             guard let dst = buffer.baseAddress else { preconditionFailure("Non-empty bias buffer has no base") }
-            vDSP_vadd(a, 1, b, 1, dst, 1, vDSP_Length(a.count))
+            vDSP_vadd(pa, 1, pb, 1, dst, 1, vDSP_Length(a.count))
             initializedCount = a.count
         }
     }
@@ -424,30 +533,35 @@ final class NativeMath {
     /// output g = W_pred h_top + b_pred [640].
     func predict(_ token: Int, h hidden: UnsafeMutablePointer<Float>, c: UnsafeMutablePointer<Float>,
                  g output: UnsafeMutablePointer<Float>) {
+        precondition(token >= 0 && token < NativeWeights.vocabPlusBlank, "Token index out of range")
         let g = 4 * h
         let gateBytes = g * MemoryLayout<Float>.size
-        gates.withUnsafeMutableBufferPointer { gp in
-            guard let gates = gp.baseAddress else { return }
-            // Layer 0: gates = table0[token] + W_hh0 h0.
-            w.table0.withUnsafeBufferPointer { table in
-                if let base = table.baseAddress { memcpy(gates, base + token * g, gateBytes) }
+        w.withPointers { p in
+            gates.withUnsafeMutableBufferPointer { gp in
+                guard let gates = gp.baseAddress else { return }
+                // Layer 0: gates = bias0 + W_ih0 embed[token] + W_hh0 h0.
+                w.bias0.withUnsafeBufferPointer { b0 in
+                    if let base = b0.baseAddress { memcpy(gates, base, gateBytes) }
+                }
+                cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(g), Int32(h),
+                            1.0, p.wih0, Int32(h), p.embed + token * h, 1, 1.0, gates, 1)
+                cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(g), Int32(h),
+                            1.0, p.whh0, Int32(h), hidden, 1, 1.0, gates, 1)
+                cell(gates, h: hidden, c: c)
+                // Layer 1: gates = bias1 + W_ih1 h0' + W_hh1 h1.
+                w.bias1.withUnsafeBufferPointer { b1 in
+                    if let base = b1.baseAddress { memcpy(gates, base, gateBytes) }
+                }
+                cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(g), Int32(h),
+                            1.0, p.wih1, Int32(h), hidden, 1, 1.0, gates, 1)
+                cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(g), Int32(h),
+                            1.0, p.whh1, Int32(h), hidden + h, 1, 1.0, gates, 1)
+                cell(gates, h: hidden + h, c: c + h)
+                // g = W_pred h_top + b_pred.
+                memcpy(output, p.predB, h * MemoryLayout<Float>.size)
+                cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(h), Int32(h),
+                            1.0, p.predW, Int32(h), hidden + h, 1, 1.0, output, 1)
             }
-            cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(g), Int32(h),
-                        1.0, w.whh0, Int32(h), hidden, 1, 1.0, gates, 1)
-            cell(gates, h: hidden, c: c)
-            // Layer 1: hidden[0..<2*h] is already [h0'; h1], so gates = [W_ih1 | W_hh1] hidden + bias1.
-            w.bias1.withUnsafeBufferPointer { b1 in
-                if let base = b1.baseAddress { memcpy(gates, base, gateBytes) }
-            }
-            cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(g), Int32(2 * h),
-                        1.0, w.w1cat, Int32(2 * h), hidden, 1, 1.0, gates, 1)
-            cell(gates, h: hidden + h, c: c + h)
-            // g = W_pred h_top + b_pred.
-            w.predB.withUnsafeBufferPointer { pb in
-                if let base = pb.baseAddress { memcpy(output, base, h * MemoryLayout<Float>.size) }
-            }
-            cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(h), Int32(h),
-                        1.0, w.predW, Int32(h), hidden + h, 1, 1.0, output, 1)
         }
     }
 
@@ -455,40 +569,39 @@ final class NativeMath {
     func project(_ frames: EncoderFrames, length: Int, into f: UnsafeMutablePointer<Float>) {
         guard length > 0 else { return }
         let d = NativeWeights.dModel
-        if frames.hiddenStride == 1 && frames.timeStride >= d {
-            // Row-major [T, 1024] (possibly padded between frames).
-            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                        Int32(length), Int32(h), Int32(d),
-                        1.0, frames.base, Int32(frames.timeStride),
-                        w.encW, Int32(d),
-                        0.0, f, Int32(h))
-        } else if frames.timeStride == 1 && frames.hiddenStride >= length {
-            // Channel-first [1024, T] (Core ML's default layout): pass directly with CblasTrans.
-            cblas_sgemm(CblasRowMajor, CblasTrans, CblasTrans,
-                        Int32(length), Int32(h), Int32(d),
-                        1.0, frames.base, Int32(frames.hiddenStride),
-                        w.encW, Int32(d),
-                        0.0, f, Int32(h))
-        } else {
-            let needed = length * d
-            if frameScratch.count < needed { frameScratch = [Float](repeating: 0, count: needed) }
-            frameScratch.withUnsafeMutableBufferPointer { scratch in
-                guard let base = scratch.baseAddress else { return }
-                for t in 0..<length {
-                    let src = frames.base + t * frames.timeStride
-                    let dst = base + t * d
-                    for k in 0..<d { dst[k] = src[k * frames.hiddenStride] }
-                }
+        w.withPointers { p in
+            if frames.hiddenStride == 1 && frames.timeStride >= d {
+                // Row-major [T, 1024] (possibly padded between frames).
                 cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
                             Int32(length), Int32(h), Int32(d),
-                            1.0, base, Int32(d),
-                            w.encW, Int32(d),
+                            1.0, frames.base, Int32(frames.timeStride),
+                            p.encW, Int32(d),
                             0.0, f, Int32(h))
+            } else if frames.timeStride == 1 && frames.hiddenStride >= length {
+                // Channel-first [1024, T] (Core ML's default layout): pass directly with CblasTrans.
+                cblas_sgemm(CblasRowMajor, CblasTrans, CblasTrans,
+                            Int32(length), Int32(h), Int32(d),
+                            1.0, frames.base, Int32(frames.hiddenStride),
+                            p.encW, Int32(d),
+                            0.0, f, Int32(h))
+            } else {
+                let needed = length * d
+                if frameScratch.count < needed { frameScratch = [Float](repeating: 0, count: needed) }
+                frameScratch.withUnsafeMutableBufferPointer { scratch in
+                    guard let base = scratch.baseAddress else { return }
+                    for t in 0..<length {
+                        let src = frames.base + t * frames.timeStride
+                        let dst = base + t * d
+                        for k in 0..<d { dst[k] = src[k * frames.hiddenStride] }
+                    }
+                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                                Int32(length), Int32(h), Int32(d),
+                                1.0, base, Int32(d),
+                                p.encW, Int32(d),
+                                0.0, f, Int32(h))
+                }
             }
-        }
-        w.encB.withUnsafeBufferPointer { eb in
-            guard let bias = eb.baseAddress else { return }
-            for t in 0..<length { vDSP_vadd(f + t * h, 1, bias, 1, f + t * h, 1, vDSP_Length(h)) }
+            for t in 0..<length { vDSP_vadd(f + t * h, 1, p.encB, 1, f + t * h, 1, vDSP_Length(h)) }
         }
     }
 
@@ -498,11 +611,11 @@ final class NativeMath {
         vDSP_vadd(f, 1, g, 1, z, 1, vDSP_Length(h))
         var zero: Float = 0
         vDSP_vthr(z, 1, &zero, z, 1, vDSP_Length(h))
-        w.outB.withUnsafeBufferPointer { ob in
-            if let base = ob.baseAddress { memcpy(logits, base, NativeWeights.outputs * MemoryLayout<Float>.size) }
+        w.withPointers { p in
+            memcpy(logits, p.outB, NativeWeights.outputs * MemoryLayout<Float>.size)
+            cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(NativeWeights.outputs), Int32(h),
+                        1.0, p.outW, Int32(h), z, 1, 1.0, logits, 1)
         }
-        cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(NativeWeights.outputs), Int32(h),
-                    1.0, w.outW, Int32(h), z, 1, 1.0, logits, 1)
         return (argmax(logits, 1025), argmax(logits + 1025, 5))
     }
 

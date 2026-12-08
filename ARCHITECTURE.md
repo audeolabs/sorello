@@ -401,7 +401,15 @@ tuned there:
 
 - The model is kea-b-0.1, a 1-bit derivative of NVIDIA Parakeet v2, as a
   Core ML encoder with one 15 second function, a vDSP feature front end
-  and an Accelerate TDT decoder. English only.
+  and an Accelerate TDT decoder. English only. The decoder and joint
+  weights (`decoder_joint.f32bin`) are read in place from a single
+  contiguous buffer rather than copied per tensor or pre-expanded into
+  derived tables. Under `.everyFile` (every Mac load and any directory
+  outside the iPhone app's bundle) that buffer is owned bytes read once
+  and hashed, so later edits or truncation on disk cannot alter or fault
+  inference; for the iPhone app's read-only, code-signed carried bundle
+  (`.signedAppBundle`, section 13) the file is memory-mapped read-only so
+  its pages stay clean and evictable.
 - Where the encoder runs is read from the hardware once, when the engine
   is made (`MLComputeDevice.allComputeDevices`), never from the
   architecture the app was built for. On a Mac with a Neural Engine it
@@ -1632,7 +1640,10 @@ and ship it. This section holds what concerns both apps.
   138 MB again each time it loads (`SpeechEngine(carriedModel:)`). It
   still reads the manifest and checks that every path it lists is inside
   the bundle and names a regular file, and it checks the native files'
-  tensors against their shapes and bounds, as on the Mac. A directory
+  tensors against their shapes and bounds, as on the Mac. Because the
+  signed bundle is read-only, `decoder_joint.f32bin` is memory-mapped
+  read-only and read in place by Accelerate so its pages stay clean and
+  evictable. A directory
   outside the app's bundle is hashed in full, and so is every bundle
   when the iPhone app runs on a Mac. The trust rests on the signed,
   read-only bundle of a device or App Store build: a simulator's app,
