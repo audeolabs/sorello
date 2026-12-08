@@ -9,6 +9,7 @@ struct SorelloIOSTests {
             ("DictationProtocol", DictationProtocolTests.tests),
             ("SharedDictationStore", SharedDictationStoreTests.tests),
             ("SharedLevelSlot", SharedLevelSlotTests.tests),
+            ("KeyboardStoreReader", KeyboardStoreReaderTests.tests),
             ("KeyboardDictationRecord", KeyboardDictationRecordTests.tests),
             ("KeyboardCaptureLevel", KeyboardCaptureLevelTests.tests),
             ("KeyboardDictationRoute", KeyboardDictationRouteTests.tests),

@@ -2194,14 +2194,38 @@ Lock Screen.
     goes to the keys ([Reach and touch regions](#reach-and-touch-regions)).
 - **`KeyboardDictationClient`** runs the keyboard's side of the protocol while
   visible:
-  - With Full Access it polls the status and the intent every 0.2 s, observes
-    `.status` and `.result`, writes presence every `keyboardPresenceInterval`,
+  - With Full Access it observes `.status` and `.result`, polls as a fallback
+    every `KeyboardDictationClient.activePollInterval` (0.2 s) while a
+    dictation is starting, recording, transcribing or waiting for the model
+    (the host's, or one in the keyboard) or a result bound to the field
+    waits to be inserted, and every `idlePollInterval` (1 s) otherwise, writes presence every `keyboardPresenceInterval`,
     and while displaying a host recording runs a 0.1 s level timer that reads
     only `level.shm` via `SharedLevelReader` (unmapped when the keyboard
     hides) without touching `status.json`. It reads the result files only when
     `KeyboardResultInbox` says a read is due
     ([Results](#results-sharedkeyboardresultsswift-textinsertionformatterswift-pure-tested)).
     Without Full Access it neither polls nor writes.
+  - **Reads off the main thread.** The poll's and the notifications' reads of
+    `status.json`, `intent.json` and (in an experiment build)
+    `keyboard-dictation.json` run on one serial I/O queue
+    (`KeyboardStoreReader`, `CoalescedReads`, Shared; tested), and the
+    presence writes and audio route reads on another, which the main thread
+    never waits for. A
+    file is `stat`ed first and read and decoded again only when its device,
+    inode, size or modification time changed (every store write renames a
+    new file into place); an unreadable read is never kept. One read runs at
+    a time, and requests made meanwhile become one more read after it. The
+    pass runs on the main thread from the records as last read. The
+    keyboard appearing and every tap read on the main thread instead, so
+    the tap's pass shows what it just wrote; a background read in flight
+    then is dropped, so an older read never replaces a newer one. The
+    checks that must be fresh (the stale-writer guard, the dictation route
+    at a tap (`routeTap`),
+    whether the host owns the microphone before in-keyboard text is
+    delivered or WebKit grants the microphone) still read the files where
+    they decide. A pass the in-keyboard dictation asks for (its phase
+    changed, a chunk's level) reads nothing, except after it hands a tap
+    to the host, which reads to show the record it wrote.
   - It holds the `KeyboardResultLedger` per instance, in memory, and binds
     every request it writes `record` or `finish` for to the current field
     ([Results](#results-sharedkeyboardresultsswift-textinsertionformatterswift-pure-tested)).
@@ -2309,7 +2333,7 @@ unchanged and always wins.
   While an in-keyboard dictation runs, Stop and Cancel act only on its
   attempt id, the one the bar showed; once it has ended they do nothing.
   The keyboard revokes its dictation on the first status it reads, by
-  notification or by its poll every `KeyboardDictationClient.pollInterval`
+  notification or by its poll every `KeyboardDictationClient.activePollInterval`
   (0.2 s) while iOS runs it, in which the host owns the microphone. So both
   may capture from the host's start until that status is published (a
   write the host must retry waits for its next heartbeat), until the
@@ -2432,13 +2456,17 @@ unchanged and always wins.
     shows its failure), the shared `useBuiltInMicrophone` read on
     when the keyboard appeared (it changes only in the app, while the
     keyboard is hidden), Bluetooth headphones are in the route (the audio session's current
-    route has a Bluetooth A2DP, LE or hands-free output; read only) or were
-    within the last `KeyboardMicrophoneHold.headphonesGrace` (1 s), no
+    route has a Bluetooth A2DP, LE or hands-free output; read only, off the
+    main thread, when the keyboard appears, at every
+    `AVAudioSession.routeChangeNotification`, and at the fallback poll
+    while everything else here holds) or left it
+    within the last `KeyboardMicrophoneHold.headphonesGrace` (1 s, counted
+    from the route change, with a pass when it is over), no
     dictation's capture is open or closed less than
     `KeyboardMicrophoneHold.reopenDelay` (1 s) ago, and, for a hold about
     to open, no other
     app is playing audio (`AVAudioSession.isOtherAudioPlaying`; read
-    only), because holding puts the headphones in hands-free mode: music
+    only, with the route, while headphones are in it), because holding puts the headphones in hands-free mode: music
     or a podcast would pause or drop to call quality as the keyboard
     appears, just for typing. That tap switches at the tap instead. A hold
     already open does not let go when other audio starts, because the held
