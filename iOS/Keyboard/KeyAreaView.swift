@@ -875,96 +875,101 @@ extension UIReturnKeyType {
     var isProminent: Bool { self != .default && self != .next && self != .continue }
 }
 
-/// Draws a `SwipeTrail`: a stroke through its points whose width and opacity follow each point, round at
-/// the finger, in the label colour's grey (`BrandPalette.trail`). It takes no touches.
+/// Draws a `SwipeTrail` (its `SwipeTrail.Outline`): a stroke through its points whose width and opacity follow each
+/// point, round at the finger, in the label colour's grey (`BrandPalette.trail`). It takes no touches.
+///
+/// It draws nothing itself: a fixed set of shape layers, one per opacity level and one for the finger's end, holds the
+/// outline, and the GPU composites them, so the key area keeps no bitmap of its own for the trace however much of it
+/// the swipe crosses.
 private final class SwipeTrailView: UIView {
     var points: [SwipeTrail.Point] = [] {
         didSet {
             guard points != oldValue else { return }
-            // Only where the trace was and is now: a full redraw per move would cost the whole key area.
-            let dirty = Self.bounds(of: oldValue).union(Self.bounds(of: points))
-            if !dirty.isNull { setNeedsDisplay(dirty) }
+            render()
         }
     }
 
-    /// The area a trail covers, with room for its widest point and antialiasing.
-    private static func bounds(of points: [SwipeTrail.Point]) -> CGRect {
-        guard let first = points.first else { return .null }
-        var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y, width = 0.0
-        for point in points {
-            minX = min(minX, point.x)
-            maxX = max(maxX, point.x)
-            minY = min(minY, point.y)
-            maxY = max(maxY, point.y)
-            width = max(width, point.width)
-        }
-        let margin = width / 2 + 2
-        return CGRect(x: minX - margin, y: minY - margin, width: maxX - minX + 2 * margin, height: maxY - minY + 2 * margin)
+    /// One per opacity level, faintest first, under the finger's end.
+    private let fills: [CAShapeLayer]
+    private let cap: CAShapeLayer
+
+    /// A shape layer that follows every change at once: the trace follows the finger, it never eases after it.
+    private static func shapeLayer() -> CAShapeLayer {
+        let layer = CAShapeLayer()
+        layer.actions = ["path": NSNull(), "opacity": NSNull(), "fillColor": NSNull(), "strokeColor": NSNull(),
+                         "hidden": NSNull(), "bounds": NSNull(), "position": NSNull()]
+        layer.fillRule = .nonZero
+        layer.strokeColor = nil
+        layer.isHidden = true
+        return layer
     }
 
     override init(frame: CGRect) {
+        fills = (0 ..< SwipeTrail.opacityLevels).map { _ in Self.shapeLayer() }
+        cap = Self.shapeLayer()
         super.init(frame: frame)
         isUserInteractionEnabled = false
         isOpaque = false
         backgroundColor = .clear
-        contentMode = .redraw
         isAccessibilityElement = false
+        for sublayer in fills + [cap] { layer.addSublayer(sublayer) }
         registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) { (view: SwipeTrailView, _: UITraitCollection) in
-            view.setNeedsDisplay()
+            view.render()
         }
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for sublayer in fills + [cap] { sublayer.frame = bounds }
+        CATransaction.commit()
+    }
 
-    /// Each segment is a quadrilateral between its ends' widths, edged along the normals shared with the
-    /// next segment so neighbors meet without gaps or overlaps; a disc rounds the finger's end.
-    override func draw(_ rect: CGRect) {
-        guard points.count >= 2, let context = UIGraphicsGetCurrentContext() else { return }
-        let palette = BrandPalette(traitCollection)
-        let normals = points.indices.map(normal(at:))
-        for index in points.indices.dropLast() {
-            let a = points[index], b = points[index + 1]
-            let alpha = (a.alpha + b.alpha) / 2
-            guard alpha > 0, a.width + b.width > 0 else { continue }
-            let na = normals[index], nb = normals[index + 1]
-            let ha = a.width / 2, hb = b.width / 2
-            context.beginPath()
-            context.move(to: CGPoint(x: a.x + na.x * ha, y: a.y + na.y * ha))
-            context.addLine(to: CGPoint(x: b.x + nb.x * hb, y: b.y + nb.y * hb))
-            context.addLine(to: CGPoint(x: b.x - nb.x * hb, y: b.y - nb.y * hb))
-            context.addLine(to: CGPoint(x: a.x - na.x * ha, y: a.y - na.y * ha))
-            context.closePath()
-            context.setFillColor(UIColor(palette.trail, alpha: alpha).cgColor)
-            context.fillPath()
+    /// Puts the outline of `points` into the layers; with none, every layer is emptied and hidden. The finger's end
+    /// is cut out of the segments under it, so it replaces them rather than doubling them.
+    private func render() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let outline = SwipeTrail.outline(of: points)
+        let color = BrandPalette(traitCollection).trail
+        let disc = outline.cap.map { end in
+            CGPath(ellipseIn: CGRect(x: end.x - end.radius, y: end.y - end.radius, width: 2 * end.radius, height: 2 * end.radius),
+                   transform: nil)
         }
-        if let finger = points.last, finger.width > 0, finger.alpha > 0 {
-            let radius = finger.width / 2
-            // Over the last segment, not on top of it: stacked, the two would make a brighter cap at the finger.
-            context.setBlendMode(.copy)
-            context.setFillColor(UIColor(palette.trail, alpha: finger.alpha).cgColor)
-            context.fillEllipse(in: CGRect(x: finger.x - radius, y: finger.y - radius, width: finger.width, height: finger.width))
+        for (fill, shape) in zip(outline.fills, fills) {
+            guard !fill.segments.isEmpty else {
+                Self.clear(shape)
+                continue
+            }
+            let path = CGMutablePath()
+            for segment in fill.segments {
+                path.addLines(between: segment.map { CGPoint(x: $0.x, y: $0.y) })
+                path.closeSubpath()
+            }
+            if let disc, path.boundingBoxOfPath.intersects(disc.boundingBoxOfPath) {
+                shape.path = path.subtracting(disc)
+            } else {
+                shape.path = path
+            }
+            shape.fillColor = UIColor(color, alpha: fill.alpha).cgColor
+            shape.isHidden = false
+        }
+        if let end = outline.cap, let disc {
+            cap.path = disc
+            cap.fillColor = UIColor(color, alpha: end.alpha).cgColor
+            cap.isHidden = false
+        } else {
+            Self.clear(cap)
         }
     }
 
-    /// The unit normal at a point: perpendicular to the average direction of its segments.
-    private func normal(at index: Int) -> (x: Double, y: Double) {
-        func direction(_ from: Int, _ to: Int) -> (x: Double, y: Double) {
-            guard points.indices.contains(from), points.indices.contains(to) else { return (0, 0) }
-            let dx = points[to].x - points[from].x, dy = points[to].y - points[from].y
-            let length = (dx * dx + dy * dy).squareRoot()
-            return length > 0 ? (dx / length, dy / length) : (0, 0)
-        }
-        let before = direction(index - 1, index), after = direction(index, index + 1)
-        var dx = before.x + after.x, dy = before.y + after.y
-        var length = (dx * dx + dy * dy).squareRoot()
-        if length == 0 {
-            let fallback = after.x != 0 || after.y != 0 ? after : before
-            dx = fallback.x
-            dy = fallback.y
-            length = (dx * dx + dy * dy).squareRoot()
-        }
-        return length > 0 ? (-dy / length, dx / length) : (0, 0)
+    private static func clear(_ shape: CAShapeLayer) {
+        shape.path = nil
+        shape.isHidden = true
     }
 }

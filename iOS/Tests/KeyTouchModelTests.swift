@@ -41,6 +41,9 @@ enum KeyTouchModelTests {
             ("swipeTrailKeepsAtLeastTwoPoints", testSwipeTrailKeepsAtLeastTwoPoints),
             ("swipeTrailToleratesDisorderedTimestamps", testSwipeTrailToleratesDisorderedTimestamps),
             ("swipeTrailTapersAndFadesTowardsItsTail", testSwipeTrailTapersAndFadesTowardsItsTail),
+            ("swipeTrailOutlineHasAFixedSetOfOpacityLevels", testSwipeTrailOutlineHasAFixedSetOfOpacityLevels),
+            ("swipeTrailOutlineTapersWithoutGaps", testSwipeTrailOutlineTapersWithoutGaps),
+            ("swipeTrailOutlineWindsEverySegmentAlike", testSwipeTrailOutlineWindsEverySegmentAlike),
             ("softTapsComeAtReleaseWithTheTouchDownPoint", testSoftTapsComeAtReleaseWithTheTouchDownPoint),
             ("softTapsComeAtRollover", testSoftTapsComeAtRollover),
             ("softTapsAreOnlyLetterTouches", testSoftTapsAreOnlyLetterTouches),
@@ -929,6 +932,96 @@ extension KeyTouchModelTests {
         let equal = SwipeTrail.points(from: samples([5, 5, 5]))
         TestSupport.expectEqual(equal.map(\.width), [0, 4, 8])
         TestSupport.expect(close(equal[1].alpha, 0.225), "equal \(equal)")
+    }
+
+    /// A segment's corners as comparable text, in no particular order.
+    private static func corners(_ segment: [SwipeTrail.Vertex]) -> [String] {
+        segment.map { String(format: "%.6f,%.6f", $0.x + 0, $0.y + 0) }.sorted()
+    }
+
+    /// Twice a segment's signed area, by the shoelace formula, in key-area coordinates.
+    private static func signedArea(_ segment: [SwipeTrail.Vertex]) -> Double {
+        zip(segment, segment.dropFirst() + segment.prefix(1)).reduce(0) { $0 + $1.0.x * $1.1.y - $1.1.x * $1.0.y }
+    }
+
+    fileprivate static func testSwipeTrailOutlineHasAFixedSetOfOpacityLevels() {
+        // Always the same number of fills, so the key area draws any trail with the same few layers.
+        let levels = SwipeTrail.opacityLevels
+        TestSupport.expect(levels >= 8 && levels <= 24, "opacity levels \(levels)")
+        for empty in [[], SwipeTrail.points(from: samples([0, 0.125, 0.25]), window: 0.25).suffix(1)] {
+            let outline = SwipeTrail.outline(of: Array(empty))
+            TestSupport.expectEqual(outline.fills.count, levels)
+            TestSupport.expect(outline.fills.allSatisfy(\.segments.isEmpty) && outline.cap == nil, "an empty trail drew \(outline)")
+        }
+        // Each fill's opacity is a step of the finger's; the last is the finger's own.
+        let trail = SwipeTrail.points(from: samples([0, 0.125, 0.25]), window: 0.25)
+        let outline = SwipeTrail.outline(of: trail)
+        TestSupport.expectEqual(outline.fills.count, levels)
+        let step = 0.45 / Double(levels)
+        for (index, fill) in outline.fills.enumerated() {
+            TestSupport.expect(close(fill.alpha, step * Double(index + 1)), "fill \(index) at \(fill.alpha)")
+        }
+        // Each segment is drawn at its ends' mean opacity, to within half a step: 0.1125 at the tail's, 0.3375 at the finger's.
+        let drawn = outline.fills.flatMap { fill in fill.segments.map { (fill.alpha, $0) } }
+        TestSupport.expectEqual(drawn.count, 2)
+        for (alpha, segment) in drawn {
+            let expected = segment.contains { $0.x == 0 } ? 0.1125 : 0.3375
+            TestSupport.expect(abs(alpha - expected) <= step / 2 + 1e-9, "segment at \(alpha), not \(expected)")
+        }
+        // The finger's round end: its width across, its opacity.
+        TestSupport.expectEqual(outline.cap, SwipeTrail.Cap(x: 20, y: 50, radius: 4, alpha: 0.45))
+        // A finger with no width or no opacity has no end, and a segment with neither has no outline.
+        let invisible = [SwipeTrail.Point(x: 0, y: 0, width: 8, alpha: 0, fraction: 0),
+                         SwipeTrail.Point(x: 10, y: 0, width: 8, alpha: 0, fraction: 1)]
+        let none = SwipeTrail.outline(of: invisible)
+        TestSupport.expect(none.fills.allSatisfy(\.segments.isEmpty) && none.cap == nil, "an invisible trail drew \(none)")
+    }
+
+    fileprivate static func testSwipeTrailOutlineTapersWithoutGaps() {
+        // Each segment spans its ends' widths across the trail, and neighbours share the edge between them.
+        let straight = SwipeTrail.outline(of: SwipeTrail.points(from: samples([0, 0.125, 0.25]), window: 0.25))
+        let segments = straight.fills.flatMap(\.segments).sorted { $0.map(\.x).min()! < $1.map(\.x).min()! }
+        TestSupport.expectEqual(segments.count, 2)
+        TestSupport.expectEqual(corners(segments[0]), corners([.init(x: 0, y: 50), .init(x: 0, y: 50), .init(x: 10, y: 48), .init(x: 10, y: 52)]))
+        TestSupport.expectEqual(corners(segments[1]), corners([.init(x: 10, y: 48), .init(x: 10, y: 52), .init(x: 20, y: 46), .init(x: 20, y: 54)]))
+        // At a corner the shared edge lies along the bisector, so the two segments still meet.
+        let bent = [SwipeTrail.Point(x: 0, y: 0, width: 0, alpha: 0, fraction: 0),
+                    SwipeTrail.Point(x: 10, y: 0, width: 4, alpha: 0.2, fraction: 0.5),
+                    SwipeTrail.Point(x: 10, y: 10, width: 8, alpha: 0.4, fraction: 1)]
+        let elbow = SwipeTrail.outline(of: bent).fills.flatMap(\.segments)
+        TestSupport.expectEqual(elbow.count, 2)
+        let shared = Set(corners(elbow[0])).intersection(corners(elbow[1]))
+        TestSupport.expectEqual(shared.count, 2)
+        let half = 2 / 2.squareRoot()
+        TestSupport.expectEqual(shared, Set(corners([.init(x: 10 + half, y: -half), .init(x: 10 - half, y: half)])))
+    }
+
+    fileprivate static func testSwipeTrailOutlineWindsEverySegmentAlike() {
+        // Every segment has the same winding whichever way the finger travels, so overlapping segments of one
+        // opacity fill once rather than cancelling out.
+        func trail(_ positions: [(Double, Double)]) -> [SwipeTrail.Point] {
+            let last = Double(positions.count - 1)
+            return positions.enumerated().map { index, position in
+                let fraction = Double(index) / last
+                return SwipeTrail.Point(x: position.0, y: position.1, width: 8 * fraction, alpha: 0.45 * fraction, fraction: fraction)
+            }
+        }
+        let paths: [[(Double, Double)]] = [
+            [(0, 50), (10, 50), (20, 50), (30, 50)],
+            [(30, 50), (20, 50), (10, 50), (0, 50)],
+            [(0, 0), (0, 10), (0, 20)],
+            [(0, 20), (0, 10), (0, 0)],
+            [(0, 0), (20, 0), (20, 20), (0, 20), (0, 5)],
+            [(0, 0), (20, 5), (0, 10), (20, 15)],
+        ]
+        for path in paths {
+            let segments = SwipeTrail.outline(of: trail(path)).fills.flatMap(\.segments)
+            TestSupport.expectEqual(segments.count, path.count - 1)
+            for segment in segments {
+                TestSupport.expectEqual(segment.count, 4)
+                TestSupport.expect(signedArea(segment) >= 0, "segment wound backwards on \(path): \(segment)")
+            }
+        }
     }
 
     // MARK: Soft key edges

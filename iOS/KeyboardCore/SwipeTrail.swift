@@ -46,3 +46,93 @@ enum SwipeTrail {
         }
     }
 }
+
+// MARK: Outline
+
+extension SwipeTrail {
+    /// A corner of a segment's outline, in key-area points.
+    struct Vertex: Equatable, Sendable {
+        var x: Double
+        var y: Double
+    }
+
+    /// The segments drawn at one opacity.
+    struct Fill: Equatable, Sendable {
+        /// The opacity every segment here is drawn at.
+        var alpha: Double
+        /// Each segment's outline: four corners, wound so its signed area (x right, y down) is never negative.
+        /// Alike, overlapping segments of one fill are filled once rather than cancelling out.
+        var segments: [[Vertex]]
+    }
+
+    /// The finger's round end: a disc as wide as the trail there, at its opacity. It replaces whatever segments lie
+    /// under it rather than adding to them, so the end is no brighter than the finger.
+    struct Cap: Equatable, Sendable {
+        var x: Double
+        var y: Double
+        var radius: Double
+        var alpha: Double
+    }
+
+    /// A trail's outline, ready to fill: one fill per opacity level, faintest first, and the finger's end.
+    struct Outline: Equatable, Sendable {
+        /// Always `opacityLevels` long, so the key area draws any trail with the same few layers.
+        var fills: [Fill]
+        var cap: Cap?
+    }
+
+    /// How many opacities a trail is drawn with: each segment takes the nearest step of the finger's opacity to its
+    /// own, at most half a step off.
+    static let opacityLevels = 16
+
+    /// The outline of a trail: each segment is the quadrilateral between its ends' widths, edged along the normals it
+    /// shares with its neighbours so they meet without gaps, at the mean of its ends' opacities. A segment with no
+    /// width or no opacity, and a trail of fewer than two points, has none.
+    static func outline(of points: [Point], levels: Int = opacityLevels) -> Outline {
+        let top = points.last?.alpha ?? 0
+        let step = top / Double(levels)
+        var fills = (1 ... levels).map { Fill(alpha: step * Double($0), segments: []) }
+        guard points.count >= 2, top > 0 else { return Outline(fills: fills, cap: nil) }
+        let normals = points.indices.map { normal(at: $0, of: points) }
+        for index in points.indices.dropLast() {
+            let a = points[index], b = points[index + 1]
+            let alpha = (a.alpha + b.alpha) / 2
+            guard alpha > 0, a.width + b.width > 0 else { continue }
+            let na = normals[index], nb = normals[index + 1]
+            let ha = a.width / 2, hb = b.width / 2
+            var corners = [Vertex(x: a.x + na.x * ha, y: a.y + na.y * ha), Vertex(x: b.x + nb.x * hb, y: b.y + nb.y * hb),
+                           Vertex(x: b.x - nb.x * hb, y: b.y - nb.y * hb), Vertex(x: a.x - na.x * ha, y: a.y - na.y * ha)]
+            if signedArea(corners) < 0 { corners.reverse() }
+            let level = min(levels, max(1, Int((alpha / step).rounded())))
+            fills[level - 1].segments.append(corners)
+        }
+        let finger = points[points.count - 1]
+        let cap = finger.width > 0 ? Cap(x: finger.x, y: finger.y, radius: finger.width / 2, alpha: finger.alpha) : nil
+        return Outline(fills: fills, cap: cap)
+    }
+
+    /// Twice a polygon's signed area, by the shoelace formula.
+    private static func signedArea(_ corners: [Vertex]) -> Double {
+        zip(corners, corners.dropFirst() + corners.prefix(1)).reduce(0) { $0 + $1.0.x * $1.1.y - $1.1.x * $1.0.y }
+    }
+
+    /// The unit normal at a point: perpendicular to the average direction of its segments.
+    private static func normal(at index: Int, of points: [Point]) -> (x: Double, y: Double) {
+        func direction(_ from: Int, _ to: Int) -> (x: Double, y: Double) {
+            guard points.indices.contains(from), points.indices.contains(to) else { return (0, 0) }
+            let dx = points[to].x - points[from].x, dy = points[to].y - points[from].y
+            let length = (dx * dx + dy * dy).squareRoot()
+            return length > 0 ? (dx / length, dy / length) : (0, 0)
+        }
+        let before = direction(index - 1, index), after = direction(index, index + 1)
+        var dx = before.x + after.x, dy = before.y + after.y
+        var length = (dx * dx + dy * dy).squareRoot()
+        if length == 0 {
+            let fallback = after.x != 0 || after.y != 0 ? after : before
+            dx = fallback.x
+            dy = fallback.y
+            length = (dx * dx + dy * dy).squareRoot()
+        }
+        return length > 0 ? (-dy / length, dx / length) : (0, 0)
+    }
+}
