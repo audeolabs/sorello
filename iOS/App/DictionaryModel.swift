@@ -14,6 +14,8 @@ final class DictionaryModel: ObservableObject {
     @Published private(set) var loadFailed = false
     @Published private(set) var canEdit = false
     @Published private(set) var isLoaded = false
+    @Published private(set) var hasVocabulary = false
+    @Published private(set) var isFull = false
 
     /// The library itself, for the words from corrections the session decides (`AddedWordInbox`).
     let library: DictionaryLibrary
@@ -38,9 +40,6 @@ final class DictionaryModel: ObservableObject {
             self?.sync()
         }
     }
-
-    var hasVocabulary: Bool { library.encoder != nil }
-    var isFull: Bool { library.isFull }
 
     func save(text: String, strength: Float, replacing original: DictionaryKey?) -> String? {
         library.save(text: text, strength: strength, replacing: original)
@@ -69,6 +68,8 @@ final class DictionaryModel: ObservableObject {
 
     private func sync() {
         isLoaded = true
+        hasVocabulary = library.encoder != nil
+        isFull = library.isFull
         entries = library.entries
         loadFailed = library.loadFailed
         canEdit = library.canEdit

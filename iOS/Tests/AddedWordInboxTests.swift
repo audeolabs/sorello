@@ -229,7 +229,7 @@ enum AddedWordInboxTests {
         h.inbox.take()
         // The load is released later, from another thread: a decision that held the main actor for it would be made
         // by the time the main loop has run for a while.
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { gate.signal() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1) { gate.signal() }
         _ = TestSupport.waitUntil(timeout: 0.1) { false }
         TestSupport.expectEqual(h.inbox.outcome, nil)
         TestSupport.expect(TestSupport.waitUntil(timeout: 2) { h.inbox.outcome != nil && !h.inbox.isDeciding },

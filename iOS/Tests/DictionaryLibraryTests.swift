@@ -269,6 +269,8 @@ enum DictionaryLibraryTests {
             DictionaryStorage.save(CustomDictionary(entries: [saved], ignore: [])!, to: defaults)
             let load = GatedLoad()
             let library = DictionaryLibrary(defaults: defaults, loadEncoder: { load.loadEncoder() })
+            // The load has begun on its own thread and holds; the edit below waits for it.
+            TestSupport.expect(TestSupport.waitUntil(timeout: 2) { load.reads.current == 1 }, "the load never started")
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { load.gate.signal() }
             TestSupport.expect(library.canEdit, "edits refused before the load")
             TestSupport.expectEqual(library.save(text: "Quint Morrow", strength: 1, replacing: nil), nil)
