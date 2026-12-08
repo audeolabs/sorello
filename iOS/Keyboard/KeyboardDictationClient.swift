@@ -64,10 +64,12 @@ struct KeyboardViewState: Equatable {
     var chipResultID: UUID?
 }
 
-/// The keyboard's I/O queue and the polled reader it alone uses (ARCHITECTURE.md, "Keyboard extension"). Its reads and
-/// presence writes run here, off the main thread, one at a time.
+/// The keyboard's I/O queues and the polled reader it alone uses (ARCHITECTURE.md, "Keyboard extension"). The records'
+/// reads run on `queue`, which a tap waits for; presence writes and audio route reads run on `sideQueue`, which nothing
+/// on the main thread waits for.
 private final class KeyboardStoreIO: @unchecked Sendable {
     let queue = DispatchQueue(label: "Sorello.keyboard.store", qos: .userInitiated)
+    let sideQueue = DispatchQueue(label: "Sorello.keyboard.side", qos: .utility)
     let store: SharedDictationStore
     /// Touched only on `queue`.
     private var reader: KeyboardStoreReader
@@ -120,6 +122,8 @@ final class KeyboardDictationClient: ObservableObject {
     private var reads = CoalescedReads()
     private var pollTimer: Timer?
     private var pollsActive = false
+    /// The last pass found a result bound to this field: one goes in per pass, and none while the editing side is busy.
+    private var autoInsertWaiting = false
     /// 10 Hz `mmap` level-slot sampler, active only while showing a host recording.
     private var levelTimer: Timer?
     private var observations: [DarwinNotifier.Observation] = []
@@ -172,7 +176,13 @@ final class KeyboardDictationClient: ObservableObject {
     private var refreshQueued = false
     /// The audio route's outputs, read when the keyboard appears and at each route change, never polled.
     private var routeOutputs: [KeyboardMicrophoneHold.Output] = []
+    /// `AVAudioSession.isOtherAudioPlaying`, read with the route, and only while Bluetooth headphones are in it.
+    private var otherAudioPlaying = false
     private var routeObserver: NSObjectProtocol?
+    /// Names this appearance's route observation: a read from an earlier one is ignored.
+    private var routeObservation: UUID?
+    /// The last pass would have asked for the route (the held microphone's other conditions hold): the poll reads it too.
+    private var routeMatters = false
     private var headphonesGraceEnd: Timer?
     #endif
 
@@ -265,7 +275,10 @@ final class KeyboardDictationClient: ObservableObject {
         #if SORELLO_KEYBOARD_DICTATION
         if let routeObserver { NotificationCenter.default.removeObserver(routeObserver) }
         routeObserver = nil
+        routeObservation = nil
+        routeMatters = false
         routeOutputs = []
+        otherAudioPlaying = false
         headphonesGraceEnd?.invalidate()
         headphonesGraceEnd = nil
         #endif
@@ -601,6 +614,8 @@ final class KeyboardDictationClient: ObservableObject {
                 guard let self, self.isVisible, !self.hiding, self.target?.documentID == field, let store = self.store
                 else { return }
                 self.startAsHostTap(status: store.readStatus())
+                // Its pass shows the record just written, after the one the dictation's change asks for.
+                DispatchQueue.main.async { [weak self] in self?.refresh() }
             },
             noSpeech: { [weak self] in self?.show(KeyboardMessages.noSpeech) },
             level: { [weak self] level in self?.heardLocally(level) },
@@ -610,7 +625,7 @@ final class KeyboardDictationClient: ObservableObject {
     }
 
     /// The held microphone (ARCHITECTURE.md, "In-keyboard dictation (experiment)", Capture, Held microphone), judged at
-    /// every pass. The route is read only when everything else holds.
+    /// every pass. The route, as last read, counts only when everything else holds; only then does the poll read it.
     private func updateHeldMicrophone(tapDictatesInKeyboard: Bool) {
         var conditions = KeyboardMicrophoneHold.Conditions(
             visible: isVisible && !hiding, tapDictatesInKeyboard: tapDictatesInKeyboard,
@@ -619,13 +634,14 @@ final class KeyboardDictationClient: ObservableObject {
             secondsSinceCaptureClosed: local?.captureClosedAt.map { ProcessInfo.processInfo.systemUptime - $0 },
             heldCaptureReported: local?.heldCaptureReported == true,
             otherAudioPlaying: false, holding: local?.isHolding == true)
-        if conditions.visible, tapDictatesInKeyboard, useBuiltInMicrophone, !conditions.dictationCapturing,
-           !conditions.heldCaptureReported {
+        routeMatters = conditions.visible && tapDictatesInKeyboard && useBuiltInMicrophone && !conditions.dictationCapturing
+            && !conditions.heldCaptureReported
+        if routeMatters {
             conditions.bluetoothHeadphones = headphones.observe(
                 KeyboardMicrophoneHold.bluetoothHeadphones(in: routeOutputs), at: ProcessInfo.processInfo.systemUptime)
             // Asked only for a hold about to open.
             if conditions.bluetoothHeadphones, !conditions.holding {
-                conditions.otherAudioPlaying = AVAudioSession.sharedInstance().isOtherAudioPlaying
+                conditions.otherAudioPlaying = otherAudioPlaying
             }
         }
         let holding: Bool
@@ -648,34 +664,58 @@ final class KeyboardDictationClient: ObservableObject {
     }
 
     /// Reads the route now, off the main thread, and again at every `routeChangeNotification`, which AVFAudio posts on
-    /// a thread of its own. Every read runs on the I/O queue, which hands the outputs to the main thread in the order
-    /// read.
+    /// a thread of its own. The notification is a hint, as the Darwin ones are: the poll reads the route too while it
+    /// matters (`readRouteIfItMatters`). Every read runs on the side queue, which hands the outputs to the main thread
+    /// in the order read.
     private func observeRoute() {
-        guard routeObserver == nil, let queue = io?.queue else { return }
-        let readRoute: @Sendable () -> Void = { [weak self] in
-            let outputs = Self.currentRouteOutputs()
-            DispatchQueue.main.async { self?.routeChanged(to: outputs) }
-        }
+        guard routeObserver == nil else { return }
+        let observation = UUID()
+        routeObservation = observation
         routeObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { _ in queue.async(execute: readRoute) }
-        queue.async(execute: readRoute)
+            forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] _ in
+                DispatchQueue.main.async { self?.readRoute() }
+            }
+        readRoute()
     }
 
-    private func routeChanged(to outputs: [KeyboardMicrophoneHold.Output]) {
-        guard isVisible, routeObserver != nil else { return }
+    private func readRoute() {
+        guard let observation = routeObservation, let queue = io?.sideQueue else { return }
+        queue.async { [weak self] in
+            let outputs = Self.currentRouteOutputs()
+            // Asked only when it can count: a hold needs headphones.
+            let otherAudio = KeyboardMicrophoneHold.bluetoothHeadphones(in: outputs)
+                && AVAudioSession.sharedInstance().isOtherAudioPlaying
+            DispatchQueue.main.async { self?.routeRead(outputs, otherAudioPlaying: otherAudio, observation: observation) }
+        }
+    }
+
+    /// The fallback poll's route read, only when a pass would ask for it.
+    private func readRouteIfItMatters() {
+        if routeMatters { readRoute() }
+    }
+
+    private func routeRead(_ outputs: [KeyboardMicrophoneHold.Output], otherAudioPlaying otherAudio: Bool,
+                           observation: UUID) {
+        guard isVisible, !hiding, routeObservation == observation,
+              outputs != routeOutputs || otherAudio != otherAudioPlaying else { return }
+        otherAudioPlaying = otherAudio
         // Headphones that leave the route count from the change, not from the last pass that saw them: a switch of the
         // microphone sends the output through the receiver for a moment (`headphonesGrace`).
-        let uptime = ProcessInfo.processInfo.systemUptime
-        let left = KeyboardMicrophoneHold.bluetoothHeadphones(in: routeOutputs)
-            && !KeyboardMicrophoneHold.bluetoothHeadphones(in: outputs)
-        if left { _ = headphones.observe(true, at: uptime) }
+        let wereIn = KeyboardMicrophoneHold.bluetoothHeadphones(in: routeOutputs)
+        let areIn = KeyboardMicrophoneHold.bluetoothHeadphones(in: outputs)
+        if wereIn, !areIn {
+            _ = headphones.observe(true, at: ProcessInfo.processInfo.systemUptime)
+            // A pass once the grace is over, which no route change may bring.
+            headphonesGraceEnd?.invalidate()
+            headphonesGraceEnd = Timer.mainLoop(after: KeyboardMicrophoneHold.headphonesGrace + 0.05) { [weak self] _ in
+                self?.pass()
+            }
+        } else if areIn {
+            headphonesGraceEnd?.invalidate()
+            headphonesGraceEnd = nil
+        }
         routeOutputs = outputs
         pass()
-        // A pass once the grace is over, which no route change may bring.
-        headphonesGraceEnd?.invalidate()
-        headphonesGraceEnd = left ? Timer.mainLoop(after: KeyboardMicrophoneHold.headphonesGrace + 0.05) { [weak self] _ in
-            self?.pass()
-        } : nil
     }
 
     /// The audio session's current route's outputs: read only, never configured. Off the main thread: it asks
@@ -782,11 +822,11 @@ final class KeyboardDictationClient: ObservableObject {
         }
     }
 
-    /// On the I/O queue: the main thread never waits for the write.
+    /// On the side queue: the main thread never waits for the write.
     private func writePresence() {
         guard isVisible, access == .fullAccess, let io else { return }
         let presence = KeyboardPresence(keyboardInstanceID: instanceID, seenAt: Date())
-        io.queue.async { try? io.store.writePresence(presence) }
+        io.sideQueue.async { try? io.store.writePresence(presence) }
     }
 
     // MARK: Passes
@@ -910,14 +950,14 @@ final class KeyboardDictationClient: ObservableObject {
         #endif
         syncLevelTimer(active: isHostRecording)
         #if SORELLO_KEYBOARD_DICTATION
-        syncPollTimer(active: Self.tracksDictation(mode) || local?.isRunning == true)
+        syncPollTimer(active: Self.tracksDictation(mode) || autoInsertWaiting || local?.isRunning == true)
         #else
-        syncPollTimer(active: Self.tracksDictation(mode))
+        syncPollTimer(active: Self.tracksDictation(mode) || autoInsertWaiting)
         #endif
         publish(mode, intent: intent, status: status, now: now, startDictatesInKeyboard: startDictatesInKeyboard)
     }
 
-    /// A dictation is in progress: the poll runs at `activePollInterval`.
+    /// A dictation is in progress, or a result waits to be inserted here: the poll runs at `activePollInterval`.
     private static func tracksDictation(_ mode: KeyboardMode) -> Bool {
         switch mode {
         case .starting, .recording, .transcribing, .waitingForModel: return true
@@ -939,6 +979,9 @@ final class KeyboardDictationClient: ObservableObject {
         pollTimer = Timer.mainLoop(after: interval, repeats: true, tolerance: interval / 4) { [weak self] timer in
             guard let self else { return timer.invalidate() }
             self.requestRead()
+            #if SORELLO_KEYBOARD_DICTATION
+            self.readRouteIfItMatters()
+            #endif
         }
     }
 
@@ -948,7 +991,9 @@ final class KeyboardDictationClient: ObservableObject {
         // read earlier stand in for them, so a deferred one is still delivered on a later pass.
         resultInbox.update(from: store, status: status, now: now)
         let plan = ledger.plan(for: resultInbox.results, documentID: documentID, now: now)
+        autoInsertWaiting = !plan.autoInsert.isEmpty
         #if SORELLO_KEYBOARD_DICTATION
+        if local?.nextBoundText != nil { autoInsertWaiting = true }
         if let local {
             // While one runs, host results are read but none is claimed or inserted, nor offered.
             guard !local.isRunning else {

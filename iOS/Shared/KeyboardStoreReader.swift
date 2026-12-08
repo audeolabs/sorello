@@ -69,7 +69,11 @@ private struct CachedRead<Value> {
         let current = FileStamp(info)
         if current == stamp { return last }
         last = reading()
-        if case .unreadable = last { stamp = nil } else { stamp = current }
+        switch last {
+        case .value, .incompatible: stamp = current
+        // Gone between the stat and the read, or not readable now: read again next time.
+        case .absent, .unreadable: stamp = nil
+        }
         return last
     }
 }

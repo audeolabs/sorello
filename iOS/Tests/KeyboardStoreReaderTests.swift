@@ -14,8 +14,9 @@ enum KeyboardStoreReaderTests {
             ("anIncompatibleRecordStaysIncompatible", testAnIncompatibleRecordStaysIncompatible),
             ("oneReadRunsAtATime", testOneReadRunsAtATime),
             ("requestsDuringAReadRunOneMore", testRequestsDuringAReadRunOneMore),
-            ("aNewerReadDropsTheReadInFlight", testAWriteDropsTheReadInFlight),
-            ("supersedingWithNoReadInFlightChangesNothing", testAWriteWithNoReadInFlightChangesNothing),
+            ("aNewerReadDropsTheReadInFlight", testANewerReadDropsTheReadInFlight),
+            ("supersedingWithNoReadInFlightChangesNothing", testSupersedingWithNoReadInFlightChangesNothing),
+            ("aSupersededReadIsFollowedByOneRead", testASupersededReadIsFollowedByOneRead),
         ]
     }
 
@@ -159,7 +160,7 @@ enum KeyboardStoreReaderTests {
 
     /// A newer read ran on another path (a tap reads right after its write): the read in flight may have read the files
     /// before that write, so its result is dropped and another read follows.
-    private static func testAWriteDropsTheReadInFlight() {
+    private static func testANewerReadDropsTheReadInFlight() {
         var reads = CoalescedReads()
         _ = reads.request()
         reads.supersede()
@@ -167,10 +168,22 @@ enum KeyboardStoreReaderTests {
         TestSupport.expectEqual(reads.finish(), CoalescedReads.Finish(useResult: true, startAnother: false))
     }
 
-    private static func testAWriteWithNoReadInFlightChangesNothing() {
+    private static func testSupersedingWithNoReadInFlightChangesNothing() {
         var reads = CoalescedReads()
         reads.supersede()
         TestSupport.expect(reads.request(), "a write blocked the next read")
         TestSupport.expectEqual(reads.finish(), CoalescedReads.Finish(useResult: true, startAnother: false))
+    }
+
+    /// However many newer reads and requests come while one runs, exactly one read follows it, and that one is used.
+    private static func testASupersededReadIsFollowedByOneRead() {
+        var reads = CoalescedReads()
+        _ = reads.request()
+        reads.supersede()
+        TestSupport.expect(!reads.request(), "a read started while one runs")
+        reads.supersede()
+        TestSupport.expectEqual(reads.finish(), CoalescedReads.Finish(useResult: false, startAnother: true))
+        TestSupport.expectEqual(reads.finish(), CoalescedReads.Finish(useResult: true, startAnother: false))
+        TestSupport.expect(reads.request(), "reads stopped starting")
     }
 }

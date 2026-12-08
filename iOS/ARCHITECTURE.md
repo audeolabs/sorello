@@ -2197,8 +2197,8 @@ Lock Screen.
   - With Full Access it observes `.status` and `.result`, polls as a fallback
     every `KeyboardDictationClient.activePollInterval` (0.2 s) while a
     dictation is starting, recording, transcribing or waiting for the model
-    (the host's, or one in the keyboard) and every `idlePollInterval` (1 s)
-    otherwise, writes presence every `keyboardPresenceInterval`,
+    (the host's, or one in the keyboard) or a result bound to the field
+    waits to be inserted, and every `idlePollInterval` (1 s) otherwise, writes presence every `keyboardPresenceInterval`,
     and while displaying a host recording runs a 0.1 s level timer that reads
     only `level.shm` via `SharedLevelReader` (unmapped when the keyboard
     hides) without touching `status.json`. It reads the result files only when
@@ -2207,8 +2207,10 @@ Lock Screen.
     Without Full Access it neither polls nor writes.
   - **Reads off the main thread.** The poll's and the notifications' reads of
     `status.json`, `intent.json` and (in an experiment build)
-    `keyboard-dictation.json`, and the presence writes, run on one serial
-    I/O queue (`KeyboardStoreReader`, `CoalescedReads`, Shared; tested). A
+    `keyboard-dictation.json` run on one serial I/O queue
+    (`KeyboardStoreReader`, `CoalescedReads`, Shared; tested), and the
+    presence writes and audio route reads on another, which the main thread
+    never waits for. A
     file is `stat`ed first and read and decoded again only when its device,
     inode, size or modification time changed (every store write renames a
     new file into place); an unreadable read is never kept. One read runs at
@@ -2217,11 +2219,13 @@ Lock Screen.
     keyboard appearing and every tap read on the main thread instead, so
     the tap's pass shows what it just wrote; a background read in flight
     then is dropped, so an older read never replaces a newer one. The
-    checks that must be fresh (the stale-writer guard, the route at a tap,
+    checks that must be fresh (the stale-writer guard, the dictation route
+    at a tap (`routeTap`),
     whether the host owns the microphone before in-keyboard text is
     delivered or WebKit grants the microphone) still read the files where
     they decide. A pass the in-keyboard dictation asks for (its phase
-    changed, a chunk's level) reads nothing.
+    changed, a chunk's level) reads nothing, except after it hands a tap
+    to the host, which reads to show the record it wrote.
   - It holds the `KeyboardResultLedger` per instance, in memory, and binds
     every request it writes `record` or `finish` for to the current field
     ([Results](#results-sharedkeyboardresultsswift-textinsertionformatterswift-pure-tested)).
@@ -2453,15 +2457,16 @@ unchanged and always wins.
     when the keyboard appeared (it changes only in the app, while the
     keyboard is hidden), Bluetooth headphones are in the route (the audio session's current
     route has a Bluetooth A2DP, LE or hands-free output; read only, off the
-    main thread, when the keyboard appears and at every
-    `AVAudioSession.routeChangeNotification`, never polled) or left it
+    main thread, when the keyboard appears, at every
+    `AVAudioSession.routeChangeNotification`, and at the fallback poll
+    while everything else here holds) or left it
     within the last `KeyboardMicrophoneHold.headphonesGrace` (1 s, counted
     from the route change, with a pass when it is over), no
     dictation's capture is open or closed less than
     `KeyboardMicrophoneHold.reopenDelay` (1 s) ago, and, for a hold about
     to open, no other
     app is playing audio (`AVAudioSession.isOtherAudioPlaying`; read
-    only), because holding puts the headphones in hands-free mode: music
+    only, with the route, while headphones are in it), because holding puts the headphones in hands-free mode: music
     or a podcast would pause or drop to call quality as the keyboard
     appears, just for typing. That tap switches at the tap instead. A hold
     already open does not let go when other audio starts, because the held
