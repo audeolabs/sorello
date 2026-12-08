@@ -46,7 +46,8 @@ protocol WordCorrecting: AnyObject {
     /// An accidental space (ARCHITECTURE.md, "Word autocorrect", Accidental spaces): for `previous` and `word` (lowercase
     /// letters) typed with a space between them tapped at `space`, the lexicon word `previous` + a letter + `word`
     /// ("delicate" for "deli ate"), lowercase, when the space tap as that letter and the merged word beat keeping both
-    /// words, and `previous` with `correction` (what a commit would otherwise make of `word`, if anything), by the merge
+    /// words, and `previous` with `correction` (what a commit would otherwise make of `word`, if anything: a word, or a
+    /// split's two words), by the merge
     /// margin; nil otherwise. `context` is the normalized text before `previous`.
     func merge(context: String, previous: String, space: (x: Double, y: Double), word: String, correction: String?,
                keys: [PlacedKey], params: AutocorrectParams) -> String?

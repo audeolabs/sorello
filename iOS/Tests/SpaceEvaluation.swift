@@ -139,7 +139,8 @@ enum SpaceEvaluation {
     }
 
     /// What the commit puts in, lowercase, for `typed` (one tap per letter, at `points`) after `before` typed by the
-    /// keyboard, or nil to keep it. With `previous`, that word was typed first and its space tapped at `space`.
+    /// keyboard, or nil to keep it. With `previous`, that word was typed first and its space tapped at `space`, and a
+    /// merge of both is marked " (merged)".
     static func commit(_ setup: AutocorrectSetup, before: String, previous: (word: String, space: TapPoint)? = nil,
                        typed: String, points: [TapPoint?]) -> String? {
         var record = WordTapRecord()
@@ -154,7 +155,10 @@ enum SpaceEvaluation {
         for (letter, point) in zip(typed, points) { record.edited(deleted: 0, inserted: String(letter), point: point) }
         let review = WordAutocorrect.review(before: text + typed, record: record, reverted: [], merges: previous != nil,
                                             setup: setup)
-        return review?.correction?.replacement.lowercased()
+        guard let correction = review?.correction else { return nil }
+        // A merge replaces both words and the space between them.
+        let merged = correction.typed.contains(" ") && !correction.replacement.contains(" ")
+        return correction.replacement.lowercased() + (merged && previous != nil ? " (merged)" : "")
     }
 
     struct Counts: Equatable, CustomStringConvertible {
@@ -204,7 +208,7 @@ enum SpaceEvaluation {
                     guard let high = highSpace(below: characters[position]) else { continue }
                     let previous = String(characters[..<position]), rest = String(characters[(position + 1)...])
                     count("merged", commit(setup, before: before, previous: (previous, high), typed: rest, points: rest.map(centre)),
-                          meant: word, before + previous + " " + rest)
+                          meant: word + " (merged)", before + previous + " " + rest)
                 }
                 guard index + 1 < words.count else { continue }
                 let next = words[index + 1]
@@ -221,8 +225,7 @@ enum SpaceEvaluation {
                     let result = commit(setup, before: before, previous: (word, highSpace(below: letter)!), typed: next,
                                         points: next.map(centre))
                     // Merged: one word in place of both (a correction of the second word alone is the corrector's own).
-                    let merged = result.map { !$0.contains(" ") && $0.count == word.count + 1 + next.count } == true
-                    count("pairs", merged ? result.map { $0 + " (merged)" } : nil, meant: nil,
+                    count("pairs", result?.hasSuffix(" (merged)") == true ? result : nil, meant: nil,
                           before + word + " " + next + " (under \(letter))")
                 }
                 turn += 1

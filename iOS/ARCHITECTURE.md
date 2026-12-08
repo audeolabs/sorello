@@ -4403,7 +4403,9 @@ make, swipe, dictation, undo, or hiding and showing (except as below).
   `noteSpace`). It goes wherever the finished word goes (anything that clears,
   restarts or reopens the record), and with the points when the keys move. A
   space typed any other way (another layer, VoiceOver, a strip choice, a
-  commit that corrected the word, a Delete and retype of the space) has none.
+  commit that corrected the word) has none, and neither has a space typed
+  again after a Delete of the word's space took it back
+  (`WordTapRecord.respaced`): that space was meant.
 - **Deletion.** Delete within the word removes its last characters. Deleting
   past the word's start, or any other edit, leaves no word owned until the
   keyboard's next own separator, with one exception:
@@ -4659,9 +4661,10 @@ space bar ("deli ate", "a out") become one ("delicate", "about"):
   `lmWeight` × log P(merged | the sentence's words); keeping scores it at
   the space bar plus `lmWeight` × (log P(first | the words) + log P(second |
   those and first)), with log P("<unk>") + `logOOV` for a word outside the
-  lexicon. When a commit would otherwise correct the second word, the first
-  word with that correction is a reading to beat too, scored the same way
-  with the correction's letters as if typed exactly (which only favours it).
+  lexicon. When a commit would otherwise correct or split the second word,
+  the first word with that correction (a split's two words in turn) is a
+  reading to beat too, scored the same way with the correction's letters as
+  if typed exactly (which only favours it).
 - **Margin:** the best merge (ties: higher frequency, then the first form)
   replaces the words only if it beats the likelier reading by `mergeRatio`
   (20). Otherwise the commit goes on as for the second word alone.
@@ -4717,7 +4720,8 @@ correction as large as against keeping let it win 6 more ("lunchon" →
 "luncheon"); before "outta", "hehe", "shoulda" and "coulda" were chat words
 and parts could repeat, a margin of 1 split all four; three-letter runs
 gained 2 and split names like "isa"; letting lexicon words split gained 4.
-Merges were the same at every margin from 1 to 1000.
+Merges were the same at every margin from 1 to 20 (119), 117 at 1000, and
+no pair merged at any of them.
 
 **Word models** (`WordModel`; reference: `tap/wordlm.py`, `tap/wordlstm.py`).
 All give log P(word | the sentence's previous words) over the lexicon's forms

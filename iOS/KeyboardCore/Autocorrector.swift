@@ -443,7 +443,9 @@ final class Autocorrector: WordCorrecting {
         guard n >= Self.splitLength, typed.bytes.count == n, !known, p.lmWeight > 0,
               keep.isFinite, constants.match.isFinite else { return nil }
         // The margin a single-word correction of a word outside the lexicon needs: a split is one more candidate for it.
-        let bar = max(keep + constants.thresholdOOV, single + log(Self.splitOverCorrection))
+        // Beat keeping by the margin and the single-word candidate outright.
+        let over = single + log(Self.splitOverCorrection)
+        let bar = max(keep + constants.thresholdOOV, over)
         guard bar.isFinite else { return nil }
         var matched = 0.0
         var rows = [Double](repeating: 0, count: n)
@@ -495,7 +497,7 @@ final class Autocorrector: WordCorrecting {
                 guard rights.count == split.right.count else { continue }
                 for (right, logProb) in zip(split.right, rights) where right != left {
                     let score = head + p.lmWeight * logProb
-                    if score.isFinite, score >= bar, score > best?.score ?? -.infinity {
+                    if score.isFinite, score >= bar, score > over, score > best?.score ?? -.infinity {
                         best = (leftForm + " " + lexicon.form(at: right), score)
                     }
                 }
@@ -519,7 +521,7 @@ final class Autocorrector: WordCorrecting {
     /// tap near the letter, within about the top quarter of the space bar (10 of its 43 points on a 402-point iPhone).
     static let mergeTouchFloor = 1.0 / 30
     /// The odds a merge needs against keeping both words: 20. On bundle b33 no pair typed as meant merged at any ratio
-    /// from 1 to 1000, and words typed with the space bar for a letter merged alike from 1 to 20.
+    /// from 1 to 1000, and words typed with the space bar for a letter merged alike from 1 to 20 (119 of 123; 117 at 1000).
     static let mergeRatio = 20.0
 
     /// Two words typed with a letter's tap landing on the space bar (ARCHITECTURE.md, "Word autocorrect", Accidental
@@ -558,13 +560,23 @@ final class Autocorrector: WordCorrecting {
         let merged = model.logProbs(context: words, words: ids.map(lexicon.form(at:)))
         let headKnown = lexicon.contains(previous), tailKnown = lexicon.contains(word)
         let heads = model.logProbs(context: words, words: [headKnown ? previous : Self.unknown])
-        // The word as typed, and its correction (scored as if its letters had been typed: at least its own score).
-        let tails = model.logProbs(context: words + [previous],
-                                   words: [tailKnown ? word : Self.unknown] + (correction.map { [$0] } ?? []))
+        let tails = model.logProbs(context: words + [previous], words: [tailKnown ? word : Self.unknown])
         guard merged.count == ids.count, let headLogProb = heads.first, let tailLogProb = tails.first else { return nil }
         let head = likelihoods[bar] + p.lmWeight * headLogProb + (headKnown ? 0 : p.logOOV)
         var keep = head + p.lmWeight * tailLogProb + (tailKnown ? 0 : p.logOOV)
-        if tails.count == 2, (head + p.lmWeight * tails[1]).isFinite { keep = max(keep, head + p.lmWeight * tails[1]) }
+        // The word's correction (one word, or a split's two in turn), scored as if its letters had been typed: at least
+        // its own score.
+        if let correction {
+            var context = words + [previous]
+            var reading = head
+            for part in correction.split(separator: " ").map(String.init) {
+                let known = lexicon.contains(part)
+                reading += p.lmWeight * (model.logProbs(context: context, words: [known ? part : Self.unknown]).first ?? -.infinity)
+                    + (known ? 0 : p.logOOV)
+                context.append(part)
+            }
+            if reading.isFinite { keep = max(keep, reading) }
+        }
         guard keep.isFinite else { return nil }
         var best: (id: Int, logOdds: Double)?
         for index in ids.indices {

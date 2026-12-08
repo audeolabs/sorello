@@ -86,7 +86,7 @@ enum WordAutocorrect {
         "lol", "lmao", "lmk", "omg", "btw", "idk", "tbh", "imo", "brb", "ty", "thx", "np", "smh", "ikr", "nvm",
         "ok", "okay", "haha", "hahaha", "ugh", "yay", "gonna", "wanna", "gotta", "kinda", "sorta", "yeah", "nah",
         "yep", "nope", "ur", "shoulda", "coulda", "woulda", "musta", "outta", "lotta", "oughta", "hafta", "gimme", "lemme",
-        "dunno", "hehe", "haha", "hahaha",
+        "dunno", "hehe",
     ]
 
     /// Two words typed run together, corrected to the two words as Apple's keyboard does, whatever the corrector says
@@ -266,7 +266,7 @@ enum WordAutocorrect {
                                     record: record)
         }
         // An accidental space before the word: the word before it, the space as a letter and this word may be one word, against
-        // keeping both and against this word's own correction (never a fixed one, which is certain).
+        // keeping both and against this word's own correction or split (never a fixed correction, which is certain).
         if merges, fixed == nil, let merged = merge(before: before, record: record, word: word, lowered: lowered,
                                                     corrected: corrected != lowered && !corrected.isEmpty ? corrected : nil,
                                                     reverted: reverted, neverCorrect: neverCorrect, setup: setup) {

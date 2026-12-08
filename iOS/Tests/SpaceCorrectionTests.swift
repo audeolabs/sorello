@@ -199,6 +199,15 @@ enum SpaceCorrectionTests {
         // The second word's correction, likely after the first, keeps them too.
         TestSupport.expectEqual(merge(corrector(ate: 1e-4, eat: 0.5), "", "deli", high("c"), "ate", correction: "eat"), nil)
         TestSupport.expectEqual(merge(corrector(ate: 1e-4, eat: 1e-4), "", "deli", high("c"), "ate", correction: "eat"), "delicate")
+        // A split's two words, each in turn after the words before it.
+        let split = AutocorrectCoreTests.make([("be", 200), ("a", 200), ("use", 200), ("because", 200)],
+                                              ["be": 1e-3, "a": 1e-3, "use": 1e-3, "because": 0.01],
+                                              byPrevious: ["be": ["a": 1e-3], "a": ["use": 1e-3]])
+        TestSupport.expectEqual(merge(split, "", "be", high("c"), "ause", correction: "a use"), "because")
+        let likelySplit = AutocorrectCoreTests.make([("be", 200), ("a", 200), ("use", 200), ("because", 200)],
+                                                    ["be": 0.5, "a": 1e-3, "use": 1e-3, "because": 0.01],
+                                                    byPrevious: ["be": ["a": 0.5], "a": ["use": 0.5]])
+        TestSupport.expectEqual(merge(likelySplit, "", "be", high("c"), "ause", correction: "a use"), nil)
     }
 
     // MARK: The record
@@ -248,6 +257,13 @@ enum SpaceCorrectionTests {
         record = typed("deli", "a")
         record.noteSpace(at: TapPoint(x: 9, y: 9))
         TestSupport.expectEqual(record.finished?.space, point)
+        // A space typed again after a Delete of the first keeps no point, until the word is cleared.
+        record = typed("deli", "")
+        record.edited(deleted: 1, inserted: "")
+        record.edited(deleted: 0, inserted: " ")
+        record.noteSpace(at: point)
+        TestSupport.expectEqual(record.finished?.space, nil)
+        TestSupport.expect(record.finished?.respaced == true, "the retyped space is not marked")
         var plain = WordTapRecord()
         plain.startOwned(after: ".")
         plain.noteSpace(at: point)
@@ -341,9 +357,13 @@ enum SpaceCorrectionTests {
         TestSupport.expectEqual(review("ate", after: "deli", never: ["deli"])?.correction, nil)
         TestSupport.expectEqual(review("ate", after: "deli", reverted: ["deli ate"])?.correction, nil)
         TestSupport.expectEqual(review("ok", after: "lol")?.correction, nil)
-        // A fixed correction is certain: "cant" is "can't".
+        // A fixed correction is certain: "cant" is "can't". A split of the second word is passed as its correction.
         TestSupport.expectEqual(review("cant", after: "deli")?.correction?.replacement, "can't")
         TestSupport.expectEqual(corrector.mergeCalls.count, calls)
+        corrector.splits = ["ause": "a use"]
+        corrector.merges["be ause"] = "because"
+        TestSupport.expectEqual(review("ause", after: "be")?.correction?.replacement, "because")
+        TestSupport.expectEqual(corrector.mergeCalls.last?.correction, "a use")
     }
 
     // MARK: The editor
@@ -476,13 +496,21 @@ enum SpaceCorrectionTests {
             $0.pump()
         }
         TestSupport.expect(caret.corrector.mergeCalls.isEmpty, "merged after a caret move")
+        // A space refused because it was pressed in another identified field leaves no point.
+        let refused = AutocorrectRig.typingASpace(after: "x", corrections: [:])
+        refused.tap("deli")
+        refused.press(.space)
+        refused.editor.press(.space, field: UUID(), at: refused.tick(), now: refused.tick(), point: TapPoint(x: 160, y: 171))
+        TestSupport.expectEqual(refused.text, "x deli ")
+        TestSupport.expectEqual(refused.editor.wordTaps.finished?.space, nil)
+        // A space deleted and typed again was meant, even tapped high: no merge.
         let retyped = typed {
             $0.tapSpace(at: TapPoint(x: 160, y: 171))
             $0.heldDelete()
-            $0.press(.space)
+            $0.tapSpace(at: TapPoint(x: 160, y: 171))
         }
         TestSupport.expectEqual(retyped.text, "x deli ate ")
-        TestSupport.expect(retyped.corrector.mergeCalls.isEmpty, "merged after the space was typed again without a point")
+        TestSupport.expect(retyped.corrector.mergeCalls.isEmpty, "merged after the space was deleted and typed again")
     }
 
     /// Owned is not enough: the proxy must show the word before, the space and the word, and the text after the caret it

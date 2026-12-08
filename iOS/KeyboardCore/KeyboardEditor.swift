@@ -948,7 +948,7 @@ final class KeyboardEditor {
     private func commit(_ action: KeyAction, field: UUID?, at timestamp: TimeInterval, now: TimeInterval, point: TapPoint?) {
         var made: (correction: WordAutocorrect.Correction, context: SwipeEditContext)?
         var offered: (review: WordAutocorrect.Review, keyText: String, context: SwipeEditContext)?
-        typeInParts(field: field, now: now, recordEachDeletion: true) { [self] before in
+        let typed = typeInParts(field: field, now: now, recordEachDeletion: true) { [self] before in
             let text = before ?? ""
             // Owned AND shown by the host: the proxy must show exactly the word after its separator (a host may
             // have rejected characters, or not show our edits yet). A veto only: the deletions still come from
@@ -983,7 +983,7 @@ final class KeyboardEditor {
         }
         // A space bar tap after a word kept as typed: its point stays with the word it finished, for a merge at the next
         // commit key (ARCHITECTURE.md, "Word autocorrect", Accidental spaces).
-        if made == nil, action == .space { wordTaps.noteSpace(at: point) }
+        if typed, made == nil, action == .space { wordTaps.noteSpace(at: point) }
         guard let offered else { return }
         let review = offered.review
         let showsStrip = action != .returnKey && !review.choices.isEmpty
