@@ -2641,12 +2641,21 @@ unchanged and always wins.
     not busy, results are taken oldest first, and the chip offers the
     newest of either kind. The chip acts on the result it showed, by id, and
     does nothing if that one has expired or been taken meanwhile.
-  - The engine stays loaded while this keyboard instance is visible, so the
-    next dictation starts warm. It is released when the keyboard hides and
-    on a memory warning while no dictation runs, after any preparation or
-    model work has ended; a new one is made only after that. A memory
-    warning during a dictation is counted in the record and does not end
-    it: the experiment is to see what iOS allows.
+  - One `KeyboardSpeech` (and so one `SpeechEngine` and `KeyboardWorkLine`)
+    is shared process-wide across `KeyboardViewController` instances for the
+    same model directory, coordinated by `KeyboardSpeechCoordinator` and
+    `KeyboardSpeechOwnership` (KeyboardCore; pure, tested). App switches
+    therefore never prepare two engines at once: once an outgoing controller
+    ends or hides, a new controller's tap waits behind that draining work and
+    release on the shared work line. The engine stays loaded while a holding
+    keyboard instance is visible, so the next dictation starts warm; it is
+    released once when the last holding controller hides (a late or repeated
+    `hide()` from an outgoing controller never releases an engine another
+    controller holds) and on a memory warning while no controller is running
+    a dictation (deduplicated across controllers), after any preparation or
+    model work has ended; a new one is made only after that. A memory warning
+    during a dictation is counted in the record and does not end it: the
+    experiment is to see what iOS allows.
 - **Record** (`KeyboardDictationRecord`, Shared; pure, tested). The
   keyboard writes `keyboard-dictation.json` (a staged write) at the tap and
   again at every step, so a keyboard that iOS terminates leaves the last step
@@ -4051,7 +4060,9 @@ thread when it starts; any missing or invalid file (as far as the checks below
 reach), or decode settings out of range, leaves swipe typing off. `bundle.json` is read once per process and
 each section decoded on its own (`SwipeBundle`), so an invalid section turns
 off only its own feature; swipe typing, soft key edges and autocorrect each
-load through their own `BundleModelLoader`, in parallel.
+load through their own process-wide `BundleModelLoader`, in parallel, and
+cached models are reused across `KeyboardViewController` instances without
+reloading or duplicating their memory.
 
 **Checking the bundle's files** (`LFBinaryFile.Validation`). A file read in
 place (the swipe lexicon, the autocorrect lexicon and its word model) is
@@ -4291,11 +4302,14 @@ edges, and an invalid section, or a model file that is missing or invalid,
 turns off soft key edges only, never the swipe bundle. The default model
 loads off the main thread when the keyboard appears with the switch on; until
 it has loaded, taps type the nearest key. The load is bookkept by
-`ModelLoadSlot` (KeyboardCore), through the keyboard's `BundleModelLoader`:
-appearing again while it is in flight, as when switching to the emoji
-keyboard and back, starts no second load. Turning the
-switch off drops the model and discards a load that ends while it is off; a
-load still in flight when the switch comes back on is kept and installed. A load
+`ModelLoadSlot` (KeyboardCore), through the keyboard's process-wide
+`BundleModelLoader`: appearing again while it is in flight, as when switching
+to the emoji keyboard and back, or creating another `KeyboardViewController`
+on an app switch, starts no second load; once loaded, a new controller gets
+the cached `TapModel` synchronously (keeping its own per-field `TapPrior`
+cache). Turning the switch off drops the cached model across every controller
+and discards a load that ends while it is off; a load still in flight when
+the switch comes back on is kept and installed. A load
 that failed or was discarded is tried again the next time the keyboard
 appears with the switch on.
 
@@ -4963,18 +4977,23 @@ section's checks:
 An invalid section, or a named file that is missing or invalid, means no
 corrector. It never turns off the swipe bundle or soft key edges. The default
 model loads off the main thread when the keyboard appears with the switch on,
-at most once at a time, like the soft key edges model (`ModelLoadSlot`,
-[Soft key edges](#soft-key-edges)).
+at most one load at a time per process, like the soft key edges model
+(`ModelLoadSlot` and the shared `BundleModelLoader`,
+[Soft key edges](#soft-key-edges)). The loaded typing models stay cached in
+the extension process across controller lifetimes until their setting turns
+off. The shared corrector's context caches (`forgetContext()`) are dropped
+whenever a keyboard appears, hides, or deallocates.
 A correction runs on the main thread at the commit key.
 
-**Privacy.** The context (with the corrector's ranking of every form for the
-last one), the word, its points, the strip's words (the next words
-included), the reverted words and a "Never correct" offer stay in the
-instance's memory. They
-are dropped when the keyboard hides (the reverted words when the instance
-ends; the word being typed, without its points, and a digest of the text
-around it until the keyboard appears again, "Hiding" above), and are never
-logged, stored, sent or learned from, with one
+**Privacy.** The context (with the shared corrector's ranking of every form
+for the last one), the word, its points, the strip's words (the next words
+included), the reverted words and a "Never correct" offer stay in memory only
+(never on disk). The shared corrector's context caches are dropped whenever a
+keyboard appears, hides, or deallocates, and the per-controller state is
+dropped when the keyboard hides (the reverted words when the instance ends;
+the word being typed, without its points, and a digest of the text around it
+until the keyboard appears again, "Hiding" above). None of it is ever logged,
+stored, sent or learned from, with one
 exception: a word the user taps "Never correct" for is stored on this iPhone
 only, in the never-correct store, until the user clears it in Diagnostics. The
 app reads only the count. The models are fixed.

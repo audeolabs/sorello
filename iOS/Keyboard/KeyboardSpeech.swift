@@ -7,11 +7,24 @@ import SpeechEngine
 /// The keyboard's `SpeechEngine` over the model the app carries (ARCHITECTURE.md, "In-keyboard dictation (experiment)",
 /// Transcription): loaded where it lies in the app, with no store and without hashing its files again (the app's
 /// signed bundle, `SpeechEngine(carriedModel:)`), on the Neural Engine, with an empty dictionary (the entries never
-/// leave the app). It stays loaded while this keyboard instance is visible, so the next dictation starts
-/// warm, and is released when asked once any model work has ended. A new engine is made, and a new attempt touches it,
-/// only after the last attempt's model work has ended.
+/// leave the app). One instance is shared process-wide per model directory across `KeyboardViewController` instances,
+/// coordinated by `KeyboardSpeechCoordinator` so app switches never overlap two engines and a hidden controller never
+/// releases an engine another controller holds or uses.
 @MainActor
 final class KeyboardSpeech {
+    private static var sharedByPath: [String: KeyboardSpeech] = [:]
+
+    /// The process-wide `KeyboardSpeech` for `modelDirectory` (canonicalized by path so equivalent URLs with or
+    /// without trailing slashes share one engine).
+    static func shared(for modelDirectory: URL) -> KeyboardSpeech {
+        let canonical = modelDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        let key = canonical.path
+        if let existing = sharedByPath[key] { return existing }
+        let created = KeyboardSpeech(modelDirectory: canonical)
+        sharedByPath[key] = created
+        return created
+    }
+
     /// `Sorello.app/Model/`, from the keyboard's bundle (`Sorello.app/PlugIns/SorelloKeyboard.appex`), when its
     /// `bundle.json` is readable; nil otherwise.
     static func carriedModel(keyboardBundle: URL = Bundle.main.bundleURL) -> URL? {
@@ -20,55 +33,51 @@ final class KeyboardSpeech {
         return FileManager.default.isReadableFile(atPath: model.appendingPathComponent("bundle.json").path) ? model : nil
     }
 
-    private let modelDirectory: URL
-    private var engine: SpeechEngine?
-    /// Whether an attempt that uses `engine` starts warm (`KeyboardEngineWarmth`).
-    private var warmth = KeyboardEngineWarmth()
-    /// Every attempt's end and every release, in order (`KeyboardWorkLine`).
-    private let work = KeyboardWorkLine()
+    private let coordinator: KeyboardSpeechCoordinator<SpeechEngine>
 
     init(modelDirectory: URL) {
-        self.modelDirectory = modelDirectory
+        coordinator = KeyboardSpeechCoordinator(
+            makeEngine: { SpeechEngine(carriedModel: modelDirectory, compute: .neuralEngine, dictionary: { _ in .empty }) },
+            waitForModelWork: { await $0.waitUntilModelWorkEnds() })
     }
 
     /// An engine is loaded and prepared, and not on its way out: an attempt now starts warm.
-    var isWarm: Bool { warmth.isWarm }
+    var isWarm: Bool { coordinator.isWarm }
 
-    /// The engine for an attempt, once every earlier attempt's model work and every release asked for have ended: the
-    /// loaded one, or a new one. Nil, making nothing, when the calling task was cancelled meanwhile.
-    func engineWhenFree() async -> SpeechEngine? {
-        guard await work.waitUntilFree(), !Task.isCancelled else { return nil }
-        if let engine { return engine }
-        let engine = SpeechEngine(carriedModel: modelDirectory, compute: .neuralEngine, dictionary: { _ in .empty })
-        self.engine = engine
-        warmth.made(ObjectIdentifier(engine))
-        return engine
+    /// `owner` started a dictation attempt.
+    func beginAttempt(owner: UUID) {
+        coordinator.beginAttempt(owner: owner)
+    }
+
+    /// `owner`'s dictation attempt ended without a transcription task to drain.
+    func endAttempt(owner: UUID) {
+        coordinator.endAttempt(owner: owner)
+    }
+
+    /// The engine for `owner`'s attempt, once every earlier attempt's model work and every release asked for have
+    /// ended: the loaded one, or a new one. Nil, making nothing, when cancelled or `owner` is no longer running.
+    func engineWhenFree(for owner: UUID) async -> SpeechEngine? {
+        await coordinator.engineWhenFree(for: owner)
     }
 
     /// `engine` prepared successfully.
     func prepared(_ engine: SpeechEngine) {
-        warmth.prepared(ObjectIdentifier(engine))
+        coordinator.prepared(engine)
     }
 
-    /// An attempt ended: the next waits until `ended` is done and the engine's model work has drained.
-    func attemptEnding(after ended: Task<Void, Never>) {
-        let engine = self.engine
-        work.then {
-            await ended.value
-            await engine?.waitUntilModelWorkEnds()
-        }
+    /// `owner`'s attempt ended: the next waits until `ended` is done and the engine's model work has drained.
+    func attemptEnding(after ended: Task<Void, Never>, owner: UUID) {
+        coordinator.attemptEnding(after: ended, owner: owner)
     }
 
-    /// Releases the engine and its model once any preparation or model work has ended. From now on a tap is cold.
-    func release() {
-        let engine = self.engine
-        let identity = engine.map(ObjectIdentifier.init)
-        warmth.releaseRequested(identity)
-        work.then { [weak self] in
-            await engine?.waitUntilModelWorkEnds()
-            // Only the engine this release was asked for; one made since stays.
-            if let self, self.warmth.released(identity) { self.engine = nil }
-        }
+    /// `owner` hid or deallocated: releases the engine once its work has ended if no other controller holds it.
+    func relinquish(owner: UUID) {
+        coordinator.relinquish(owner: owner)
+    }
+
+    /// A memory warning arrived: releases the engine once its work has ended if no controller is running a dictation.
+    func releaseIfIdle() {
+        coordinator.releaseIfIdle()
     }
 }
 
@@ -104,6 +113,7 @@ final class KeyboardTranscription {
     }
 
     private let speech: KeyboardSpeech
+    private let owner: UUID
     private let pipeline: KeyboardAudioPipeline
     private var report: ((Report) -> Void)?
     private var engine: SpeechEngine?
@@ -111,17 +121,19 @@ final class KeyboardTranscription {
     private var tasks: [Task<Void, Never>] = []
     private var finishing = false
 
-    init(speech: KeyboardSpeech, pipeline: KeyboardAudioPipeline, report: @escaping (Report) -> Void) {
+    init(speech: KeyboardSpeech, owner: UUID, pipeline: KeyboardAudioPipeline, report: @escaping (Report) -> Void) {
         self.speech = speech
+        self.owner = owner
         self.pipeline = pipeline
         self.report = report
     }
 
     /// Loads the model, or waits for the loaded one, beside capture; streams once it is ready.
     func start() {
+        let owner = self.owner
         tasks.append(Task { [weak self] in
             guard let speech = self?.speech else { return }
-            guard let engine = await speech.engineWhenFree(), let self, self.report != nil else { return }
+            guard let engine = await speech.engineWhenFree(for: owner), let self, self.report != nil else { return }
             self.engine = engine
             self.report?(.modelLoading)
             let started = ProcessInfo.processInfo.systemUptime

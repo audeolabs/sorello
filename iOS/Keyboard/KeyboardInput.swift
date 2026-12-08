@@ -75,25 +75,27 @@ final class KeyboardInput: KeyAreaViewDelegate {
     /// An own edit, or a frame while the proxy may only now show one: whether the field has text may have changed
     /// (`fieldHasText`).
     var onTextMayHaveChanged: (() -> Void)?
+    /// Process-wide typing-model loaders shared across `KeyboardViewController` instances in the extension process,
+    /// so app switches reuse loaded models without duplicating memory or reloading Core ML.
+    private static let sharedSwipeEngineLoad = BundleModelLoader<SwipeEngine>()
+    private static let sharedSoftKeysLoad = BundleModelLoader<LoadedSoftKeyEdges>()
+    private static let sharedAutocorrectLoad = BundleModelLoader<LoadedAutocorrect>()
+    /// Identifies this controller to the shared model loaders (never reused across deallocations).
+    private let modelOwner = UUID()
     /// The swipe engine, once loaded (`loadSwipeEngine`); nil keeps swipe typing off.
     private var swipeEngine: SwipeEngine? {
         didSet { updateTouchModes() }
     }
-    private let swipeEngineLoad = BundleModelLoader<SwipeEngine>()
     /// The App Group settings, read at each commit key: autocorrect corrects only while they are readable;
     /// nil without Full Access.
     var sharedSettings: () -> SorelloSettings? = { nil }
     /// Soft key edges once their model has loaded (`configureSoftKeyEdges`): the bundle's `tap` section and
-    /// the prior with its cache. Nil keeps letter taps as they are.
+    /// this controller's prior cache over the shared `TapModel`. Nil keeps letter taps as they are.
     private var softKeys: SoftKeyEdgesManifest?
     private var tapPrior: TapPrior?
-    /// The soft key edges load: at most one in flight, and only a load for the bundle still wanted is installed.
-    private let softKeysLoad = BundleModelLoader<LoadedSoftKeyEdges>()
     /// Autocorrect once its model has loaded (`configureAutocorrect`): the default preset's parameters and the
-    /// corrector. Nil keeps words as typed.
+    /// shared corrector. Nil keeps words as typed.
     private var autocorrect: (params: AutocorrectParams, corrector: WordCorrecting)?
-    /// The autocorrect load: at most one in flight, and only a load for the bundle still wanted is installed.
-    private let autocorrectLoad = BundleModelLoader<LoadedAutocorrect>()
 
     init(controller: UIInputViewController, keyArea: KeyAreaView) {
         self.controller = controller
@@ -114,6 +116,17 @@ final class KeyboardInput: KeyAreaViewDelegate {
         editor.emojiSearch = { [weak self] in self?.emojiSearchSetup() }
         editor.onEmojiChosen = { [weak keyArea] emoji in keyArea?.emojiRecents.use(emoji) }
         keyArea.currentField = { [weak controller] in controller?.textDocumentProxy.documentIdentifierIfAvailable }
+    }
+
+    deinit {
+        let owner = modelOwner
+        let loaded = autocorrect.map { LoadedAutocorrect(params: $0.params, corrector: $0.corrector) }
+        Task { @MainActor in
+            loaded?.corrector.forgetContext()
+            Self.sharedSwipeEngineLoad.unregister(owner)
+            Self.sharedSoftKeysLoad.unregister(owner)
+            Self.sharedAutocorrectLoad.unregister(owner)
+        }
     }
 
     var trackpad: TrackpadController { editor.trackpad }
@@ -152,10 +165,12 @@ final class KeyboardInput: KeyAreaViewDelegate {
     private var isNumericField: Bool { Self.numericTypes.contains(proxy?.keyboardType ?? .default) }
 
     /// The keyboard appeared: start fresh in whatever field it serves (a word it was typing there may be its own again,
-    /// ARCHITECTURE.md, "Word autocorrect", Owned words).
+    /// ARCHITECTURE.md, "Word autocorrect", Owned words). Drops any prior app's cached autocorrect context before
+    /// the new session types.
     func reset() {
         editor.reset(numeric: isNumericField)
         stopUndoTimers()
+        autocorrect?.corrector.forgetContext()
         updateTouchModes()
     }
 
@@ -200,10 +215,11 @@ final class KeyboardInput: KeyAreaViewDelegate {
 
     // MARK: Swipe typing
 
-    /// Loads the swipe bundle from the keyboard extension off the main thread, once. Until it has loaded,
+    /// Loads the swipe bundle from the keyboard extension off the main thread, once per process. Until it has loaded,
     /// and for good if it is missing or invalid, swipe typing stays off and long drags are taps.
     func loadSwipeEngine() {
-        swipeEngineLoad.request(SwipeEngine.bundledDirectory, load: { try? SwipeEngine.load(from: $0) }) { [weak self] engine in
+        Self.sharedSwipeEngineLoad.request(for: modelOwner, SwipeEngine.bundledDirectory,
+                                           load: { try? SwipeEngine.load(from: $0) }) { [weak self] engine in
             self?.swipeEngine = engine
         }
     }
@@ -227,7 +243,8 @@ final class KeyboardInput: KeyAreaViewDelegate {
     /// missing or invalid, letter taps type their nearest key.
     func configureSoftKeyEdges(enabled: Bool) {
         let directory = enabled ? SwipeEngine.bundledDirectory : nil
-        softKeysLoad.request(directory, load: { Self.loadSoftKeyEdges(from: $0) }) { [weak self] loaded in
+        Self.sharedSoftKeysLoad.request(for: modelOwner, directory,
+                                        load: { Self.loadSoftKeyEdges(from: $0) }) { [weak self] loaded in
             guard let self else { return }
             softKeys = loaded?.manifest
             tapPrior = loaded.map { TapPrior(model: $0.model, surpriseWindow: $0.manifest.rule.surpriseWindow) }
@@ -288,15 +305,18 @@ final class KeyboardInput: KeyAreaViewDelegate {
     /// `autocorrect` section or a file is missing or invalid, words commit as typed.
     func configureAutocorrect(enabled: Bool) {
         let directory = enabled ? SwipeEngine.bundledDirectory : nil
-        autocorrectLoad.request(directory, load: { Self.loadAutocorrect(from: $0) }) { [weak self] loaded in
+        Self.sharedAutocorrectLoad.request(for: modelOwner, directory,
+                                           load: { Self.loadAutocorrect(from: $0) }) { [weak self] loaded in
             guard let self else { return }
+            loaded?.corrector.forgetContext()
             autocorrect = loaded.map { (params: $0.params, corrector: $0.corrector) }
             updateTouchModes()
             editor.autocorrectChanged()
         }
     }
 
-    /// What a load hands back to the main thread. The corrector is immutable once built.
+    /// What a load hands back to the main thread. Built off the main thread, handed to the main thread once, and used
+    /// only on the main thread.
     private struct LoadedAutocorrect: @unchecked Sendable {
         var params: AutocorrectParams
         var corrector: WordCorrecting
