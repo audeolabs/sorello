@@ -184,6 +184,9 @@ final class KeyboardDictationClient: ObservableObject {
     /// The last pass would have asked for the route (the held microphone's other conditions hold): the poll reads it too.
     private var routeMatters = false
     private var headphonesGraceEnd: Timer?
+    /// A memory warning arrived during this appearance (even before `local` was lazily created): keep standby and
+    /// Bluetooth hold suppressed until the keyboard next appears.
+    private var memoryWarned = false
     #endif
 
     private var notifier: DarwinNotifier? { configuration.map(DarwinNotifier.init(configuration:)) }
@@ -220,6 +223,7 @@ final class KeyboardDictationClient: ObservableObject {
             modelCarried = KeyboardSpeech.carriedModel() != nil
             hiding = false
             hasAppeared = false
+            memoryWarned = false
             if keyboardDictationEnabled, useBuiltInMicrophone { observeRoute() }
             #endif
             observations = [notifier.observe(.status) { [weak self] in self?.requestRead() },
@@ -250,13 +254,17 @@ final class KeyboardDictationClient: ObservableObject {
     func willHide() {
         hiding = true
         hasAppeared = false
+        memoryWarned = false
         headphones.reset()
         local?.hide()
         chipLocalAttempt = nil
     }
 
-    /// A memory warning: counted while an in-keyboard dictation runs, else the engine is released.
+    /// A memory warning: releases any standby web view and held Bluetooth capture (suppressing both until the next
+    /// appearance, even before `local` is lazily created), counts the warning if a dictation runs, and releases the
+    /// shared speech engine when no controller is running a dictation.
     func memoryWarning() {
+        memoryWarned = true
         local?.memoryWarning()
     }
     #endif
@@ -632,7 +640,7 @@ final class KeyboardDictationClient: ObservableObject {
             useBuiltInMicrophone: useBuiltInMicrophone, bluetoothHeadphones: false,
             dictationCapturing: local?.isCapturing == true,
             secondsSinceCaptureClosed: local?.captureClosedAt.map { ProcessInfo.processInfo.systemUptime - $0 },
-            heldCaptureReported: local?.heldCaptureReported == true,
+            heldCaptureReported: memoryWarned || local?.heldCaptureReported == true,
             otherAudioPlaying: false, holding: local?.isHolding == true)
         routeMatters = conditions.visible && tapDictatesInKeyboard && useBuiltInMicrophone && !conditions.dictationCapturing
             && !conditions.heldCaptureReported
@@ -655,7 +663,7 @@ final class KeyboardDictationClient: ObservableObject {
         let standby = KeyboardMicrophoneHold.StandbyConditions(
             visible: conditions.visible && hasAppeared, tapDictatesInKeyboard: tapDictatesInKeyboard,
             dictationRunning: local?.isRunning == true, holding: holding,
-            standbyUnavailable: local?.standbyUnavailable == true)
+            standbyUnavailable: memoryWarned || local?.standbyUnavailable == true)
         if KeyboardMicrophoneHold.shouldWarmStandby(standby) {
             localDictation()?.warmStandby(true)
         } else {

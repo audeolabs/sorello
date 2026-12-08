@@ -22,6 +22,9 @@ enum BundleModelLoaderTests {
             ("multiOwnerFailedLoadRetriesCleanly", isolated(testMultiOwnerFailedLoadRetriesCleanly)),
             ("unregisterWhileLoadingSkipsInstall", isolated(testUnregisterWhileLoadingSkipsInstall)),
             ("reentrantInstallAndSourceSwitchStayConsistent", isolated(testReentrantInstallAndSourceSwitchStayConsistent)),
+            ("evictDropsCachedModelAcrossAllOwnersAndAllowsReload", isolated(testEvictDropsCachedModelAcrossAllOwnersAndAllowsReload)),
+            ("evictDiscardsInFlightLoadAndAllowsSubsequentReload", isolated(testEvictDiscardsInFlightLoadAndAllowsSubsequentReload)),
+            ("evictThenReRequestWhileStillLoadingReusesInFlightLoad", isolated(testEvictThenReRequestWhileStillLoadingReusesInFlightLoad)),
         ]
     }
 
@@ -423,6 +426,76 @@ enum BundleModelLoaderTests {
                 TestSupport.expectEqual(installsC.models, ["mA", nil])
                 TestSupport.expectEqual(installsD.models, [])
             }
+        }
+    }
+
+    @MainActor
+    private static func testEvictDropsCachedModelAcrossAllOwnersAndAllowsReload() {
+        withBundle(manifest(decode)) { directory in
+            let loader = BundleModelLoader<String>()
+            let ownerA = UUID(), ownerB = UUID()
+            let installsA = Installs(), installsB = Installs()
+            let load = FakeLoad(results: ["model1", "model2"])
+            loader.request(for: ownerA, directory, load: { load($0) }) { installsA.models.append($0) }
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { installsA.models == ["model1"] }, "A not installed")
+            loader.request(for: ownerB, directory, load: { load($0) }) { installsB.models.append($0) }
+            TestSupport.expectEqual(installsB.models, ["model1"])
+            // Memory warning evicts cached model across all owners; a repeated warning is a no-op.
+            loader.evict()
+            loader.evict()
+            TestSupport.expectEqual(installsA.models, ["model1", nil])
+            TestSupport.expectEqual(installsB.models, ["model1", nil])
+            // Next viewWillAppear reloads cleanly off the main thread.
+            loader.request(for: ownerA, directory, load: { load($0) }) { installsA.models.append($0) }
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { installsA.models == ["model1", nil, "model2"] }, "not reloaded after evict")
+            TestSupport.expectEqual(load.calls.current.count, 2)
+            // Second owner receives the reloaded model synchronously.
+            loader.request(for: ownerB, directory, load: { load($0) }) { installsB.models.append($0) }
+            TestSupport.expectEqual(installsB.models, ["model1", nil, "model2"])
+            TestSupport.expectEqual(load.calls.current.count, 2)
+        }
+    }
+
+    @MainActor
+    private static func testEvictDiscardsInFlightLoadAndAllowsSubsequentReload() {
+        withBundle(manifest(decode)) { directory in
+            let loader = BundleModelLoader<String>()
+            let ownerA = UUID()
+            let installsA = Installs()
+            let load = FakeLoad(results: ["discarded", "reloaded"], gated: true)
+            loader.request(for: ownerA, directory, load: { load($0) }) { installsA.models.append($0) }
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { load.calls.current.count == 1 }, "not loading")
+            // Memory warning arrives before the load finishes.
+            loader.evict()
+            load.gate?.signal()
+            // Wait deterministically for the discarded load to finish on @MainActor before requesting again.
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { !loader.isLoading }, "in-flight load never completed")
+            TestSupport.expectEqual(installsA.models, [])
+            // Next appearance starts one fresh load and installs it.
+            loader.request(for: ownerA, directory, load: { load($0) }) { installsA.models.append($0) }
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { load.calls.current.count == 2 }, "fresh load did not start")
+            load.gate?.signal()
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { installsA.models == ["reloaded"] }, "reloaded model not installed")
+            TestSupport.expectEqual(load.calls.current.count, 2)
+        }
+    }
+
+    @MainActor
+    private static func testEvictThenReRequestWhileStillLoadingReusesInFlightLoad() {
+        withBundle(manifest(decode)) { directory in
+            let loader = BundleModelLoader<String>()
+            let ownerA = UUID(), ownerB = UUID()
+            let installsA = Installs(), installsB = Installs()
+            let load = FakeLoad(results: ["reused"], gated: true)
+            loader.request(for: ownerA, directory, load: { load($0) }) { installsA.models.append($0) }
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { load.calls.current.count == 1 }, "not loading")
+            // Memory warning evicts while load is still in flight; controller B then re-requests before load ends.
+            loader.evict()
+            loader.request(for: ownerB, directory, load: { load($0) }) { installsB.models.append($0) }
+            load.gate?.signal()
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { installsB.models == ["reused"] }, "B did not receive reused load")
+            TestSupport.expectEqual(installsA.models, [])
+            TestSupport.expectEqual(load.calls.current.count, 1)
         }
     }
 }

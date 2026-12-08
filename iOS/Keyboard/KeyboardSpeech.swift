@@ -112,6 +112,11 @@ final class KeyboardTranscription {
         case failed
     }
 
+    /// Stream options for in-keyboard dictation: progress marks `firstChunkDecoded` (text discarded unread),
+    /// `boundsLeadingSilence` prevents silent starts from growing the silence compactor's buffer without bound, and
+    /// nothing is retained for a correction.
+    private static let streamOptions = SpeechStreamOptions(reportsProgress: true, boundsLeadingSilence: true)
+
     private let speech: KeyboardSpeech
     private let owner: UUID
     private let pipeline: KeyboardAudioPipeline
@@ -152,9 +157,7 @@ final class KeyboardTranscription {
             self.report?(.modelReady(preparationMilliseconds: (ProcessInfo.processInfo.systemUptime - started) * 1_000))
             // The report may have ended the attempt (a deadline judged first): then no stream is opened.
             guard self.report != nil, !Task.isCancelled else { return }
-            // Nothing is retained for a correction. Progress is asked for only to learn when the first chunk is
-            // decoded; its text is never kept.
-            let stream = engine.openStream(SpeechStreamOptions(reportsProgress: true))
+            let stream = engine.openStream(Self.streamOptions)
             self.stream = stream
             if let progress = stream.progress {
                 self.tasks.append(Task { [weak self] in

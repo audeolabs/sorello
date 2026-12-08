@@ -18,7 +18,7 @@ enum KeyboardMicrophoneHold {
         var dictationCapturing: Bool
         /// Since a dictation's capture last closed, on a monotonic clock; nil if none has.
         var secondsSinceCaptureClosed: TimeInterval?
-        /// A held capture reported something since the keyboard appeared.
+        /// A held capture reported something or was released on a memory warning since the keyboard appeared.
         var heldCaptureReported: Bool
         /// Another app plays audio (`AVAudioSession.isOtherAudioPlaying`): keeps a hold from opening, not one open.
         var otherAudioPlaying: Bool

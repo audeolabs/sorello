@@ -234,11 +234,14 @@ final class KeyboardLocalDictation {
 
     func hostOwnsMicrophone() { handle(.hostOwnsMicrophone) }
 
-    /// A memory warning always releases any idle standby web view; while a dictation runs it is counted and does not
-    /// end the dictation, otherwise the shared engine is released if no other controller is running a dictation.
+    /// A memory warning always releases any idle standby web view and any held Bluetooth capture (suppressing both
+    /// until the keyboard next appears); while a dictation runs it is counted and does not end the dictation,
+    /// otherwise the shared engine is released if no other controller is running a dictation.
     func memoryWarning() {
         standbyUnavailable = true
         releaseStandby()
+        heldCaptureReported = true
+        releaseHold()
         guard machine.isRunning, var record else { return speech.releaseIfIdle() }
         record.memoryWarnings = (record.memoryWarnings ?? 0) + 1
         self.record = record

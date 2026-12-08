@@ -449,8 +449,9 @@ tuned there:
   short margin speech would keep is dropped. Whenever speech occurs the
   text is what it would be without the option; only a recording with no
   speech at all differs, and the model then hears at most the last 15 s of
-  it. The Mac app never asks for it; the iPhone app asks for a voice note,
-  which may begin with a long silence (section 13).
+  it. The Mac app never asks for it; the iPhone app asks for a voice note
+  and for in-keyboard dictation, both of which may begin with a long
+  silence (section 13).
 - Preparation starts at launch, and again when a download has put the
   model in the store. The first preparation on a machine can take minutes
   on the Neural Engine, which compiles the model for itself; the fallback

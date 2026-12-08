@@ -11,6 +11,7 @@ enum KeyboardMicrophoneHoldTests {
             ("otherAudioKeepsAHoldFromOpeningOnly", testOtherAudioKeepsAHoldFromOpeningOnly),
             ("aClosedCaptureKeepsTheHoldOffForTheDelay", testAClosedCaptureKeepsTheHoldOffForTheDelay),
             ("warmsStandbyWhenNotHolding", testWarmsStandbyWhenNotHolding),
+            ("memoryWarningSuppressesOpenHoldAndStandby", testMemoryWarningSuppressesOpenHoldAndStandby),
         ]
     }
 
@@ -114,5 +115,19 @@ enum KeyboardMicrophoneHoldTests {
             TestSupport.expect(!KeyboardMicrophoneHold.shouldWarmStandby(conditions),
                                "the keyboard warms standby with \(name)")
         }
+    }
+
+    private static func testMemoryWarningSuppressesOpenHoldAndStandby() {
+        var openHold = good
+        openHold.holding = true
+        TestSupport.expect(KeyboardMicrophoneHold.shouldHold(openHold), "open hold should stay before warning")
+        // On a memory warning, both heldCaptureReported and standbyUnavailable are set until next appearance.
+        openHold.heldCaptureReported = true
+        TestSupport.expect(!KeyboardMicrophoneHold.shouldHold(openHold),
+                           "memory warning must release even an already-open Bluetooth hold")
+        let standbyAfterWarning = KeyboardMicrophoneHold.StandbyConditions(
+            visible: true, tapDictatesInKeyboard: true, dictationRunning: false, holding: false, standbyUnavailable: true)
+        TestSupport.expect(!KeyboardMicrophoneHold.shouldWarmStandby(standbyAfterWarning),
+                           "memory warning must keep standby off even after hold is released")
     }
 }

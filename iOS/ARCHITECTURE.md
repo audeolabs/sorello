@@ -2507,8 +2507,10 @@ unchanged and always wins.
     reports that loss while held. A muted track while recording is left to
     the audio gap. The hold ends as soon as a condition stops holding, and when
     the held capture reports anything other than audio (`failed`, `ended`,
-    or a malformed message), after which the keyboard does not hold again
-    until it next appears. A dictation that took the held capture gives it
+    or a malformed message), and on any memory warning (whether or not a
+    dictation runs), after which the keyboard does not hold again until it
+    next appears (so a dictation that took the held capture closes it at
+    Stop instead of giving it back). A dictation that took the held capture gives it
     back to the hold when it stops recording (the seal): Swift runs
     `CapturePage.holdScript`, and the page removes its audio processing
     but keeps its track and audio context, so it posts nothing until the
@@ -2609,9 +2611,10 @@ unchanged and always wins.
   with an empty dictionary (the entries never leave the app, invariant 7).
   - Loading starts at the tap, beside capture, so preparation overlaps the
     speech. Once the model is ready, a stream (`openStream` with
-    `reportsProgress` only, so the record can mark `firstChunkDecoded`: the
-    reports' text is discarded unread, and nothing is retained for a
-    correction) takes the samples heard so far,
+    `reportsProgress` — so the record can mark `firstChunkDecoded`, with the
+    reports' text discarded unread — and `boundsLeadingSilence`, so a long
+    silent start does not grow the silence compactor's buffer without bound;
+    nothing is retained for a correction) takes the samples heard so far,
     once, and then each converted chunk up to the seal; a stop before the
     model is ready waits for it and finishes against the sealed recording.
     If the stream fails other than by cancellation, the same sealed
@@ -4062,7 +4065,14 @@ each section decoded on its own (`SwipeBundle`), so an invalid section turns
 off only its own feature; swipe typing, soft key edges and autocorrect each
 load through their own process-wide `BundleModelLoader`, in parallel, and
 cached models are reused across `KeyboardViewController` instances without
-reloading or duplicating their memory.
+reloading or duplicating their memory. On `didReceiveMemoryWarning()`, all
+three loaders evict their cached models across every controller (an in-flight
+load is not installed when it finishes unless the same source is requested
+again before then, in which case that single load is kept rather than
+starting a second one), even while an in-keyboard dictation runs; plain
+nearest-key typing keeps working (an active swipe in progress at the moment
+of eviction ends without inserting a word), and each model reloads off the
+main thread when the keyboard next appears (`viewWillAppear`).
 
 **Checking the bundle's files** (`LFBinaryFile.Validation`). A file read in
 place (the swipe lexicon, the autocorrect lexicon and its word model) is
@@ -4981,15 +4991,17 @@ at most one load at a time per process, like the soft key edges model
 (`ModelLoadSlot` and the shared `BundleModelLoader`,
 [Soft key edges](#soft-key-edges)). The loaded typing models stay cached in
 the extension process across controller lifetimes until their setting turns
-off. The shared corrector's context caches (`forgetContext()`) are dropped
-whenever a keyboard appears, hides, or deallocates.
+off or `didReceiveMemoryWarning()` evicts them (reloading on the next
+`viewWillAppear`). The shared corrector's context caches (`forgetContext()`)
+are dropped whenever a keyboard appears, hides, receives a memory warning, or
+deallocates.
 A correction runs on the main thread at the commit key.
 
 **Privacy.** The context (with the shared corrector's ranking of every form
 for the last one), the word, its points, the strip's words (the next words
 included), the reverted words and a "Never correct" offer stay in memory only
 (never on disk). The shared corrector's context caches are dropped whenever a
-keyboard appears, hides, or deallocates, and the per-controller state is
+keyboard appears, hides, receives a memory warning, or deallocates, and the per-controller state is
 dropped when the keyboard hides (the reverted words when the instance ends;
 the word being typed, without its points, and a digest of the text around it
 until the keyboard appears again, "Hiding" above). None of it is ever logged,

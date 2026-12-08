@@ -195,6 +195,26 @@ final class KeyboardInput: KeyAreaViewDelegate {
         autocorrect?.corrector.forgetContext()
     }
 
+    /// Memory pressure: evicts the shared swipe, soft-key-edge, and autocorrect models across all controllers and
+    /// clears this controller's references and caches, even while an in-keyboard dictation runs. Plain nearest-key
+    /// typing keeps working; models reload off the main thread when the keyboard next appears.
+    func memoryWarning() {
+        autocorrect?.corrector.forgetContext()
+        tapPrior?.clear()
+        Self.sharedSwipeEngineLoad.evict()
+        Self.sharedSoftKeysLoad.evict()
+        Self.sharedAutocorrectLoad.evict()
+        let hadLocal = swipeEngine != nil || softKeys != nil || tapPrior != nil || autocorrect != nil
+        swipeEngine = nil
+        softKeys = nil
+        tapPrior = nil
+        autocorrect = nil
+        if hadLocal {
+            updateTouchModes()
+            editor.autocorrectChanged()
+        }
+    }
+
     /// A `textDidChange` (`textChanged`) or `selectionDidChange` callback.
     func hostChanged(textChanged: Bool) {
         editor.hostChanged(textChanged: textChanged, now: now)
