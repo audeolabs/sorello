@@ -56,9 +56,6 @@ public struct TextRuleResult: Sendable, Equatable {
 /// instructions are always text: nothing here acts on what was said except a trailing "press enter" and a macro's
 /// exact command.
 public enum DictationRules {
-    private static let trailingPressEnter = try! NSRegularExpression(
-        pattern: #"(?i)(?:^|[ \t\r\n,;:\-]+)press[ \t\r\n]+enter[\s\p{P}]*$"#
-    )
 
     /// Applies the rules in this order:
     ///
@@ -75,19 +72,19 @@ public enum DictationRules {
                                before: String? = nil, after: String? = nil) -> TextRuleResult {
         var spoken = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         var pressEnter = false
-        if options.pressEnterCommand,
-           let match = trailingPressEnter.firstMatch(in: spoken, range: NSRange(spoken.startIndex..., in: spoken)),
-           let range = Range(match.range, in: spoken) {
-            spoken.removeSubrange(range)
+        if options.pressEnterCommand, let start = trailingPressEnter(in: spoken) {
+            spoken.removeSubrange(start...)
             spoken = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
             pressEnter = true
         }
 
-        let key = VoiceMacro.matchKey(for: spoken)
-        if !key.isEmpty, let macro = options.macros.first(where: { $0.matchKey == key }) {
-            return TextRuleResult(heard: transcript, spoken: spoken,
-                                  text: macro.text.trimmingCharacters(in: .whitespacesAndNewlines),
-                                  pressEnter: pressEnter, usedMacro: true, addedPromptTag: false)
+        if !options.macros.isEmpty {
+            let key = VoiceMacro.matchKey(for: spoken)
+            if !key.isEmpty, let macro = options.macros.first(where: { $0.matchKey == key }) {
+                return TextRuleResult(heard: transcript, spoken: spoken,
+                                      text: macro.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                                      pressEnter: pressEnter, usedMacro: true, addedPromptTag: false)
+            }
         }
 
         let numbered = options.spokenNumbers ? SpokenNumberFormatter.format(spoken) : spoken
@@ -96,5 +93,67 @@ public enum DictationRules {
         let text = InsertionContextFormatter.text(for: dictated, prefix: tag, before: before, after: after)
         return TextRuleResult(heard: transcript, spoken: spoken, text: text, pressEnter: pressEnter,
                               usedMacro: false, addedPromptTag: !tag.isEmpty && !text.isEmpty)
+    }
+
+    /// Where a trailing "press enter" starts in `text`: "press", one or more spaces, tabs, CRs or LFs, "enter", then
+    /// only white space and punctuation to the end. It starts the text or follows one or more spaces, tabs, CRs, LFs,
+    /// ",", ";", ":" or "-", which go with it. The letters match in any case, as a case-insensitive regular expression
+    /// matches them: "s" is also "ſ", and "ss" also "ß" or "ẞ". Read from the end, so it costs the length of the
+    /// command and what follows it, not of the dictation.
+    private static func trailingPressEnter(in text: String) -> String.Index? {
+        let scalars = text.unicodeScalars
+        var index = scalars.endIndex
+        func previous() -> Unicode.Scalar? {
+            index > scalars.startIndex ? scalars[scalars.index(before: index)] : nil
+        }
+        func take(while matches: (Unicode.Scalar) -> Bool) -> Int {
+            var taken = 0
+            while let scalar = previous(), matches(scalar) {
+                index = scalars.index(before: index)
+                taken += 1
+            }
+            return taken
+        }
+        func take(_ word: String) -> Bool {
+            for letter in word.unicodeScalars.reversed() {
+                guard let scalar = previous(), sameLetter(scalar, letter) else { return false }
+                index = scalars.index(before: index)
+            }
+            return true
+        }
+        _ = take(while: isWhiteSpaceOrPunctuation)
+        guard take("enter"), take(while: isGap) > 0 else { return nil }
+        if let last = previous(), last == "\u{DF}" || last == "\u{1E9E}" {
+            index = scalars.index(before: index)
+            guard take("pre") else { return nil }
+        } else {
+            guard take("press") else { return nil }
+        }
+        if index == scalars.startIndex { return index }
+        return take(while: isSeparator) > 0 ? index : nil
+    }
+
+    private static func sameLetter(_ scalar: Unicode.Scalar, _ letter: Unicode.Scalar) -> Bool {
+        scalar == letter || scalar.value == letter.value - 0x20 || (letter == "s" && scalar == "\u{17F}")
+    }
+
+    private static func isGap(_ scalar: Unicode.Scalar) -> Bool {
+        scalar == " " || scalar == "\t" || scalar == "\r" || scalar == "\n"
+    }
+
+    private static func isSeparator(_ scalar: Unicode.Scalar) -> Bool {
+        isGap(scalar) || scalar == "," || scalar == ";" || scalar == ":" || scalar == "-"
+    }
+
+    /// `White_Space`, or a punctuation category.
+    private static func isWhiteSpaceOrPunctuation(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.properties.isWhitespace { return true }
+        switch scalar.properties.generalCategory {
+        case .connectorPunctuation, .dashPunctuation, .openPunctuation, .closePunctuation, .initialPunctuation,
+             .finalPunctuation, .otherPunctuation:
+            return true
+        default:
+            return false
+        }
     }
 }
