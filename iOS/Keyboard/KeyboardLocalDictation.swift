@@ -32,6 +32,8 @@ final class KeyboardLocalDictation {
 
     private let store: SharedDictationStore
     private let speech: KeyboardSpeech
+    /// Identifies this controller to the shared `KeyboardSpeech` (never reused across deallocations).
+    private let speechOwner = UUID()
     private let hooks: Hooks
     /// Nil in the keyboard, which takes the page for "Use iPhone microphone" at each tap; a verification harness, never
     /// the keyboard, passes a synthetic source.
@@ -69,8 +71,20 @@ final class KeyboardLocalDictation {
     init(store: SharedDictationStore, modelDirectory: URL, hooks: Hooks, capturePage: String? = nil) {
         self.store = store
         capturePageOverride = capturePage
-        speech = KeyboardSpeech(modelDirectory: modelDirectory)
+        speech = KeyboardSpeech.shared(for: modelDirectory)
         self.hooks = hooks
+    }
+
+    deinit {
+        let speech = self.speech
+        let owner = self.speechOwner
+        let transcription = self.transcription
+        Task { @MainActor in
+            if let transcription {
+                speech.attemptEnding(after: transcription.cancel(), owner: owner)
+            }
+            speech.relinquish(owner: owner)
+        }
     }
 
     private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
@@ -203,7 +217,8 @@ final class KeyboardLocalDictation {
         standbyToken = nil
     }
 
-    /// The keyboard is hiding: the dictation ends, its text goes, and the engine is released once its work has ended.
+    /// The keyboard is hiding: the dictation ends, its text goes, and the shared engine is released once its work has
+    /// ended if no other controller holds it.
     func hide() {
         releaseHold()
         releaseStandby()
@@ -212,7 +227,7 @@ final class KeyboardLocalDictation {
         handle(.hide)
         timer?.invalidate()
         timer = nil
-        speech.release()
+        speech.relinquish(owner: speechOwner)
     }
 
     func focus(_ documentID: UUID?) { handle(.focus(documentID: documentID)) }
@@ -220,11 +235,11 @@ final class KeyboardLocalDictation {
     func hostOwnsMicrophone() { handle(.hostOwnsMicrophone) }
 
     /// A memory warning always releases any idle standby web view; while a dictation runs it is counted and does not
-    /// end the dictation, otherwise the engine is released too.
+    /// end the dictation, otherwise the shared engine is released if no other controller is running a dictation.
     func memoryWarning() {
         standbyUnavailable = true
         releaseStandby()
-        guard machine.isRunning, var record else { return speech.release() }
+        guard machine.isRunning, var record else { return speech.releaseIfIdle() }
         record.memoryWarnings = (record.memoryWarnings ?? 0) + 1
         self.record = record
         schedule.figuresChanged()
@@ -390,7 +405,8 @@ final class KeyboardLocalDictation {
 
     private func loadModel(_ id: UUID) {
         guard let pipeline else { return }
-        let transcription = KeyboardTranscription(speech: speech, pipeline: pipeline) { [weak self] report in
+        speech.beginAttempt(owner: speechOwner)
+        let transcription = KeyboardTranscription(speech: speech, owner: speechOwner, pipeline: pipeline) { [weak self] report in
             self?.reported(report, for: id)
         }
         self.transcription = transcription
@@ -469,7 +485,11 @@ final class KeyboardLocalDictation {
         case .transcribed(let text, let source):
             // Checked again before the text is delivered: the host may have taken the microphone meanwhile.
             guard !hooks.hostOwnsMicrophone() else { handle(.hostOwnsMicrophone); return }
-            if let transcription { speech.attemptEnding(after: transcription.ended()) }
+            if let transcription {
+                speech.attemptEnding(after: transcription.ended(), owner: speechOwner)
+            } else {
+                speech.endAttempt(owner: speechOwner)
+            }
             transcription = nil
             pipeline = nil
             record?.textSource = source
@@ -485,7 +505,11 @@ final class KeyboardLocalDictation {
         closeCapture()
         pipeline?.cancel()
         pipeline = nil
-        if let transcription { speech.attemptEnding(after: transcription.cancel()) }
+        if let transcription {
+            speech.attemptEnding(after: transcription.cancel(), owner: speechOwner)
+        } else {
+            speech.endAttempt(owner: speechOwner)
+        }
         transcription = nil
     }
 

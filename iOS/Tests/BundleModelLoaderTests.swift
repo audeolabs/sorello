@@ -13,6 +13,15 @@ enum BundleModelLoaderTests {
             ("askingForNoneDropsTheModelAtOnce", isolated(testAskingForNoneDropsTheModelAtOnce)),
             ("aFailedLoadInstallsNothingAndLoadsAgain", isolated(testAFailedLoadInstallsNothingAndLoadsAgain)),
             ("aBundleWithoutItsManifestLoadsNothing", isolated(testABundleWithoutItsManifestLoadsNothing)),
+            ("twoOwnersShareOneInFlightLoad", isolated(testTwoOwnersShareOneInFlightLoad)),
+            ("secondOwnerReusesCachedModelSynchronously", isolated(testSecondOwnerReusesCachedModelSynchronously)),
+            ("turningOffDropsModelForEveryOwner", isolated(testTurningOffDropsModelForEveryOwner)),
+            ("unregisteredOwnerLeavesCacheWarmAndGetsNoFutureInstalls", isolated(testUnregisteredOwnerLeavesCacheWarmAndGetsNoFutureInstalls)),
+            ("switchingSourcesDropsOldAndInstallsNewForNewOwner", isolated(testSwitchingSourcesDropsOldAndInstallsNewForNewOwner)),
+            ("offThenOnWhileLoadingAcrossOwnersInstallsOnlyToReaskingOwner", isolated(testOffThenOnWhileLoadingAcrossOwnersInstallsOnlyToReaskingOwner)),
+            ("multiOwnerFailedLoadRetriesCleanly", isolated(testMultiOwnerFailedLoadRetriesCleanly)),
+            ("unregisterWhileLoadingSkipsInstall", isolated(testUnregisterWhileLoadingSkipsInstall)),
+            ("reentrantInstallAndSourceSwitchStayConsistent", isolated(testReentrantInstallAndSourceSwitchStayConsistent)),
         ]
     }
 
@@ -202,6 +211,218 @@ enum BundleModelLoaderTests {
                 return load.calls.current.count == 1
             }, "not loaded")
             TestSupport.expect(TestSupport.waitUntil(timeout: 5) { installs.models == ["model"] }, "not installed")
+        }
+    }
+
+    @MainActor
+    private static func testTwoOwnersShareOneInFlightLoad() {
+        withBundle(manifest(decode)) { directory in
+            let loader = BundleModelLoader<String>()
+            let ownerA = UUID(), ownerB = UUID()
+            let installsA = Installs(), installsB = Installs()
+            let load = FakeLoad(results: ["model"], gated: true)
+            loader.request(for: ownerA, directory, load: { load($0) }) { installsA.models.append($0) }
+            loader.request(for: ownerB, directory, load: { load($0) }) { installsB.models.append($0) }
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { load.calls.current.count == 1 }, "not loading")
+            load.gate?.signal()
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) {
+                installsA.models == ["model"] && installsB.models == ["model"]
+            }, "both owners did not receive the single load")
+            TestSupport.expectEqual(load.calls.current.count, 1)
+        }
+    }
+
+    @MainActor
+    private static func testSecondOwnerReusesCachedModelSynchronously() {
+        withBundle(manifest(decode)) { directory in
+            let loader = BundleModelLoader<String>()
+            let ownerA = UUID(), ownerB = UUID()
+            let installsA = Installs(), installsB = Installs()
+            let load = FakeLoad(results: ["model"])
+            loader.request(for: ownerA, directory, load: { load($0) }) { installsA.models.append($0) }
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { installsA.models == ["model"] }, "A not installed")
+            // Second controller appears after load finished: receives cached model synchronously with zero reload.
+            loader.request(for: ownerB, directory, load: { load($0) }) { installsB.models.append($0) }
+            TestSupport.expectEqual(installsB.models, ["model"])
+            TestSupport.expectEqual(load.calls.current.count, 1)
+            // Re-requesting by B does not reinstall or reload.
+            loader.request(for: ownerB, directory, load: { load($0) }) { installsB.models.append($0) }
+            TestSupport.expectEqual(installsB.models, ["model"])
+            TestSupport.expectEqual(installsA.models, ["model"])
+            TestSupport.expectEqual(load.calls.current.count, 1)
+        }
+    }
+
+    @MainActor
+    private static func testTurningOffDropsModelForEveryOwner() {
+        withBundle(manifest(decode)) { directory in
+            let loader = BundleModelLoader<String>()
+            let ownerA = UUID(), ownerB = UUID()
+            let installsA = Installs(), installsB = Installs()
+            let load = FakeLoad(results: ["model1", "model2"])
+            loader.request(for: ownerA, directory, load: { load($0) }) { installsA.models.append($0) }
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { installsA.models == ["model1"] }, "A not installed")
+            loader.request(for: ownerB, directory, load: { load($0) }) { installsB.models.append($0) }
+            TestSupport.expectEqual(installsB.models, ["model1"])
+            // Turning the setting off on B drops the cached model in both A and B immediately.
+            loader.request(for: ownerB, nil, load: { load($0) }) { installsB.models.append($0) }
+            TestSupport.expectEqual(installsA.models, ["model1", nil])
+            TestSupport.expectEqual(installsB.models, ["model1", nil])
+            // Turning it back on reloads for B only; A receives the new cached model when A next requests it.
+            loader.request(for: ownerB, directory, load: { load($0) }) { installsB.models.append($0) }
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { installsB.models == ["model1", nil, "model2"] }, "B not reloaded")
+            TestSupport.expectEqual(installsA.models, ["model1", nil])
+            TestSupport.expectEqual(load.calls.current.count, 2)
+            loader.request(for: ownerA, directory, load: { load($0) }) { installsA.models.append($0) }
+            TestSupport.expectEqual(installsA.models, ["model1", nil, "model2"])
+            TestSupport.expectEqual(load.calls.current.count, 2)
+        }
+    }
+
+    @MainActor
+    private static func testUnregisteredOwnerLeavesCacheWarmAndGetsNoFutureInstalls() {
+        withBundle(manifest(decode)) { directory in
+            let loader = BundleModelLoader<String>()
+            let ownerA = UUID(), ownerB = UUID()
+            let installsA = Installs(), installsB = Installs()
+            let load = FakeLoad(results: ["model"])
+            loader.request(for: ownerA, directory, load: { load($0) }) { installsA.models.append($0) }
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { installsA.models == ["model"] }, "A not installed")
+            // A deallocates and unregisters before B appears: cache stays warm for B.
+            loader.unregister(ownerA)
+            loader.request(for: ownerB, directory, load: { load($0) }) { installsB.models.append($0) }
+            TestSupport.expectEqual(installsB.models, ["model"])
+            TestSupport.expectEqual(load.calls.current.count, 1)
+            // Dropping on B does not call A's unregistered closure.
+            loader.request(for: ownerB, nil, load: { load($0) }) { installsB.models.append($0) }
+            TestSupport.expectEqual(installsA.models, ["model"])
+            TestSupport.expectEqual(installsB.models, ["model", nil])
+        }
+    }
+
+    @MainActor
+    private static func testSwitchingSourcesDropsOldAndInstallsNewForNewOwner() {
+        withBundle(manifest(decode)) { dirA in
+            withBundle(manifest(decode)) { dirB in
+                let loader = BundleModelLoader<String>()
+                let ownerA = UUID(), ownerB = UUID()
+                let installsA = Installs(), installsB = Installs()
+                let load = FakeLoad(results: ["mA", "mB"])
+                loader.request(for: ownerA, dirA, load: { load($0) }) { installsA.models.append($0) }
+                TestSupport.expect(TestSupport.waitUntil(timeout: 5) { installsA.models == ["mA"] }, "A not installed")
+                loader.request(for: ownerB, dirB, load: { load($0) }) { installsB.models.append($0) }
+                TestSupport.expectEqual(installsA.models, ["mA", nil])
+                TestSupport.expect(TestSupport.waitUntil(timeout: 5) { installsB.models == ["mB"] }, "B not installed")
+                TestSupport.expectEqual(installsA.models, ["mA", nil])
+                TestSupport.expectEqual(load.calls.current.count, 2)
+            }
+        }
+    }
+
+    @MainActor
+    private static func testOffThenOnWhileLoadingAcrossOwnersInstallsOnlyToReaskingOwner() {
+        withBundle(manifest(decode)) { directory in
+            let loader = BundleModelLoader<String>()
+            let ownerA = UUID(), ownerB = UUID()
+            let installsA = Installs(), installsB = Installs()
+            let load = FakeLoad(results: ["model"], gated: true)
+            loader.request(for: ownerA, directory, load: { load($0) }) { installsA.models.append($0) }
+            loader.request(for: ownerB, directory, load: { load($0) }) { installsB.models.append($0) }
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { load.calls.current.count == 1 }, "not loading")
+            // B turns off while load is in flight, then A requests again before load completes.
+            loader.request(for: ownerB, nil, load: { load($0) }) { installsB.models.append($0) }
+            loader.request(for: ownerA, directory, load: { load($0) }) { installsA.models.append($0) }
+            load.gate?.signal()
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { installsA.models == ["model"] }, "A did not get in-flight load")
+            TestSupport.expectEqual(installsB.models, [])
+            TestSupport.expectEqual(load.calls.current.count, 1)
+        }
+    }
+
+    @MainActor
+    private static func testMultiOwnerFailedLoadRetriesCleanly() {
+        withBundle(manifest(decode)) { directory in
+            let loader = BundleModelLoader<String>()
+            let ownerA = UUID(), ownerB = UUID()
+            let installsA = Installs(), installsB = Installs()
+            let load = FakeLoad(results: [nil, "recovered"])
+            loader.request(for: ownerA, directory, load: { load($0) }) { installsA.models.append($0) }
+            loader.request(for: ownerB, directory, load: { load($0) }) { installsB.models.append($0) }
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { load.calls.current.count == 1 }, "first load did not run")
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) {
+                loader.request(for: ownerB, directory, load: { load($0) }) { installsB.models.append($0) }
+                return load.calls.current.count == 2
+            }, "retry did not start after failed load")
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) {
+                installsA.models == ["recovered"] && installsB.models == ["recovered"]
+            }, "owners did not receive recovered model")
+            TestSupport.expectEqual(load.calls.current.count, 2)
+        }
+    }
+
+    @MainActor
+    private static func testUnregisterWhileLoadingSkipsInstall() {
+        withBundle(manifest(decode)) { directory in
+            let loader = BundleModelLoader<String>()
+            let ownerA = UUID(), ownerB = UUID()
+            let installsA = Installs(), installsB = Installs()
+            let load = FakeLoad(results: ["model"], gated: true)
+            loader.request(for: ownerA, directory, load: { load($0) }) { installsA.models.append($0) }
+            loader.request(for: ownerB, directory, load: { load($0) }) { installsB.models.append($0) }
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { load.calls.current.count == 1 }, "not loading")
+            loader.unregister(ownerA)
+            load.gate?.signal()
+            TestSupport.expect(TestSupport.waitUntil(timeout: 5) { installsB.models == ["model"] }, "B not installed")
+            TestSupport.expectEqual(installsA.models, [])
+        }
+    }
+
+    @MainActor
+    private static func testReentrantInstallAndSourceSwitchStayConsistent() {
+        withBundle(manifest(decode)) { dirA in
+            withBundle(manifest(decode)) { dirB in
+                // 1. Re-entrant request(nil) inside install(loaded) prevents stale install on remaining subscribers.
+                let loader = BundleModelLoader<String>()
+                let ownerA = UUID(), ownerB = UUID()
+                let installsA = Installs(), installsB = Installs()
+                let load1 = FakeLoad(results: ["m1"], gated: true)
+                loader.request(for: ownerA, dirA, load: { load1($0) }) { model in
+                    installsA.models.append(model)
+                    if model != nil {
+                        loader.request(for: ownerA, nil, load: { load1($0) }) { installsA.models.append($0) }
+                    }
+                }
+                loader.request(for: ownerB, dirA, load: { load1($0) }) { model in
+                    installsB.models.append(model)
+                    if model != nil {
+                        loader.request(for: ownerB, nil, load: { load1($0) }) { installsB.models.append($0) }
+                    }
+                }
+                TestSupport.expect(TestSupport.waitUntil(timeout: 5) { load1.calls.current.count == 1 }, "not loading")
+                load1.gate?.signal()
+                TestSupport.expect(TestSupport.waitUntil(timeout: 5) {
+                    (installsA.models == ["m1", nil] && installsB.models.isEmpty)
+                        || (installsB.models == ["m1", nil] && installsA.models.isEmpty)
+                }, "re-entrant drop inside install did not stop later subscriber")
+
+                // 2. Re-entrant request(nil) inside install(nil) during a source switch must not spawn a stale load.
+                let loader2 = BundleModelLoader<String>()
+                let ownerC = UUID(), ownerD = UUID()
+                let installsC = Installs(), installsD = Installs()
+                let load2 = FakeLoad(results: ["mA", "mB"])
+                loader2.request(for: ownerC, dirA, load: { load2($0) }) { model in
+                    installsC.models.append(model)
+                    if model == nil {
+                        loader2.request(for: ownerC, nil, load: { load2($0) }) { installsC.models.append($0) }
+                    }
+                }
+                TestSupport.expect(TestSupport.waitUntil(timeout: 5) { installsC.models == ["mA"] }, "C not installed")
+                loader2.request(for: ownerD, dirB, load: { load2($0) }) { installsD.models.append($0) }
+                TestSupport.expect(!TestSupport.waitUntil(timeout: 0.2) { load2.calls.current.count > 1 },
+                                   "re-entrant nil during source switch still started stale load for dirB")
+                TestSupport.expectEqual(installsC.models, ["mA", nil])
+                TestSupport.expectEqual(installsD.models, [])
+            }
         }
     }
 }
