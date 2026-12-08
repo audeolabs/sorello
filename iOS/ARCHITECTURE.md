@@ -114,8 +114,9 @@ iOS/
 ```
 
 - `Shared/`, `HostCore/`, `ActivityCore/`, `KeyboardCore/` and `NotesCore/` import only Foundation, plus
-  CoreFoundation for Darwin notifications and Synchronization for the
-  shared-memory level slot in `Shared/`, Accelerate for the
+  CoreFoundation for Darwin notifications, Synchronization for the
+  shared-memory level slot in `Shared/` and the capture atomics in
+  `HostCore/`, Accelerate for the level meter in `Shared/` and the
   tap and word models and the in-keyboard dictation's audio in `KeyboardCore/`, CryptoKit in `KeyboardCore/` (a
   digest) and `NotesCore/` (sealing), and two of Sorello's shared modules,
   which are Foundation-only too: `TextRules` in `Shared/` and `HostCore/`, and
