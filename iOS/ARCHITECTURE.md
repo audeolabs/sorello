@@ -4212,7 +4212,12 @@ centre always types that key.
   or autocorrect has its model loaded, outside secure text entry. Such a
   tap carries its touch-down point. With soft key edges off it types its
   nearest key; autocorrect still records the point
-  ([Word autocorrect](#word-autocorrect)).
+  ([Word autocorrect](#word-autocorrect)). A space bar tap that touched down
+  on the letters layer carries its touch-down point too
+  (`.typeDecided(.space, x:, y:, field:)`), at release or rollover, unless the
+  letters layer's geometry changed while it was held; it is never re-decided
+  and always types a space. Autocorrect uses the point for accidental spaces
+  ("Accidental spaces", [Word autocorrect](#word-autocorrect)).
 - **Decided at touch-down.** The key is decided right after the touch-down's
   effects, once earlier fingers have committed (rollover). The key area asks
   `KeyAreaViewDelegate.keyArea(_:decideTap:x:y:field:)` and records the
@@ -4357,8 +4362,9 @@ back.
     is a never-correct word ("Never correct" below);
   - it is a common chat abbreviation or slang word
     (`WordAutocorrect.chatWords`: "lol", "omg", "idk", "ok", "gonna", "yeah",
-    "ur", ...), which the lexicon would otherwise turn into words
-    ("lol" → "lil", "ur" → "our");
+    "ur", "shoulda", "outta", "lemme", "dunno", "hehe", ...), which the
+    lexicon would otherwise turn into words ("lol" → "lil", "ur" → "our") or
+    a missed space would split ("shoulda" → "should a", "hehe" → "he he");
   - it is letters right after a `:` that starts an emoji search
     ([Emoji search](#emoji-search));
   - text is selected (the commit key replaces the selection);
@@ -4391,6 +4397,13 @@ make, swipe, dictation, undo, or hiding and showing (except as below).
   the globe key shown or hidden), the record keeps its characters
   and every recorded point becomes none, as do the points a pending revert
   would restore. Points are never rebased.
+- **The space tap.** A space the space bar typed with a point (above), right
+  after an owned word kept as typed (no correction at that space), keeps
+  that point with the word it finished (`WordTapRecord.Finished.space`,
+  `noteSpace`). It goes wherever the finished word goes (anything that clears,
+  restarts or reopens the record), and with the points when the keys move. A
+  space typed any other way (another layer, VoiceOver, a strip choice, a
+  commit that corrected the word, a Delete and retype of the space) has none.
 - **Deletion.** Delete within the word removes its last characters. Deleting
   past the word's start, or any other edit, leaves no word owned until the
   keyboard's next own separator, with one exception:
@@ -4575,6 +4588,136 @@ or a lexicon form.
   "'s") take a capital first letter the same way, kept or corrected
   ("friday" → "Friday"). "may" and "march" are left out: they are as often
   ordinary words.
+- **Two words** (a missed space split, a run-together word): the first takes
+  the typed word's case as above, each later one its own capital if it
+  always takes one ("iam" → "I am", "Seehow" → "See how", "SEEHOW" → "SEE
+  HOW").
+
+**Missed spaces** (`Autocorrector.split`, reported with the review as
+`WordReview.split` and while typing as `WordPredictions.split`; Sorello's own,
+the reference has none). Two words typed with the space left out ("seehow"),
+or with the space bar aimed at and a bottom-row letter typed instead
+("ofbthe"), become the two words:
+
+- **Which runs:** a word outside the lexicon (a lexicon word is never split:
+  "therapist"), of at least `splitLength` (4) letters, letters only. The
+  commit's other rules hold as for any word (owned, shown, not reverted,
+  never-correct or a chat word, not secure, ...).
+- **Splits:** every position, the space either omitted between the two
+  parts, or taken as the letter's tap (a letter strictly inside the run).
+  Both parts are lexicon forms typed exactly, of two letters or more or "a"
+  or "i", not archaic, and not the same word twice ("hehe" stays).
+- **Score:** the same channel and word model as a correction. The channel is
+  keeping's (every typed letter matched at its tap), with log `pOmit` for an
+  omitted space, or, for a letter typed for the space, match + that tap's
+  touch log likelihood at the space bar in place of the letter's (a letter
+  without a point is never the space bar); plus `lmWeight` × (log P(first |
+  the sentence's words) + log P(second | those and first)).
+- **Margins:** a split is one more candidate for a word outside the
+  lexicon: the best replaces the word only if it beats keeping it by the
+  same margin a single-word correction needs (`marginOOV`; an infinite one
+  never splits), and beats the best single-word candidate outright
+  (`splitOverCorrection`, 1): a likelier single-word correction wins. Fixed
+  corrections ("alot" → "a lot") come first; no vowel rival or apostrophe
+  twin is asked for a split.
+- **Commit:** a split is a correction like any other: one edit deleting the
+  run's characters the keyboard typed, then the two words and the commit
+  key's text; the strip offers the run as typed first; a Delete right after
+  reverts it to the run, remembers the run as reverted and offers to never
+  correct it.
+- **While typing:** the strip marks the split as the pending correction, the
+  run quoted ("Suggestions while typing").
+- **Cost:** one lexicon lookup per part, the first word's probability from
+  the context's read-out, and a word-model call for the second only for a
+  first word likely enough to reach the margin; the commit reuses the
+  keystroke's analysis. On bundle b33 (optimized build, M-series Mac), typing
+  the evaluation's messages with every other space left out (1,716 keys), a
+  key took median 0.31 ms and p95 1.55 ms, as before splits (0.31 and 1.54);
+  the commit key median 0.013 ms, p95 0.021 ms (before, p95 0.29 ms: a run
+  with no candidate was analyzed again at the commit).
+
+**Accidental spaces** (`Autocorrector.merge`, `WordAutocorrect.review`'s
+`merges`). Two words typed with a bottom-row letter's tap landing on the
+space bar ("deli ate", "a out") become one ("delicate", "about"):
+
+- **Which words:** at a commit key after an owned word, the word before its
+  space and that space's point ("The space tap", Owned words) still owned
+  with it, both words letters only, neither reverted, never-correct nor a
+  chat word, the pair not reverted, and no fixed correction of the second
+  word.
+- **Merged words:** the lexicon forms (not archaic) of the first word, a
+  letter and the second word, of at least `mergeLength` (4) letters, for
+  each letter whose key the space tap is near: its touch likelihood at least
+  `mergeTouchFloor` (1 in 30) of the space bar's. The touch model's tails
+  flatten out across the space bar (at its bottom a tap is only about e^8
+  likelier the space bar than the letter above), so without the floor a sure
+  enough word model would merge wherever the space was tapped; with it,
+  only a tap within about the space bar's top quarter (10 of 43 points on a
+  402-point iPhone).
+- **Score:** the typed letters score the same either way and cancel. A
+  merge scores the space tap's touch log likelihood at the letter plus
+  `lmWeight` × log P(merged | the sentence's words); keeping scores it at
+  the space bar plus `lmWeight` × (log P(first | the words) + log P(second |
+  those and first)), with log P("<unk>") + `logOOV` for a word outside the
+  lexicon. When a commit would otherwise correct the second word, the first
+  word with that correction is a reading to beat too, scored the same way
+  with the correction's letters as if typed exactly (which only favours it).
+- **Margin:** the best merge (ties: higher frequency, then the first form)
+  replaces the words only if it beats the likelier reading by `mergeRatio`
+  (20). Otherwise the commit goes on as for the second word alone.
+- **Owned and shown.** A merge deletes across the space, so besides the
+  second word being shown (above) the proxy's text before the caret must end
+  with exactly the separator the first word began after, the first word, the
+  space and the second word (or be exactly them at a field's start;
+  `WordTapRecord.finishedIsShown`), and the text after the caret must hash
+  the same as when the space was typed (the digest "Deletion" keeps; a caret
+  the host moved after an earlier copy of both words, not reported yet, has
+  other text after it). Anything else vetoes the merge and the second word
+  commits as usual: **a lagging proxy means a missed merge, never a wrong
+  one.** The deletion counts the characters from the record, so it never
+  touches text the keyboard did not type.
+- **Commit:** one edit deleting both words and the space and inserting the
+  merged word, cased as the two words typed together, then the commit key's
+  text. The strip offers the two words as typed, then the merged word. A
+  Delete right after (in the same field, while the commit record holds, not
+  after Return) puts both words and the space back, the caret after them,
+  owned as before, and remembers the pair as reverted; so does choosing the
+  two words on the strip, and choosing the merged word back undoes that.
+  There is no "Never correct" offer for a pair. After a merge no word is
+  finished: a Delete of the space after it does not take the merged word
+  back.
+- **Cost:** one touch read-out of the space tap and up to 26 lexicon
+  lookups at a commit key after a space tap with a point (median 0.003 ms
+  on the same messages); three word-model calls only when a merged word
+  exists.
+
+**Evaluation of spaces** (`Tests/SpaceEvaluation.swift`): 60 invented
+messages run through the whole commit with taps at the key centres. Each
+boundary typed with its space left out (388) and with the space bar tapped
+low as the bottom-row letter above it (388, the letter's key 2 points above
+its bottom edge); each word with a bottom-row letter above the space bar
+typed with the space bar tapped 2 points below its top under that letter
+(123); against every word as meant (448), a neighbour-key slip of every word
+of four letters or more (223), 80 names, 56 brand and place names made of
+words, 64 chat spellings and stretched words, and every pair of words typed
+with the space tapped high under each bottom-row letter (1,940). On bundle
+b33 (`marginOOV` 2): spaces left out 359 split right, 4 changed to another
+word (a likelier single word: "wasa" → "was", "avery" → "very"), 25 kept;
+letters for the space 327 right, none wrong; merges 119 right, none wrong
+(the 4 missed would merge into three-letter words: "and", "one"); no word
+as meant, slip, name or chat spelling split, 2 brand names split into their
+words ("taco bell", "trader joe's"), no pair merged. Without splits the
+spaces left out gave 23 wrong single words and none right. The test runs
+with `SORELLO_AUTOCORRECT_BUNDLE=<bundle>` and guards those counts; the
+correction (36 of 36) and completion (57 and 70) evaluations are unchanged.
+Chosen on the same cases: a split margin of 5 split 14 fewer spaces left out
+and 26 fewer letters (and missed "seehow" at a message's start, 4 to 1
+against keeping it), 20 another 34 and 46; a margin against the single-word
+correction as large as against keeping let it win 6 more ("lunchon" →
+"luncheon"); before "outta", "hehe", "shoulda" and "coulda" were chat words
+and parts could repeat, a margin of 1 split all four; three-letter runs
+gained 2 and split names like "isa"; letting lexicon words split gained 4.
+Merges were the same at every margin from 1 to 1000.
 
 **Word models** (`WordModel`; reference: `tap/wordlm.py`, `tap/wordlstm.py`).
 All give log P(word | the sentence's previous words) over the lexicon's forms
@@ -4661,6 +4804,8 @@ inserted.
 - Any other key action (Shift and layer keys included), a swipe, dictation, a
   caret move, the trackpad, a field change and hiding end the pending revert.
 - A revert never stores the word; it makes the "Never correct" offer (below).
+  A merge's revert puts both words back and remembers the pair ("deli ate")
+  as reverted, with no offer ("Accidental spaces").
 
 **Suggestion strip.** After a commit key other than Return (which may move
 focus), the candidate strip ([Swipe typing](#swipe-typing)) shows what
@@ -5003,7 +5148,7 @@ deallocates.
 A correction runs on the main thread at the commit key.
 
 **Privacy.** The context (with the shared corrector's ranking of every form
-for the last one), the word, its points, the strip's words (the next words
+for the last one), the word, its points (the space tap's included), the strip's words (the next words
 included), the reverted words and a "Never correct" offer stay in memory only
 (never on disk). The shared corrector's context caches are dropped whenever a
 keyboard appears, hides, receives a memory warning, or deallocates, and the per-controller state is

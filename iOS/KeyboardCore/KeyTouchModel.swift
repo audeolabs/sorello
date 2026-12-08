@@ -25,7 +25,9 @@ import Foundation
 ///   layer emits `tap` with its touch-down point instead of `type`, at release or rollover alike, for the
 ///   keyboard to re-decide (ARCHITECTURE.md, "Soft key edges"), unless the keyboard decided its key at
 ///   touch-down (`decideTap`): then it types that key, which its callout shows, with its touch-down point
-///   (`typeDecided`, for autocorrect). Slides, other layers and every other key are unchanged.
+///   (`typeDecided`, for autocorrect). A space bar tap on the letters layer types its space as `typeDecided(.space)`
+///   with its touch-down point, never re-decided (autocorrect's accidental spaces). Slides, other layers and every
+///   other key are unchanged.
 /// - Each finger keeps the field the keyboard served when it touched down (or, touched down before any
 ///   identity, the first one identified after); what it types carries that field, so the keyboard can
 ///   refuse it in another identified one (ARCHITECTURE.md, "Typing model", Field binding). A change to another
@@ -61,13 +63,14 @@ struct KeyTouchModel: Equatable, Sendable {
         /// The finger's path while it may still become a swipe (from its touch-down point); empty otherwise.
         var samples: [SwipeSample] = []
         /// It touched down on a letter key of the letters layer: with `softTapsEnabled`, its character is
-        /// re-decided where it would type (`tap`).
+        /// re-decided where it would type (`tap`). For the space bar: it touched down on the letters layer, and its space
+        /// carries its point (`typeDecided`).
         var onLetters = false
         /// The key decided for this soft tap at touch-down (`decideTap`): shown in its callout and typed instead
         /// of `action` while soft taps stay on.
         var decided: KeyAction?
         /// The letters were laid out anew while it was held (a resize or rotation): its touch-down point belongs
-        /// to the old geometry, so it types its key (or decision) with no point.
+        /// to the old geometry, so it types its key (or decision, or space) with no point.
         var geometryChanged = false
         /// The alternates row while it is open (`alternatesElapsed`): its options, the key's own character first,
         /// and their cells in key-area points; empty while closed.
@@ -101,9 +104,9 @@ struct KeyTouchModel: Equatable, Sendable {
         /// would otherwise `type`: the key nearest its touch-down point, that point, and its field, so the
         /// keyboard can re-decide the key (ARCHITECTURE.md, "Soft key edges").
         case tap(KeyAction, x: Double, y: Double, field: UUID?)
-        /// With `softTapsEnabled`, a tap whose key was decided at touch-down (`decideTap`), where it would
-        /// otherwise `type`: the decided key, typed as it is, with the touch-down point and the field, so
-        /// autocorrect can record where the tap landed (ARCHITECTURE.md, "Word autocorrect", Points).
+        /// With `softTapsEnabled`, a tap whose key was decided at touch-down (`decideTap`), or a space bar tap on the
+        /// letters layer, where it would otherwise `type`: the key, typed as it is, with the touch-down point and the
+        /// field, so autocorrect can record where the tap landed (ARCHITECTURE.md, "Word autocorrect", Points).
         case typeDecided(KeyAction, x: Double, y: Double, field: UUID?)
     }
 
@@ -217,6 +220,8 @@ struct KeyTouchModel: Equatable, Sendable {
             break
         case .space:
             touch.role = .space
+            // On the letters layer its touch-down point goes with the space it types (`spaceEffect`).
+            touch.onLetters = layer == .letters
             effects.append(.startHoldTimer(id))
         case .delete:
             touch.role = .delete
@@ -318,7 +323,7 @@ struct KeyTouchModel: Equatable, Sendable {
         case .space:
             effects.append(.cancelHoldTimer(id))
             // Measured: a drag that never became the trackpad (a fast one, or one past the slop) types a space.
-            if !touch.committed { effects.append(.type(.space, field: touch.field)) }
+            if !touch.committed { effects.append(spaceEffect(touch)) }
         case .returnKey:
             if !touch.committed, nearestAction(x: x, y: y) == .returnKey { effects.append(.type(.returnKey, field: touch.field)) }
         case .delete:
@@ -436,6 +441,7 @@ struct KeyTouchModel: Equatable, Sendable {
                 touch.action = nearestAction(x: touch.x, y: touch.y)
                 kept.append(touch)
             case .space, .delete, .returnKey, .shift:
+                if touch.role == .space, resized { touch.geometryChanged = true }
                 if let action = touch.action, keys.contains(where: { $0.action == action }) {
                     kept.append(touch)
                 } else {
@@ -545,6 +551,14 @@ struct KeyTouchModel: Equatable, Sendable {
         return .tap(action, x: touch.startX, y: touch.startY, field: touch.field)
     }
 
+    /// What a space bar tap types: with `softTapsEnabled`, a space touched down on the letters layer types as decided
+    /// (`typeDecided(.space)`) with its touch-down point, for autocorrect's accidental spaces (ARCHITECTURE.md, "Word
+    /// autocorrect", Accidental spaces), unless the letters were laid out anew while it was held; otherwise a plain space.
+    private func spaceEffect(_ touch: Touch) -> Effect {
+        guard softTapsEnabled, touch.onLetters, !touch.geometryChanged else { return .type(.space, field: touch.field) }
+        return .typeDecided(.space, x: touch.startX, y: touch.startY, field: touch.field)
+    }
+
     /// Rollover: commits every earlier finger's key, in press order.
     private mutating func commitPending() -> [Effect] {
         var effects: [Effect] = []
@@ -556,7 +570,7 @@ struct KeyTouchModel: Equatable, Sendable {
                 effects.append(characterEffect(touch, action))
             case .space:
                 guard touch.action == .space else { continue }
-                effects += [.cancelHoldTimer(touch.id), .type(.space, field: touch.field)]
+                effects += [.cancelHoldTimer(touch.id), spaceEffect(touch)]
             case .returnKey:
                 guard touch.action == .returnKey else { continue }
                 effects.append(.type(.returnKey, field: touch.field))

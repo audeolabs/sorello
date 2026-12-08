@@ -32,12 +32,16 @@ struct WordTapRecord: Equatable, Sendable {
     /// The separator the owned word began right after; nil at a field's start (or when unowned).
     private(set) var boundary: Character?
     /// The owned word (with a letter) the space this word began after finished, with the separator it began after: a
-    /// Delete of that space takes it back. Nil after any other separator, and once anything clears or restarts the record.
+    /// Delete of that space takes it back, and a commit key may merge it with this word across an accidental space. Nil
+    /// after any other separator, and once anything clears or restarts the record.
     private(set) var finished: Finished?
 
     struct Finished: Equatable, Sendable {
         var entries: [Entry]
         var boundary: Character?
+        /// The touch-down point of the space bar tap that typed the space (`noteSpace`), for an accidental space
+        /// (ARCHITECTURE.md, "Word autocorrect", Accidental spaces); nil for any other space.
+        var space: TapPoint? = nil
     }
 
     init(entries: [Entry] = [], owned: Bool = false, boundary: Character? = nil) {
@@ -76,6 +80,23 @@ struct WordTapRecord: Equatable, Sendable {
             let shown = prefix + String(entries.prefix(kept).map(\.character))
             return boundary == nil ? before == shown : before.hasSuffix(shown)
         }
+    }
+
+    /// Whether `before` (the proxy's text before the caret) shows the `finished` word, the space after it and the owned
+    /// word, as the editor typed them: it ends with exactly them, right after the separator the finished word began after,
+    /// or is exactly them at a field's start. False without a finished word or a reading.
+    func finishedIsShown(before: String?) -> Bool {
+        guard owned, boundary == " ", let word = finished, let before else { return false }
+        let shown = String(word.entries.map(\.character)) + " " + text
+        guard let separator = word.boundary else { return before == shown }
+        return before.hasSuffix(String(separator) + shown)
+    }
+
+    /// The space after the `finished` word was the space bar tapped at `point` (nil for none): kept with the word until
+    /// anything clears, restarts or reopens the record, or the keys move.
+    mutating func noteSpace(at point: TapPoint?) {
+        guard owned, entries.isEmpty, boundary == " ", finished != nil else { return }
+        finished?.space = point
     }
 
     /// Unowned and empty.
@@ -136,6 +157,7 @@ struct WordTapRecord: Equatable, Sendable {
         for index in entries.indices { entries[index].point = nil }
         if var word = finished {
             for index in word.entries.indices { word.entries[index].point = nil }
+            word.space = nil
             finished = word
         }
     }
