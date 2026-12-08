@@ -436,12 +436,12 @@ public actor SpeechEngine: SpeechTranscribing {
                       progress: @escaping @Sendable (FileSpeechProgress) -> Void) async throws(FileSpeechFailure) -> String {
         // A file waits here only after preparation has succeeded, which sets the model before it resumes anyone.
         guard let model else { throw .failed }
-        let bias = graphs.cached(for: snapshot, encoder: model.encoder).graph
+        let prepared = graphs.cached(for: snapshot, encoder: model.encoder)
         let check: () throws -> Void = { if Task.isCancelled { throw TranscriptionError.cancelled } }
         do {
             let source = try open()
             let length = max(source.length, 0)
-            var work = StreamWork(id: 0, snapshot: snapshot, bias: bias, retainsAudio: false)
+            var work = StreamWork(id: 0, snapshot: snapshot, prepared: prepared, retainsAudio: false)
             var dropped = false
             progress(.transcribing(read: 0, length: length))
             var raw = try await read(source, into: work, model: model, check: check) {
@@ -449,12 +449,12 @@ public actor SpeechEngine: SpeechTranscribing {
                 dropped = work.transcription.dropLeadingSilence(beyond: SpeechCore.chunkSamples) || dropped
             }
             if dropped && !work.transcription.heardSpeech {
-                work = StreamWork(id: 0, snapshot: snapshot, bias: bias, retainsAudio: false)
+                work = StreamWork(id: 0, snapshot: snapshot, prepared: prepared, retainsAudio: false)
                 work.transcription = .uncompacted()
                 raw = try await read(open(), into: work, model: model, check: check) {}
             }
             progress(.transcribing(read: length, length: length))
-            return CasingRestorer.apply(raw, entries: snapshot.entries)
+            return prepared.casing.apply(raw)
         } catch {
             throw Self.fileFailure(error)
         }
@@ -464,16 +464,16 @@ public actor SpeechEngine: SpeechTranscribing {
     private func pullWords(_ open: AudioSourceOpener, snapshot: DictionarySnapshot) async throws(FileSpeechFailure)
         -> [TimedWord] {
         guard let model else { throw .failed }
-        let bias = graphs.cached(for: snapshot, encoder: model.encoder).graph
+        let prepared = graphs.cached(for: snapshot, encoder: model.encoder)
         let check: () throws -> Void = { if Task.isCancelled { throw TranscriptionError.cancelled } }
         do {
-            let work = StreamWork(id: 0, snapshot: snapshot, bias: bias, retainsAudio: false)
+            let work = StreamWork(id: 0, snapshot: snapshot, prepared: prepared, retainsAudio: false)
             work.transcription = .uncompacted()
             _ = try await read(open(), into: work, model: model, check: check) {}
             let heard = work.transcription.words
             // Casing is restored over the whole transcript, so an entry of several words is found across them; it
             // keeps the words as they are unless it changes how many there are, which casing never does.
-            let cased = CasingRestorer.apply(heard.map(\.text).joined(separator: " "), entries: snapshot.entries)
+            let cased = prepared.casing.apply(heard.map(\.text).joined(separator: " "))
                 .split(separator: " ").map(String.init)
             let texts = cased.count == heard.count ? cased : heard.map(\.text)
             return zip(heard, texts).map { word, text in
@@ -626,7 +626,7 @@ public actor SpeechEngine: SpeechTranscribing {
             }
             let raw = try work.transcription.finish(transcribe: transcribe, chunked: report)
             try check()
-            let text = CasingRestorer.apply(raw, entries: work.snapshot.entries)
+            let text = work.casing.apply(raw)
             let last = work.feed?.last(work.transcription.words)
             return (SpeechResult(text: text, correctionID: retain(work, id: stream.id, model: model, base: text)), last)
         } catch {
@@ -639,8 +639,8 @@ public actor SpeechEngine: SpeechTranscribing {
     private func work(for stream: SpeechStream, model: any SpeechModel) -> StreamWork {
         if let existing = work[stream.id] { return existing }
         let snapshot = stream.snapshot
-        let bias = graphs.cached(for: snapshot, encoder: model.encoder).graph
-        let created = StreamWork(id: stream.id, snapshot: snapshot, bias: bias, retainsAudio: stream.retainsAudio,
+        let prepared = graphs.cached(for: snapshot, encoder: model.encoder)
+        let created = StreamWork(id: stream.id, snapshot: snapshot, prepared: prepared, retainsAudio: stream.retainsAudio,
                                  reportsProgress: stream.progress != nil, boundsLeadingSilence: stream.boundsLeadingSilence)
         work[stream.id] = created
         return created
@@ -700,9 +700,9 @@ public actor SpeechEngine: SpeechTranscribing {
             return token.isCancelled || !gate.allows(correctionID)
         }
         guard !cancelled(), let session = liveSession(correctionID) else { return nil }
-        let basePhrases = graphs.cached(for: session.snapshot, encoder: session.model.encoder).phrases
+        let prepared = graphs.cached(for: session.snapshot, encoder: session.model.encoder)
         guard !cancelled() else { return nil }
-        var decoder = CorrectionDecoder(session: session, basePhrases: basePhrases)
+        var decoder = CorrectionDecoder(session: session, base: prepared)
         let suggestion = DictionarySuggestionFinder.find(
             typed: typed, edited: edited, base: session.base, dictionary: session.snapshot.entries, ignore: ignore,
             encoder: session.model.encoder, exhausted: session.exhausted, now: { Self.uptime() }, isCancelled: cancelled,
@@ -729,9 +729,9 @@ public actor SpeechEngine: SpeechTranscribing {
             release(correctionID)
         }
         guard !cancelled(), let session = liveSession(correctionID) else { return .unverified }
-        let basePhrases = graphs.cached(for: session.snapshot, encoder: session.model.encoder).phrases
+        let prepared = graphs.cached(for: session.snapshot, encoder: session.model.encoder)
         guard !cancelled() else { return .unverified }
-        var decoder = CorrectionDecoder(session: session, basePhrases: basePhrases)
+        var decoder = CorrectionDecoder(session: session, base: prepared)
         let outcome = DictionarySuggestionFinder.verify(
             typed: typed, edited: edited, base: session.base, dictionary: session.snapshot.entries, ignore: [],
             encoder: session.model.encoder, now: { Self.uptime() }, isCancelled: cancelled,
@@ -740,19 +740,22 @@ public actor SpeechEngine: SpeechTranscribing {
     }
 
     /// Re-decodes a retained session across candidates and strength steps, caching the base phrases and encoding each
-    /// candidate once across all 7 strength steps while checking cancellation promptly.
+    /// candidate once across all 7 strength steps while checking cancellation promptly. Casing is restored with the
+    /// dictionary's own table unless the candidate, or the entry it replaces, carries case; then with a table made
+    /// once for that candidate.
     private struct CorrectionDecoder {
         let session: RetainedCorrection
-        let basePhrases: [(tokens: [Int], strength: Float)]
+        let base: BiasGraphCache.Prepared
         /// Exact scalar sequence of the cached candidate's text: surfaces depend on casing, not just the folded key.
         private var cachedText: [Unicode.Scalar]?
         private var cachedSurfaces: [[Int]] = []
-        private var cachedEntries: [DictionaryEntry] = []
+        private var cachedCasing: CasingRestorer.Table
         private var cachedBasePhrases: [(tokens: [Int], strength: Float)] = []
 
-        init(session: RetainedCorrection, basePhrases: [(tokens: [Int], strength: Float)]) {
+        init(session: RetainedCorrection, base: BiasGraphCache.Prepared) {
             self.session = session
-            self.basePhrases = basePhrases
+            self.base = base
+            cachedCasing = base.casing
         }
 
         mutating func decode(adding extra: DictionaryEntry, isCancelled: () -> Bool) -> String? {
@@ -763,22 +766,24 @@ public actor SpeechEngine: SpeechTranscribing {
                 let surfaces = BiasGraph.encodedSurfaces(of: extra.text, encoder: model.encoder)
                 guard !isCancelled() else { return nil }
                 let filteredPhrases: [(tokens: [Int], strength: Float)]
-                let entries: [DictionaryEntry]
-                if session.snapshot.entries.contains(where: { $0.key == extra.key }) {
-                    let filtered = session.snapshot.entries.filter { $0.key != extra.key }
-                    filteredPhrases = BiasGraph.phrases(entries: filtered, encoder: model.encoder)
-                    entries = filtered + [extra]
+                let others: [DictionaryEntry]
+                let replaced = session.snapshot.entries.filter { $0.key == extra.key }
+                if !replaced.isEmpty {
+                    others = session.snapshot.entries.filter { $0.key != extra.key }
+                    filteredPhrases = BiasGraph.phrases(entries: others, encoder: model.encoder)
                 } else {
-                    filteredPhrases = basePhrases
-                    entries = session.snapshot.entries + [extra]
+                    others = session.snapshot.entries
+                    filteredPhrases = base.phrases
                 }
+                guard !isCancelled() else { return nil }
+                // Entries without case restore nothing, so trading one for another leaves the dictionary's table.
+                let casing = (replaced + [extra]).contains(where: CasingRestorer.carriesCase)
+                    ? CasingRestorer.Table(entries: others + [extra]) : base.casing
                 guard !isCancelled() else { return nil }
                 cachedSurfaces = surfaces
                 cachedBasePhrases = filteredPhrases
-                cachedEntries = entries
+                cachedCasing = casing
                 cachedText = textScalars
-            } else if !cachedEntries.isEmpty {
-                cachedEntries[cachedEntries.count - 1] = extra
             }
             guard !isCancelled() else { return nil }
             var phrases = cachedBasePhrases
@@ -790,7 +795,7 @@ public actor SpeechEngine: SpeechTranscribing {
                   }), !isCancelled() else {
                 return nil
             }
-            return CasingRestorer.apply(text, entries: cachedEntries)
+            return cachedCasing.apply(text)
         }
     }
 
@@ -868,18 +873,10 @@ public actor SpeechEngine: SpeechTranscribing {
         let snapshot = dictionary(appBundleID)
         let hasWord = snapshot.entries.contains { $0.key == entry.key }
         let others = hasWord ? snapshot.entries.filter { $0.key != entry.key } : snapshot.entries
-        let basePhrases: [(tokens: [Int], strength: Float)]
-        let baseBias: BiasGraph?
-        if !hasWord {
-            let cached = graphs.cached(for: snapshot, encoder: model.encoder)
-            basePhrases = cached.phrases
-            baseBias = cached.graph
-        } else {
-            basePhrases = BiasGraph.phrases(entries: others, encoder: model.encoder)
-            baseBias = BiasGraph.build(phrases: basePhrases)
-        }
+        let base = hasWord ? BiasGraphCache.Prepared(entries: others, encoder: model.encoder)
+            : graphs.cached(for: snapshot, encoder: model.encoder)
         let work = StreamWork(id: 0, snapshot: DictionarySnapshot(revision: 0, entries: others),
-                              bias: baseBias, retainsAudio: true)
+                              prepared: base, retainsAudio: true)
         do {
             try work.transcription.append(samples) {
                 try Self.transcribe($0, work: work, model: model, gate: nil, check: check)
@@ -888,21 +885,20 @@ public actor SpeechEngine: SpeechTranscribing {
                 try Self.transcribe($0, work: work, model: model, gate: nil, check: check)
             }
             guard let audio = work.retained else { throw SpeechFailure.failed }
-            let base = CasingRestorer.apply(raw, entries: others)
+            let baseText = base.casing.apply(raw)
             let candidateSurfaces = BiasGraph.encodedSurfaces(of: entry.text, encoder: model.encoder)
-            var entries = others + [entry]
-            return try StrengthProbe.find(word: entry.text, base: base) { strength in
+            // Strength does not change casing, so one table serves every step.
+            let casing = CasingRestorer.carriesCase(entry) ? CasingRestorer.Table(entries: others + [entry]) : base.casing
+            return try StrengthProbe.find(word: entry.text, base: baseText) { strength in
                 try check()
-                entries[entries.count - 1] = DictionaryEntry(text: entry.text, strength: strength)
-                var phrases = basePhrases
-                phrases.reserveCapacity(basePhrases.count + candidateSurfaces.count)
+                var phrases = base.phrases
+                phrases.reserveCapacity(base.phrases.count + candidateSurfaces.count)
                 for tokens in candidateSurfaces { phrases.append((tokens: tokens, strength: strength)) }
                 guard let graph = BiasGraph.build(phrases: phrases) else {
                     throw SpeechFailure.failed
                 }
                 try check()
-                return CasingRestorer.apply(try Self.decode(audio.chunks, model: model, bias: graph, check: check),
-                                            entries: entries)
+                return casing.apply(try Self.decode(audio.chunks, model: model, bias: graph, check: check))
             }
         } catch {
             throw Self.failure(error)
@@ -1094,20 +1090,39 @@ final class ReadinessHub: Sendable {
 struct BiasGraphCache {
     static let capacity = 4
 
-    private struct Entry {
-        let appID: String?
+    /// What decoding and casing need from one snapshot's entries, made once.
+    struct Prepared {
         let phrases: [(tokens: [Int], strength: Float)]
         let graph: BiasGraph?
+        let casing: CasingRestorer.Table
+
+        /// No entries: no graph, so decoding takes the unbiased path, and nothing to restore.
+        static let empty = Prepared(phrases: [], graph: nil, casing: CasingRestorer.Table(entries: []))
+
+        init(entries: [DictionaryEntry], encoder: BPEEncoder) {
+            let phrases = BiasGraph.phrases(entries: entries, encoder: encoder)
+            self.init(phrases: phrases, graph: BiasGraph.build(phrases: phrases), casing: CasingRestorer.Table(entries: entries))
+        }
+
+        private init(phrases: [(tokens: [Int], strength: Float)], graph: BiasGraph?, casing: CasingRestorer.Table) {
+            self.phrases = phrases
+            self.graph = graph
+            self.casing = casing
+        }
+    }
+
+    private struct Entry {
+        let appID: String?
+        let prepared: Prepared
     }
 
     private var revision: UInt64?
     private var entries: [Entry] = []
 
-    /// Cached pre-encoded phrases and bias graph for `snapshot`, encoding once per revision and app. An empty snapshot
-    /// has no graph, so decoding takes the unbiased path.
-    mutating func cached(for snapshot: DictionarySnapshot,
-                         encoder: BPEEncoder) -> (phrases: [(tokens: [Int], strength: Float)], graph: BiasGraph?) {
-        guard !snapshot.entries.isEmpty else { return ([], nil) }
+    /// Pre-encoded phrases, bias graph and casing table for `snapshot`, made once per revision and app. An empty
+    /// snapshot has no graph, so decoding takes the unbiased path.
+    mutating func cached(for snapshot: DictionarySnapshot, encoder: BPEEncoder) -> Prepared {
+        guard !snapshot.entries.isEmpty else { return .empty }
         if revision != snapshot.revision {
             revision = snapshot.revision
             entries.removeAll()
@@ -1115,13 +1130,12 @@ struct BiasGraphCache {
         if let index = entries.firstIndex(where: { $0.appID == snapshot.appID }) {
             let existing = entries.remove(at: index)
             entries.append(existing)
-            return (existing.phrases, existing.graph)
+            return existing.prepared
         }
-        let phrases = BiasGraph.phrases(entries: snapshot.entries, encoder: encoder)
-        let graph = BiasGraph.build(phrases: phrases)
+        let prepared = Prepared(entries: snapshot.entries, encoder: encoder)
         if entries.count == Self.capacity { entries.removeFirst() }
-        entries.append(Entry(appID: snapshot.appID, phrases: phrases, graph: graph))
-        return (phrases, graph)
+        entries.append(Entry(appID: snapshot.appID, prepared: prepared))
+        return prepared
     }
 }
 
@@ -1143,6 +1157,8 @@ final class StreamWork {
     let id: UInt64
     let snapshot: DictionarySnapshot
     let bias: BiasGraph?
+    /// The snapshot's entries, ready to restore casing.
+    let casing: CasingRestorer.Table
     var transcription = ChunkedTranscription.recording()
     var retained: RetainedAudio?
     var failure: SpeechFailure?
@@ -1151,14 +1167,16 @@ final class StreamWork {
     /// The owner asked for the silence before the first speech to be let go as it grows (ARCHITECTURE.md, section 5).
     let boundsLeadingSilence: Bool
 
-    init(id: UInt64, snapshot: DictionarySnapshot, bias: BiasGraph?, retainsAudio: Bool, reportsProgress: Bool = false,
-         boundsLeadingSilence: Bool = false) {
+    /// `prepared` is made from `snapshot`'s entries.
+    init(id: UInt64, snapshot: DictionarySnapshot, prepared: BiasGraphCache.Prepared, retainsAudio: Bool,
+         reportsProgress: Bool = false, boundsLeadingSilence: Bool = false) {
         self.id = id
         self.boundsLeadingSilence = boundsLeadingSilence
         self.snapshot = snapshot
-        self.bias = bias
+        bias = prepared.graph
+        casing = prepared.casing
         retained = retainsAudio ? RetainedAudio() : nil
-        feed = reportsProgress ? ProgressFeed(entries: snapshot.entries) : nil
+        feed = reportsProgress ? ProgressFeed(casing: casing) : nil
     }
 }
 

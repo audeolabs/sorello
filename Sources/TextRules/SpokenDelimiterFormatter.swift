@@ -101,11 +101,14 @@ public enum SpokenDelimiterFormatter {
         "a", "an", "the", "this", "that", "my", "your", "his", "her", "our", "their", "its",
     ]
 
-    /// The speech recognizer spells "paren" many ways in manual testing (paran, peren, peran, perran, …).
+    /// The speech recognizer spells "paren" many ways in manual testing (paran, peren, peran, perran, …): "p", "a" or
+    /// "e", one or two "r"s, "a" or "e", then "n". Every such spelling, so a word costs one lookup.
+    private static let parenSpellings: Set<String> = [
+        "paran", "paren", "peran", "peren", "parran", "parren", "perran", "perren",
+    ]
+
     private static func recognizerSpelling(_ core: String) -> String {
-        // Cheap guard first: the regex runs for every word otherwise.
-        guard core.first == "p", (5...6).contains(core.count) else { return core }
-        return core.range(of: #"^p[ae]r{1,2}[ae]n$"#, options: .regularExpression) != nil ? "paren" : core
+        parenSpellings.contains(core) ? "paren" : core
     }
 
     /// `text` with every matched spoken pair written as punctuation or a case change. Text without a matched pair

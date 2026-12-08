@@ -32,18 +32,23 @@ public enum SpokenNumberFormatter {
 
     // MARK: Word lists
 
-    private static let units = [
+    /// Zero to nineteen, with their values.
+    private static let units: [String: Int] = values([
         "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
         "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
-    ]
-    private static let tens = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+    ], first: 0, step: 1)
+    /// Twenty to ninety, with their values.
+    private static let tens = values(["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"],
+                                     first: 20, step: 10)
     /// Scale words above a hundred, with their values.
     private static let scales: [String: Int] = [
         "thousand": 1_000, "million": 1_000_000, "billion": 1_000_000_000, "trillion": 1_000_000_000_000,
     ]
     /// Scales that keep their word after a whole multiplier ("5 million").
     private static let bigScales: Set<String> = ["million", "billion", "trillion"]
-    private static let unitOrdinals = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth"]
+    /// First to ninth, with their values.
+    private static let unitOrdinals = values(
+        ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth"], first: 1, step: 1)
     /// Ordinals that always become digits, with their values.
     private static let largeOrdinals: [String: Int] = [
         "tenth": 10, "eleventh": 11, "twelfth": 12, "thirteenth": 13, "fourteenth": 14, "fifteenth": 15,
@@ -84,14 +89,21 @@ public enum SpokenNumberFormatter {
     /// Single capital letters that label a number ("Q3", "5G"); "A" and "I" are words.
     private static let letterLabels = Set("BCDEFGHJKLMNOPQRSTUVWXYZ".map(String.init))
 
+    /// Each word with its value: `first`, then `step` more for each word after it.
+    private static func values(_ words: [String], first: Int, step: Int) -> [String: Int] {
+        Dictionary(uniqueKeysWithValues: words.enumerated().map { ($0.element, first + step * $0.offset) })
+    }
+
     // MARK: Tokens
 
     /// A whitespace-separated word as written.
     private struct Token {
         var separator: String
         var lead: String
-        var core: String
+        var core: String { didSet { lower = core.lowercased() } }
         var trail: String
+        /// `core` lowercased, which every rule reads, made once.
+        private(set) var lower: String
 
         init(separator: String, text: String) {
             let start = text.firstIndex { !$0.isPunctuation } ?? text.endIndex
@@ -102,10 +114,10 @@ public enum SpokenNumberFormatter {
             self.separator = separator
             lead = String(text[..<start])
             core = String(text[start..<end])
+            lower = core.lowercased()
             trail = String(text[end...])
         }
 
-        var lower: String { core.lowercased() }
         var text: String { lead + core + trail }
     }
 
@@ -133,9 +145,9 @@ public enum SpokenNumberFormatter {
 
     // MARK: Number words
 
-    private static func unitValue(_ word: String) -> Int? { units.firstIndex(of: word) }
+    private static func unitValue(_ word: String) -> Int? { units[word] }
 
-    private static func tensValue(_ word: String) -> Int? { tens.firstIndex(of: word).map { 10 * ($0 + 2) } }
+    private static func tensValue(_ word: String) -> Int? { tens[word] }
 
     private static func isNumberWord(_ word: String) -> Bool {
         word == "hundred" || word == "oh" || unitValue(word) != nil || tensValue(word) != nil || scales[word] != nil
@@ -144,8 +156,10 @@ public enum SpokenNumberFormatter {
     /// The token's number words ("twenty-three" is two), or nil if it has any other word.
     private static func numberWords(_ token: Token) -> [String]? {
         let lower = token.lower
+        guard !lower.isEmpty else { return nil }
+        guard lower.contains("-" as Character) else { return isNumberWord(lower) ? [lower] : nil }
         let words = lower.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
-        return !lower.isEmpty && words.allSatisfy(isNumberWord) ? words : nil
+        return words.allSatisfy(isNumberWord) ? words : nil
     }
 
     private static func singleDigit(_ word: String) -> Int? { unitValue(word).flatMap { $0 < 10 ? $0 : nil } }
@@ -272,35 +286,41 @@ public enum SpokenNumberFormatter {
     /// tens word after another number word is part of a year ("twenty twenty first quarter"), and "a tenth"
     /// is a fraction.
     private static func rewriteOrdinals(_ tokens: inout [Token]) {
-        var i = 0
-        while i < tokens.count {
-            let previous = i > 0 && tokens[i - 1].trail.isEmpty ? tokens[i - 1] : nil
+        // Tokens are read at `read` and written back at `written`, so a joined pair costs nothing more. The
+        // previous token is the one written last, as joined or rewritten.
+        var read = 0, written = 0
+        while read < tokens.count {
+            var token = tokens[read]
+            read += 1
+            let previous = written > 0 && tokens[written - 1].trail.isEmpty ? tokens[written - 1] : nil
             let afterNumber = previous.map { numberWords($0) != nil } ?? false
-            let lower = tokens[i].lower
+            let lower = token.lower
             if let dash = lower.firstIndex(of: "-"),
                let value = compoundOrdinal(String(lower[..<dash]), String(lower[lower.index(after: dash)...])) {
-                if !afterNumber { tokens[i].core = ordinal(value) }
-            } else if tokens[i].trail.isEmpty, i + 1 < tokens.count, tokens[i + 1].lead.isEmpty,
-                      let value = compoundOrdinal(lower, tokens[i + 1].lower) {
+                if !afterNumber { token.core = ordinal(value) }
+            } else if token.trail.isEmpty, read < tokens.count, tokens[read].lead.isEmpty,
+                      let value = compoundOrdinal(lower, tokens[read].lower) {
                 if !afterNumber {
-                    let next = tokens.remove(at: i + 1)
-                    tokens[i].core = ordinal(value)
-                    tokens[i].trail = next.trail
+                    token.core = ordinal(value)
+                    token.trail = tokens[read].trail
+                    read += 1
                 }
             } else if let value = largeOrdinals[lower] {
                 let fraction = previous.map { ["a", "an", "one", "per"].contains($0.lower) } ?? false
-                if !fraction { tokens[i].core = ordinal(value) }
+                if !fraction { token.core = ordinal(value) }
             }
-            i += 1
+            tokens[written] = token
+            written += 1
         }
+        tokens.removeLast(tokens.count - written)
         // A month's day: "december 28th", "March fourth".
         for i in tokens.indices.dropFirst() {
             let month = tokens[i - 1]
             let day = tokens[i]
             guard isMonth(month.core), month.trail.isEmpty, day.lead.isEmpty else { continue }
             let lower = day.lower
-            if let index = unitOrdinals.firstIndex(of: lower) {
-                tokens[i].core = ordinal(index + 1)
+            if let value = unitOrdinals[lower] {
+                tokens[i].core = ordinal(value)
             } else if !isWrittenOrdinal(lower) {
                 continue
             }
@@ -310,8 +330,8 @@ public enum SpokenNumberFormatter {
 
     /// "twenty" + "first" → 21.
     private static func compoundOrdinal(_ tens: String, _ unit: String) -> Int? {
-        guard let unit = unitOrdinals.firstIndex(of: unit), let tens = tensValue(tens) else { return nil }
-        return tens + unit + 1
+        guard let unit = unitOrdinals[unit], let tens = tensValue(tens) else { return nil }
+        return tens + unit
     }
 
     /// "28th", "1st".
@@ -591,38 +611,43 @@ public enum SpokenNumberFormatter {
 
     /// Percent, currency, am/pm and cents.
     private static func attachSuffixes(_ pieces: inout [Piece]) {
-        var k = 0
-        while k + 1 < pieces.count {
-            guard pieces[k].isNumeric, pieces[k].isBare, pieces[k + 1].lead.isEmpty else {
-                k += 1
-                continue
-            }
-            let lower = pieces[k + 1].lower
-            if lower == "percent" {
-                let next = pieces.remove(at: k + 1)
-                pieces[k].value += "%"
-                pieces[k].trail = next.trail
-            } else if let symbol = currencies[lower], !pieces[k].value.hasPrefix("$"), !pieces[k].value.hasPrefix("€") {
-                let next = pieces.remove(at: k + 1)
-                var value = pieces[k].value
-                // Money groups thousands: $5,000.
-                if value.count == 4, value.allSatisfy(isASCIIDigit) { value.insert(",", at: value.index(after: value.startIndex)) }
-                pieces[k].value = symbol + value
-                pieces[k].trail = next.trail
-            } else if isAmPm(lower), isClockTime(pieces[k].value) {
-                let next = pieces.remove(at: k + 1)
-                var trail = next.trail
-                // The period of "p.m." ends a sentence only at the end or before a capital.
-                if lower.contains("."), trail.hasPrefix(".") {
-                    let sentenceEnds = k + 1 >= pieces.count
-                        || (pieces[k + 1].lead.isEmpty && (pieces[k + 1].value.first?.isUppercase ?? false))
-                    if !sentenceEnds { trail.removeFirst() }
+        // Pieces are read at `read` and written back at `written`, so taking in the next piece costs nothing more.
+        // A piece that took one in is not looked at again; the next piece read is the one after both.
+        var read = 0, written = 0
+        while read < pieces.count {
+            var piece = pieces[read]
+            read += 1
+            if read < pieces.count, piece.isNumeric, piece.isBare, pieces[read].lead.isEmpty {
+                let next = pieces[read]
+                let lower = next.lower
+                if lower == "percent" {
+                    read += 1
+                    piece.value += "%"
+                    piece.trail = next.trail
+                } else if let symbol = currencies[lower], !piece.value.hasPrefix("$"), !piece.value.hasPrefix("€") {
+                    read += 1
+                    var value = piece.value
+                    // Money groups thousands: $5,000.
+                    if value.count == 4, value.allSatisfy(isASCIIDigit) { value.insert(",", at: value.index(after: value.startIndex)) }
+                    piece.value = symbol + value
+                    piece.trail = next.trail
+                } else if isAmPm(lower), isClockTime(piece.value) {
+                    read += 1
+                    var trail = next.trail
+                    // The period of "p.m." ends a sentence only at the end or before a capital.
+                    if lower.contains("."), trail.hasPrefix(".") {
+                        let sentenceEnds = read >= pieces.count
+                            || (pieces[read].lead.isEmpty && (pieces[read].value.first?.isUppercase ?? false))
+                        if !sentenceEnds { trail.removeFirst() }
+                    }
+                    piece.value += lower.hasPrefix("p") ? " PM" : " AM"
+                    piece.trail = trail
                 }
-                pieces[k].value += lower.hasPrefix("p") ? " PM" : " AM"
-                pieces[k].trail = trail
             }
-            k += 1
+            pieces[written] = piece
+            written += 1
         }
+        pieces.removeLast(pieces.count - written)
         attachCents(&pieces)
     }
 
@@ -637,10 +662,13 @@ public enum SpokenNumberFormatter {
 
     /// "$2 and 37 cents" → "$2.37".
     private static func attachCents(_ pieces: inout [Piece]) {
-        var k = 0
-        while k < pieces.count {
-            let wholeDollars = pieces[k].isBare && pieces[k].value.hasPrefix("$")
-                && isDigits(pieces[k].value.dropFirst())
+        // As in `attachSuffixes`: the pieces a sum took in are skipped, never moved.
+        var read = 0, written = 0
+        while read < pieces.count {
+            let k = read
+            var piece = pieces[k]
+            read += 1
+            let wholeDollars = piece.isBare && piece.value.hasPrefix("$") && isDigits(piece.value.dropFirst())
             let and = k + 1 < pieces.count && pieces[k + 1].isBare && pieces[k + 1].lead.isEmpty
                 && pieces[k + 1].lower == "and" ? 1 : 0
             let cents = k + 1 + and
@@ -649,12 +677,14 @@ public enum SpokenNumberFormatter {
                pieces[cents].isBare, pieces[cents].lead.isEmpty, isDigits(Substring(pieces[cents].value), maxCount: 2),
                pieces[word].lead.isEmpty, ["cents", "cent"].contains(pieces[word].lower) {
                 let centsValue = Int(pieces[cents].value) ?? 0
-                pieces[k].value += "." + (centsValue < 10 ? "0" : "") + String(centsValue)
-                pieces[k].trail = pieces[word].trail
-                pieces.removeSubrange((k + 1)...word)
+                piece.value += "." + (centsValue < 10 ? "0" : "") + String(centsValue)
+                piece.trail = pieces[word].trail
+                read = word + 1
             }
-            k += 1
+            pieces[written] = piece
+            written += 1
         }
+        pieces.removeLast(pieces.count - written)
     }
 
     // MARK: Letters and months

@@ -22,29 +22,26 @@ enum DictionaryText {
     static func fold<S: Sequence>(_ scalars: S) -> [Unicode.Scalar] where S.Element == Unicode.Scalar {
         var result: [Unicode.Scalar] = []
         result.reserveCapacity(scalars.underestimatedCount)
-        for scalar in scalars {
-            if scalar.isASCII {
-                let value = scalar.value
-                result.append((0x41...0x5A).contains(value) ? Unicode.Scalar(UInt8(value + 0x20)) : scalar)
-            } else {
-                result.append(contentsOf: scalar.properties.lowercaseMapping.unicodeScalars)
-            }
-        }
+        for scalar in scalars { appendFold(of: scalar, to: &result) }
         return result
     }
 
     static func fold(_ text: String) -> [Unicode.Scalar] {
         var result: [Unicode.Scalar] = []
         result.reserveCapacity(text.utf8.count)
-        for scalar in text.unicodeScalars {
-            if scalar.isASCII {
-                let value = scalar.value
-                result.append((0x41...0x5A).contains(value) ? Unicode.Scalar(UInt8(value + 0x20)) : scalar)
-            } else {
-                result.append(contentsOf: scalar.properties.lowercaseMapping.unicodeScalars)
-            }
-        }
+        for scalar in text.unicodeScalars { appendFold(of: scalar, to: &result) }
         return result
+    }
+
+    /// Appends `scalar`'s full lowercase mapping, without making an array for it.
+    @inline(__always)
+    static func appendFold(of scalar: Unicode.Scalar, to result: inout [Unicode.Scalar]) {
+        if scalar.isASCII {
+            let value = scalar.value
+            result.append((0x41...0x5A).contains(value) ? Unicode.Scalar(UInt8(value + 0x20)) : scalar)
+        } else {
+            for folded in scalar.properties.lowercaseMapping.unicodeScalars { result.append(folded) }
+        }
     }
 
     static func isAlreadyFolded(_ scalars: [Unicode.Scalar]) -> Bool {
@@ -85,6 +82,12 @@ enum DictionaryText {
 
     /// Letters, marks, decimal digits and connector punctuation.
     static func isWordCharacter(_ scalar: Unicode.Scalar) -> Bool {
+        // ASCII fast path; identical to the categories below: letters, digits and "_".
+        if scalar.isASCII {
+            let value = scalar.value
+            return (0x61...0x7A).contains(value) || (0x41...0x5A).contains(value) || (0x30...0x39).contains(value)
+                || value == 0x5F
+        }
         if isLetter(scalar) { return true }
         switch scalar.properties.generalCategory {
         case .nonspacingMark, .spacingMark, .enclosingMark, .decimalNumber, .connectorPunctuation: return true

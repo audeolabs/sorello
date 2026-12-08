@@ -10,6 +10,16 @@ import TextRules
         #expect(VoiceMacro(command: "Sign-off.", text: "").matchKey == "signoff")
     }
 
+    /// Punctuation goes wherever it is, white space only at the ends; inner spacing stays as written.
+    @Test func matchKeyKeepsInnerSpacingAndDropsPunctuationAnywhere() {
+        #expect(VoiceMacro.matchKey(for: "\u{201C}Blue\u{201D}  bird") == "blue  bird")
+        #expect(VoiceMacro.matchKey(for: "(blue) (bird)") == "blue bird")
+        #expect(VoiceMacro.matchKey(for: "blue\u{2014}bird") == "bluebird")
+        #expect(VoiceMacro.matchKey(for: "blue\tbird\n") == "blue\tbird")
+        #expect(VoiceMacro.matchKey(for: "a\u{301}!").unicodeScalars.elementsEqual("a\u{301}".unicodeScalars))
+        #expect(VoiceMacro.matchKey(for: "\u{C9}COLE.") == "\u{E9}cole")
+    }
+
     @Test func aCommandOfOnlyPunctuationHasNoKey() {
         #expect(VoiceMacro.matchKey(for: "?!") == "")
         #expect(VoiceMacro.matchKey(for: "   ") == "")

@@ -205,4 +205,64 @@ import TextRules
         #expect(result.text == "we need 23 items")
         #expect(result.pressEnter)
     }
+
+    // MARK: The command's edges
+
+    /// What a trailing "press enter" takes: the separators before it, any white space or punctuation after it, and
+    /// nothing that does not end the dictation.
+    @Test func pressEnterIsFoundOnlyAtTheEnd() {
+        let cases: [(String, String, Bool)] = [
+            // Spaces, tabs, line breaks and ",", ";", ":" and "-" before it go with it; a run of them goes whole.
+            ("Ship it,press enter", "Ship it", true),
+            ("Ship it; press enter!", "Ship it", true),
+            ("Ship it: press enter.", "Ship it", true),
+            ("Ship it - press enter", "Ship it", true),
+            ("Ship it, ,press enter", "Ship it", true),
+            ("Ship it\npress\tenter", "Ship it", true),
+            ("Ship it\r\npress\r\nenter", "Ship it", true),
+            ("e\u{301},press enter", "e\u{301}", true),
+            // A period is not one of them, and the command must start a word.
+            ("Ship it. press enter", "Ship it.", true),
+            ("Done.press enter", "Done.press enter", false),
+            ("Ship itpress enter", "Ship itpress enter", false),
+            ("express enter", "express enter", false),
+            // Between the words: spaces, tabs, CRs and LFs only.
+            ("press  enter", "", true),
+            ("press\u{A0}enter", "press\u{A0}enter", false),
+            // After it: white space and punctuation of any kind, but nothing else.
+            ("press enter -", "", true),
+            ("press enter !?\u{3000}.", "", true),
+            ("press enter\u{0B}.", "", true),
+            ("a, press enter\u{BB}", "a", true),
+            ("press enter $", "press enter $", false),
+            ("press enter \u{1F600}", "press enter \u{1F600}", false),
+            ("press enter, please", "press enter, please", false),
+            ("press entered", "press entered", false),
+            // Only the last one goes.
+            ("press enter press enter", "press enter", true),
+            // Any case, as a case-insensitive regular expression reads it: "ſ" is an "s", and "ß" or "ẞ" is "ss".
+            ("PRESS ENTER", "", true),
+            ("pReSs eNtEr\u{2026}", "", true),
+            ("Ship it, pre\u{DF} enter", "Ship it", true),
+            ("Ship it, PRE\u{1E9E} ENTER", "Ship it", true),
+            ("Ship it, pre\u{17F}\u{17F} enter", "Ship it", true),
+            ("Ship it, pres\u{DF} enter", "Ship it, pres\u{DF} enter", false),
+        ]
+        for (transcript, spoken, pressEnter) in cases {
+            let result = process(transcript, delimiters: false)
+            #expect(result.spoken.unicodeScalars.elementsEqual(spoken.unicodeScalars) && result.pressEnter == pressEnter,
+                    "\(transcript.debugDescription) gave \(result.spoken.debugDescription), \(result.pressEnter)")
+        }
+    }
+
+    /// With no macros the rules go straight on, and a macro still matches only the whole dictation.
+    @Test func macrosAreLookedForOnlyWhenThereAreSome() {
+        let plain = process("Blue bird.")
+        #expect(plain.text == "Blue bird." && !plain.usedMacro)
+        let unrelated = process("Blue bird.", macros: [VoiceMacro(command: "Red fish", text: "Unused text.")])
+        #expect(unrelated == plain)
+        let matched = process("  blue, BIRD!  ", macros: [VoiceMacro(command: "Red fish", text: "Unused text."), macro])
+        #expect(matched.text == "Synthetic replacement." && matched.usedMacro)
+        #expect(!process("Blue bird and more", macros: [macro]).usedMacro)
+    }
 }
