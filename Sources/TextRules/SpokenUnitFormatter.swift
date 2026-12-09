@@ -40,13 +40,24 @@ public enum SpokenUnitFormatter {
         for match in expression.matches(in: text, range: NSRange(location: 0, length: source.length)) {
             let unit = source.substring(with: match.range(at: 1))
             guard let symbol = symbol(unit) else { continue }
-            let temperature = symbol == "\u{B0}C" || symbol == "\u{B0}F" || symbol == "K"
+            let written = symbols.written[unit] != nil
+            // A written "K" is as often a thousand ("50 K in revenue") as a kelvin, so it takes no sign.
+            let temperature = symbol == "\u{B0}C" || symbol == "\u{B0}F" || (symbol == "K" && !written)
             guard let quantity = Quantity(before: match.range(at: 1).location, in: source, numberWords: numberWords,
-                                          tight: symbol.hasPrefix("\u{B0}"), temperature: temperature),
+                                          tight: unit.hasPrefix("\u{B0}") || unit.hasPrefix("\u{BA}"),
+                                          temperature: temperature, after: copied),
                   quantity.start >= copied,
-                  quantity.isDigits || !digitsOnly.contains(unit.lowercased()) else { continue }
+                  // The recognizer writes a symbol after digits; after words it is something else ("two min values").
+                  quantity.isDigits || !(written || digitsOnly.contains(unit.lowercased())),
+                  // "second" is also the ordinal ("2024 second quarter"); as a unit it follows one or a fraction.
+                  unit.lowercased() != "second" || quantity.number == "1" || quantity.number.contains(".")
+            else { continue }
             var replacement = quantity.text + " " + symbol + power(match.range(at: 2), in: source, negative: false)
-            if match.range(at: 3).length > 0 { replacement += exponents(source.substring(with: match.range(at: 3))) }
+            let chain = source.substring(with: match.range(at: 3))
+            if !chain.isEmpty {
+                // A slash chain that runs on past the units ("mg/kg/day") is left as written.
+                replacement += continuesWithSlash(after: NSMaxRange(match.range), in: source) ? chain : exponents(chain)
+            }
             result += source.substring(with: NSRange(location: copied, length: quantity.start - copied)) + replacement
             copied = NSMaxRange(match.range)
         }
@@ -128,6 +139,17 @@ public enum SpokenUnitFormatter {
         return sign + (word == "cubed" ? "\u{B3}" : "\u{B2}")
     }
 
+    /// Whether a slash and a letter come at `location`, past spaces and tabs.
+    private static func continuesWithSlash(after location: Int, in source: NSString) -> Bool {
+        var position = location
+        while position < source.length, [0x20, 0x09].contains(source.character(at: position)) { position += 1 }
+        guard position < source.length, source.character(at: position) == 0x2F else { return false }
+        position += 1
+        while position < source.length, [0x20, 0x09].contains(source.character(at: position)) { position += 1 }
+        return position < source.length && (Unicode.Scalar(source.character(at: position))?.properties.isAlphabetic
+                                             ?? true)
+    }
+
     /// "per gram per second squared" or "/g/s" as negative exponents: " g⁻¹ s⁻²".
     private static func exponents(_ chain: String) -> String {
         guard let chainUnitExpression else { return "" }
@@ -196,14 +218,19 @@ public enum SpokenUnitFormatter {
         var text: String
         /// The number was written in digits, not said in words.
         var isDigits: Bool
+        /// The number right before the unit, in digits, without the range or a sign.
+        var number: String
 
         /// The quantity whose number ends just before `location`, past spaces and tabs (none needed when `tight`).
-        init?(before location: Int, in source: NSString, numberWords: Bool, tight: Bool, temperature: Bool) {
+        /// `after` is where the text the previous unit replaced ends: a "minus" right after it is arithmetic.
+        init?(before location: Int, in source: NSString, numberWords: Bool, tight: Bool, temperature: Bool,
+              after: Int) {
             let end = skipBlanks(back: location, in: source)
             guard tight || end < location, let number = Number(endingAt: end, in: source, numberWords: numberWords)
             else { return nil }
-            (start, text) = Self.signed(number, in: source, temperature: temperature)
+            (start, text) = Self.signed(number, in: source, temperature: temperature, after: after)
             isDigits = number.isDigits
+            self.number = number.digits
             // A range: "two to five", "two through five", "two or three", "between two and 5".
             let joinerEnd = skipBlanks(back: start, in: source)
             guard joinerEnd < start, let (joiner, joinerStart) = word(endingAt: joinerEnd, in: source),
@@ -211,7 +238,7 @@ public enum SpokenUnitFormatter {
             let firstEnd = skipBlanks(back: joinerStart, in: source)
             guard firstEnd < joinerStart,
                   let first = Number(endingAt: firstEnd, in: source, numberWords: numberWords) else { return }
-            let (firstStart, firstText) = Self.signed(first, in: source, temperature: temperature)
+            let (firstStart, firstText) = Self.signed(first, in: source, temperature: temperature, after: after)
             if joiner.lowercased() == "and" {
                 let before = skipBlanks(back: firstStart, in: source)
                 guard before < firstStart, let (word, _) = word(endingAt: before, in: source),
@@ -222,20 +249,25 @@ public enum SpokenUnitFormatter {
         }
 
         /// The number's start and digits, with the minus sign before a temperature: from a hyphen or minus sign, or
-        /// "minus" or "negative", that does not follow a number.
-        private static func signed(_ number: Number, in source: NSString, temperature: Bool) -> (Int, String) {
-            guard temperature else { return (number.start, number.digits) }
-            if number.start > 0, [0x2D, 0x2212].contains(source.character(at: number.start - 1)),
-               !(scalar(before: number.start - 1, in: source).map(continuesWord) ?? false) {
-                return (number.start - 1, "\u{2212}" + number.digits)
+        /// "minus" or "negative", that does not follow a number or the previous unit (`after`).
+        private static func signed(_ number: Number, in source: NSString, temperature: Bool,
+                                   after: Int) -> (Int, String) {
+            let unsigned = (number.start, number.digits)
+            guard temperature else { return unsigned }
+            let signStart: Int
+            if number.start > 0, [0x2D, 0x2212].contains(source.character(at: number.start - 1)) {
+                let beforeSign = scalar(before: number.start - 1, in: source)
+                guard !(beforeSign.map(continuesWord) ?? false) else { return unsigned }
+                signStart = number.start - 1
+            } else {
+                let signEnd = skipBlanks(back: number.start, in: source)
+                guard signEnd < number.start, let (sign, start) = word(endingAt: signEnd, in: source),
+                      ["minus", "negative"].contains(sign.lowercased()) else { return unsigned }
+                signStart = start
             }
-            let signEnd = skipBlanks(back: number.start, in: source)
-            guard signEnd < number.start, let (sign, signStart) = word(endingAt: signEnd, in: source),
-                  ["minus", "negative"].contains(sign.lowercased()) else { return (number.start, number.digits) }
             let before = skipBlanks(back: signStart, in: source)
-            if before < signStart, Number(endingAt: before, in: source, numberWords: true) != nil {
-                return (number.start, number.digits)
-            }
+            if after > 0, before == after { return unsigned }
+            if before < signStart, Number(endingAt: before, in: source, numberWords: true) != nil { return unsigned }
             return (signStart, "\u{2212}" + number.digits)
         }
     }
@@ -255,11 +287,21 @@ public enum SpokenUnitFormatter {
                 guard let expression = digitsExpression,
                       expression.firstMatch(in: candidate, range: NSRange(location: 0, length: end - start)) != nil
                 else { return nil }
-                if let before = scalar(before: start, in: source),
-                   before.properties.isAlphabetic || before.properties.numericType != nil
-                    || before.properties.generalCategory == .currencySymbol
-                    || "_'\u{2019}:".unicodeScalars.contains(before) {
-                    return nil
+                if let before = scalar(before: start, in: source) {
+                    if continuesWord(before) && before != "-" || before.properties.generalCategory == .currencySymbol
+                        || before == ":" {
+                        return nil
+                    }
+                    // After a hyphen, a range ("5-10") or a sign, but not an identifier or a date ("COVID-19",
+                    // "2026-05-10").
+                    if before == "-" {
+                        var digitsStart = start - 1
+                        while digitsStart > 0, (0x30...0x39).contains(source.character(at: digitsStart - 1)) {
+                            digitsStart -= 1
+                        }
+                        let joined = scalar(before: digitsStart, in: source)
+                        if let joined, joined == "-" || continuesWord(joined) { return nil }
+                    }
                 }
                 self.start = start
                 digits = candidate
@@ -280,10 +322,14 @@ public enum SpokenUnitFormatter {
             }
             guard numberWords else { return nil }
             var digits = SpokenNumberFormatter.digits(forNumberWords: run.flatMap(\.pieces))
-            // "two and five": the number is the five, and the two may begin a range.
-            if digits == nil, let and = run.lastIndex(where: { $0.pieces == ["and"] }) {
-                run = Array(run[(and + 1)...])
-                digits = SpokenNumberFormatter.digits(forNumberWords: run.flatMap(\.pieces))
+            // "two and a hundred and five": the number is the longest that follows an "and", and what comes before
+            // it may begin a range.
+            for and in run.indices where digits == nil && run[and].pieces == ["and"] {
+                let rest = Array(run[(and + 1)...])
+                if let value = SpokenNumberFormatter.digits(forNumberWords: rest.flatMap(\.pieces)) {
+                    run = rest
+                    digits = value
+                }
             }
             guard let digits, let first = run.first else { return nil }
             self.start = first.start
@@ -347,9 +393,12 @@ public enum SpokenUnitFormatter {
         return position
     }
 
-    /// A letter, digit, underscore, apostrophe or hyphen: part of a word, so a word or number cannot start after it.
+    /// A letter, digit, combining mark, underscore, apostrophe or hyphen: part of a word, so a word or number
+    /// cannot start after it.
     private static func continuesWord(_ scalar: Unicode.Scalar) -> Bool {
-        scalar.properties.isAlphabetic || scalar.properties.numericType != nil
+        let properties = scalar.properties
+        return properties.isAlphabetic || properties.numericType != nil
+            || [.nonspacingMark, .spacingMark, .enclosingMark].contains(properties.generalCategory)
             || "_'\u{2019}-".unicodeScalars.contains(scalar)
     }
 }

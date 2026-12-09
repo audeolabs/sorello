@@ -34,7 +34,10 @@ import TextRules
     /// Hours, minutes and seconds are everyday words too ("give me one minute"), so they are symbols only after
     /// digits, as the recognizer writes a timing ("2 hours").
     @Test func timeNeedsDigits() {
-        check([("Incubate for 2 hours", "Incubate for 2 h"), ("30 seconds", "30 s"), ("five milliseconds", "5 ms")])
+        check([
+            ("Incubate for 2 hours", "Incubate for 2 h"), ("30 seconds", "30 s"), ("five milliseconds", "5 ms"),
+            ("1 second", "1 s"), ("0.5 second", "0.5 s"),
+        ])
         unchanged(["Hold on one second", "Give me one minute", "Wait two seconds", "a few minutes later"])
     }
 
@@ -69,7 +72,8 @@ import TextRules
         let cases = [
             ("km", "km"), ("m", "m"), ("cm", "cm"), ("mm", "mm"), ("μm", "μm"), ("µm", "μm"), ("nm", "nm"),
             ("Å", "Å"), ("l", "l"), ("L", "l"), ("ml", "ml"), ("mL", "ml"), ("μl", "μl"), ("μL", "μl"),
-            ("µl", "μl"), ("µL", "μl"), ("ul", "μl"), ("uL", "μl"), ("nl", "nl"), ("nL", "nl"), ("kg", "kg"), ("g", "g"),
+            ("µl", "μl"), ("µL", "μl"), ("ul", "μl"), ("uL", "μl"), ("nl", "nl"), ("nL", "nl"), ("kg", "kg"),
+            ("g", "g"),
             ("mg", "mg"), ("μg", "μg"), ("µg", "μg"), ("ug", "μg"), ("mcg", "μg"), ("ng", "ng"), ("mol", "mol"),
             ("mmol", "mmol"), ("μmol", "μmol"), ("µmol", "μmol"), ("umol", "μmol"), ("nmol", "nmol"), ("M", "M"),
             ("mM", "mM"), ("μM", "μM"), ("µM", "μM"), ("uM", "μM"), ("nM", "nM"), ("°C", "°C"), ("ºC", "°C"),
@@ -140,8 +144,12 @@ import TextRules
             ("Add between 2 and 5 mL", "Add between 2 and 5 ml"), ("two or three grams", "2 or 3 g"),
             ("two to 5 mL", "2 to 5 ml"), ("two through five milliliters", "2 through 5 ml"),
         ])
-        // "and" joins a range only after "between".
-        check([("steps one and five grams", "steps one and 5 g")])
+        // "and" joins a range only after "between", and a number with "and" in it stays one number.
+        check([
+            ("steps one and five grams", "steps one and 5 g"),
+            ("between two and a hundred and five milliliters", "between 2 and 105 ml"),
+            ("Take five and a hundred and five milliliters", "Take five and 105 ml"),
+        ])
     }
 
     /// A temperature below zero takes the minus sign, said or written.
@@ -155,8 +163,12 @@ import TextRules
             ("minus two to five degrees Celsius", "−2 to 5 °C"),
             ("-20 to -5 °C", "−20 to −5 °C"), ("between -10 and 5 °C", "between −10 and 5 °C"),
         ])
-        // After a number, "minus" is arithmetic.
-        check([("100 minus 20 degrees Celsius", "100 minus 20 °C")])
+        // After a number or a temperature, "minus" is arithmetic; a written "K" is not a temperature's sign.
+        check([
+            ("100 minus 20 degrees Celsius", "100 minus 20 °C"), ("20 °C minus 5 °C", "20 °C minus 5 °C"),
+            ("37 degrees Celsius minus 2 degrees Celsius", "37 °C minus 2 °C"), ("a -50 K drop", "a -50 K drop"),
+            ("minus 50 K in revenue", "minus 50 K in revenue"), ("minus 50 kelvin", "−50 K"),
+        ])
         // Only a temperature: elsewhere "minus" is arithmetic.
         check([("10 milliliters minus two milliliters", "10 ml minus 2 ml")])
     }
@@ -199,7 +211,20 @@ import TextRules
             "5 degrees", "Store at minus 80 degrees", "5 degrees Cooler", "5 percent", "5mL", "4K", "I'm 5", "five", "",
             "a $5 meter", "a €5 liter", "a £20 kilogram bag", "at 3:05 meters", "and/or 5 per",
             "We took 2 L.A. trips", "two M&Ms", "the 2 M.D. reports", "𝑥5 meters", "٢5 meters",
+            "cafe\u{301}5 meters", "37degrees Celsius",
+            // An identifier or a date is not a number, nor a word number before a written symbol.
+            "COVID-19 L", "UTF-8 L", "ISO-8601 sec", "v2-5 meters", "p-5°C", "2026-05-10 L",
+            "He makes a hundred K a year", "spelled with two s", "set two min values", "two min/max",
+            // "second" after a number other than one is the ordinal.
+            "2024 second quarter", "2025 second half", "a 30 second delay",
+            // A slash chain that runs on past the units is left as written.
+            "10 mg/kg/day",
         ])
+    }
+
+    /// Text already in the journal's style is left as it is.
+    @Test func journalStyleIsKept() {
+        unchanged(["1 mg ml⁻¹", "25 μg ml⁻¹", "−80 °C", "5 ml", "9.8 m s⁻²", "between 2 and 5 ml"])
     }
 
     @Test func oneSpaceBeforeTheUnitAndWhatFollowsIsKept() {
