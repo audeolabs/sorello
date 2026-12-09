@@ -132,8 +132,8 @@ public final class ScreenNoteRecording: NSObject, SCStreamDelegate, SCRecordingO
         case recording(stream: SCStream?, startedAt: TimeInterval)
         /// The movie finished or failed by itself, before `finish()` or `cancel()`; the stream is still to be stopped.
         case ended(stream: SCStream?, startedAt: TimeInterval?, completed: Bool)
-        /// `finish()` stopped the stream and waits for the movie.
-        case finishing(startedAt: TimeInterval?, waiters: [Waiter])
+        /// `finish()` is stopping the stream and waits for the movie. The stream is kept so a cancel stops it too.
+        case finishing(stream: SCStream?, startedAt: TimeInterval?, waiters: [Waiter])
         /// `finish()` has its answer: whether the movie is complete.
         case finished(startedAt: TimeInterval?, completed: Bool)
         /// `cancel()` stopped the stream. Nothing that happens afterwards counts.
@@ -143,7 +143,7 @@ public final class ScreenNoteRecording: NSObject, SCStreamDelegate, SCRecordingO
             switch self {
             case .starting: nil
             case .recording(_, let startedAt): startedAt
-            case .ended(_, let startedAt, _), .finishing(let startedAt, _), .finished(let startedAt, _),
+            case .ended(_, let startedAt, _), .finishing(_, let startedAt, _), .finished(let startedAt, _),
                  .cancelled(let startedAt): startedAt
             }
         }
@@ -220,8 +220,8 @@ public final class ScreenNoteRecording: NSObject, SCStreamDelegate, SCRecordingO
         handler?()
     }
 
-    /// Whether the file starts within `timeout`. False at once if the recording has stopped, or when the calling task
-    /// is cancelled.
+    /// Whether the file starts within `timeout`. Answered at once once the recording has stopped: true if the file had
+    /// started, false if it had not or the recording was cancelled. False when the calling task is cancelled.
     func waitUntilStarted(timeout: TimeInterval) async -> Bool {
         let key = state.withLock { state in
             defer { state.nextWaiter += 1 }
@@ -249,7 +249,7 @@ public final class ScreenNoteRecording: NSObject, SCStreamDelegate, SCRecordingO
                 } else {
                     // The time runs from here, once the waiter is registered, so it cannot run out before it.
                     timer = Task { [weak self] in
-                        try? await Task.sleep(for: .seconds(timeout))
+                        do { try await Task.sleep(for: .seconds(timeout)) } catch { return }
                         self?.settleStartWaiter(key)
                     }
                 }
@@ -277,10 +277,10 @@ public final class ScreenNoteRecording: NSObject, SCStreamDelegate, SCRecordingO
         let (stream, starting) = state.withLock { state -> (SCStream?, [Waiter]) in
             switch state.phase {
             case .starting(let stream, let waiters):
-                state.phase = .finishing(startedAt: nil, waiters: [])
+                state.phase = .finishing(stream: stream, startedAt: nil, waiters: [])
                 return (stream, Array(waiters.values))
             case .recording(let stream, let startedAt):
-                state.phase = .finishing(startedAt: startedAt, waiters: [])
+                state.phase = .finishing(stream: stream, startedAt: startedAt, waiters: [])
                 return (stream, [])
             case .ended(let stream, let startedAt, let completed):
                 state.phase = .finished(startedAt: startedAt, completed: completed)
@@ -299,19 +299,20 @@ public final class ScreenNoteRecording: NSObject, SCStreamDelegate, SCRecordingO
         }
         // The phase keeps the answer, so a timer that fires before the waiter is registered is not lost.
         let timer = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(Self.finishTimeout))
+            do { try await Task.sleep(for: .seconds(Self.finishTimeout)) } catch { return }
             self?.ended(successfully: false)
         }
         defer { timer.cancel() }
         let completed = await withCheckedContinuation { (continuation: Waiter) in
             let done = state.withLock { state -> Bool? in
                 switch state.phase {
-                case .finishing(let startedAt, let waiters):
-                    state.phase = .finishing(startedAt: startedAt, waiters: waiters + [continuation])
+                case .finishing(let stream, let startedAt, let waiters):
+                    state.phase = .finishing(stream: stream, startedAt: startedAt, waiters: waiters + [continuation])
                     return nil
                 case .finished(_, let completed): return completed
-                // `finish()` has moved the phase past these, so only a cancel can have come in between.
-                case .starting, .recording, .ended, .cancelled: return false
+                case .cancelled: return false
+                // Unreachable: `finish()` moved the phase past these, and nothing moves it back.
+                case .starting, .recording, .ended: return false
                 }
             }
             if let done { continuation.resume(returning: done) }
@@ -319,7 +320,8 @@ public final class ScreenNoteRecording: NSObject, SCStreamDelegate, SCRecordingO
         guard completed else { throw .failed }
     }
 
-    /// Stops the stream; whatever was written is the caller's to delete. Every wait on the recording ends, failing.
+    /// Stops the stream and returns once it has stopped; whatever was written is the caller's to delete. It is final:
+    /// every wait on the recording ends, failing, and so does any `finish()` after it.
     public func cancel() async {
         let (stream, waiting) = state.withLock { state -> (SCStream?, [Waiter]) in
             switch state.phase {
@@ -332,10 +334,13 @@ public final class ScreenNoteRecording: NSObject, SCStreamDelegate, SCRecordingO
             case .ended(let stream, let startedAt, _):
                 state.phase = .cancelled(startedAt: startedAt)
                 return (stream, [])
-            case .finishing(let startedAt, let waiters):
+            case .finishing(let stream, let startedAt, let waiters):
                 state.phase = .cancelled(startedAt: startedAt)
-                return (nil, waiters)
-            case .finished, .cancelled:
+                return (stream, waiters)
+            case .finished(let startedAt, _):
+                state.phase = .cancelled(startedAt: startedAt)
+                return (nil, [])
+            case .cancelled:
                 return (nil, [])
             }
         }
@@ -380,7 +385,7 @@ public final class ScreenNoteRecording: NSObject, SCStreamDelegate, SCRecordingO
             case .recording(let stream, let startedAt):
                 state.phase = .ended(stream: stream, startedAt: startedAt, completed: successfully)
                 return ([], successfully)
-            case .finishing(let startedAt, let waiters):
+            case .finishing(_, let startedAt, let waiters):
                 state.phase = .finished(startedAt: startedAt, completed: successfully)
                 return (waiters, successfully)
             case .ended, .finished, .cancelled:

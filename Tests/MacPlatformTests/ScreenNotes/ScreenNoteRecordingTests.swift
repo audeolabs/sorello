@@ -176,18 +176,30 @@ struct ScreenNoteRecordingTests {
             let recording = recording()
             let told = Mutex(0)
             recording.onInterrupted { told.withLock { $0 += 1 } }
-            recording.recordingOutputDidStartRecording(output(for: recording))
             if stop {
+                // A wait for the file to start ends only when finish() has taken effect, so the failure comes after it.
+                let wait = Task { await recording.waitUntilStarted(timeout: Self.never) }
                 let finish = Task { await finished(recording) }
-                try await Task.sleep(for: .milliseconds(50))
+                #expect(await settled(within: Self.promptly) { await wait.value } == false)
                 recording.recordingOutput(output(for: recording), didFailWithError: Failed())
                 #expect(await settled(within: Self.promptly) { await finish.value } == false)
             } else {
+                recording.recordingOutputDidStartRecording(output(for: recording))
                 await recording.cancel()
                 recording.recordingOutput(output(for: recording), didFailWithError: Failed())
             }
             #expect(told.withLock { $0 } == 0)
         }
+    }
+
+    @Test("cancel() after finish() has answered is final")
+    func cancelAfterFinish() async throws {
+        let recording = recording()
+        recording.recordingOutputDidStartRecording(output(for: recording))
+        recording.recordingOutputDidFinishRecording(output(for: recording))
+        #expect(await settled(within: Self.promptly) { await finished(recording) } == true)
+        await recording.cancel()
+        #expect(await settled(within: Self.promptly) { await finished(recording) } == false)
     }
 }
 
@@ -206,13 +218,14 @@ private func finished(_ recording: ScreenNoteRecording) async -> Bool {
 private func settled<Value: Sendable>(within seconds: TimeInterval,
                                       _ operation: @escaping @Sendable () async -> Value) async -> Value? {
     let first = First<Value?>()
+    let timeout = Task {
+        do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+        first.resume(returning: nil)
+    }
+    defer { timeout.cancel() }
     return await withCheckedContinuation { continuation in
         first.set(continuation)
         Task { first.resume(returning: await operation()) }
-        Task {
-            try? await Task.sleep(for: .seconds(seconds))
-            first.resume(returning: nil)
-        }
     }
 }
 
