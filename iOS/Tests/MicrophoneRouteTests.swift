@@ -7,6 +7,7 @@ enum MicrophoneRouteTests {
             ("onByDefault", testOnByDefault),
             ("builtInChoiceNeverEnablesHandsFree", testBuiltInChoiceNeverEnablesHandsFree),
             ("systemChoiceKeepsHandsFree", testSystemChoiceKeepsHandsFree),
+            ("refusedHighQualityRecordingFallsBackOnce", isolated(testRefusedHighQualityRecordingFallsBackOnce)),
             ("builtInMicrophoneIsPreferredOverHeadsets", testBuiltInMicrophoneIsPreferredOverHeadsets),
             ("systemChoiceClearsThePreference", testSystemChoiceClearsThePreference),
             ("reassertOnlyWhenMovedOffTheBuiltInMicrophone", isolated(testReassertOnlyWhenMovedOffTheBuiltInMicrophone)),
@@ -70,9 +71,37 @@ enum MicrophoneRouteTests {
                                 [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP])
     }
 
+    /// The system chooses: supported headphones record full-bandwidth audio, others fall back to hands-free.
     private static func testSystemChoiceKeepsHandsFree() {
         TestSupport.expectEqual(MicrophoneRoute.categoryOptions(useBuiltInMicrophone: false),
-                                [.mixWithOthers, .defaultToSpeaker, .allowBluetoothHFP])
+                                [.mixWithOthers, .defaultToSpeaker, .allowBluetoothHFP, .bluetoothHighQualityRecording])
+    }
+
+    /// iOS refusing the category with high-quality recording never stops dictation: the category is set once
+    /// more without it. A refusal of that too fails, and the built-in choice, which never asks for it, is not retried.
+    @MainActor
+    private static func testRefusedHighQualityRecordingFallsBackOnce() {
+        let off = MicrophoneRoute.categoryOptions(useBuiltInMicrophone: false)
+        let session = FakeRouteSession(available: [.builtInMic, .bluetooth])
+        session.refused = [.bluetoothHighQualityRecording]
+        let router = MicrophoneRouter(desired: false)
+        do { try router.configureCategory(session) } catch { TestSupport.expect(false, "fallback threw: \(error)") }
+        TestSupport.expectEqual(session.attempts, [off, off.subtracting([.bluetoothHighQualityRecording])])
+        TestSupport.expectEqual(session.categories, [off.subtracting([.bluetoothHighQualityRecording])])
+        TestSupport.expectEqual(router.applied, false)
+
+        let failing = FakeRouteSession(available: [.builtInMic])
+        failing.failCategory = true
+        let failed = MicrophoneRouter(desired: false)
+        TestSupport.expect((try? failed.configureCategory(failing)) == nil, "a second refusal was swallowed")
+        TestSupport.expectEqual(failing.attempts, [off, off.subtracting([.bluetoothHighQualityRecording])])
+        TestSupport.expectEqual(failed.applied, nil)
+
+        let builtIn = MicrophoneRouter(desired: true)
+        let refusing = FakeRouteSession(available: [.builtInMic])
+        refusing.failCategory = true
+        TestSupport.expect((try? builtIn.configureCategory(refusing)) == nil, "a refused built-in category was swallowed")
+        TestSupport.expectEqual(refusing.attempts, [MicrophoneRoute.categoryOptions(useBuiltInMicrophone: true)])
     }
 
     private static func testBuiltInMicrophoneIsPreferredOverHeadsets() {
@@ -386,6 +415,11 @@ final class FakeRouteSession: AudioRouteSession {
     var currentInput: InputPortKind?
     var answer = Answer.immediately
     var failCategory = false
+    /// Options iOS refuses: a category naming any of them throws.
+    var refused: Set<MicrophoneRoute.CategoryOption> = []
+    /// Every category request, including refused ones.
+    private(set) var attempts: [Set<MicrophoneRoute.CategoryOption>] = []
+    /// The categories set.
     private(set) var categories: [Set<MicrophoneRoute.CategoryOption>] = []
     /// Every request, including failed ones.
     private(set) var preferences: [InputPortKind?] = []
@@ -402,7 +436,8 @@ final class FakeRouteSession: AudioRouteSession {
     }
 
     func setCategoryOptions(_ options: Set<MicrophoneRoute.CategoryOption>) throws {
-        guard !failCategory else { throw CocoaError(.featureUnsupported) }
+        attempts.append(options)
+        guard !failCategory, options.isDisjoint(with: refused) else { throw CocoaError(.featureUnsupported) }
         categories.append(options)
     }
 

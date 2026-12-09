@@ -19,11 +19,12 @@ enum InputPortKind: String, CaseIterable, Sendable {
 /// "Use iPhone microphone" (ARCHITECTURE.md, "Capture", Microphone choice). With it on, the session never
 /// enables the Bluetooth hands-free profile, so headphones stay in high-quality A2DP playback without its
 /// added latency, and the built-in microphone is preferred over any headset or USB microphone. With it
-/// off, the system chooses the input, Bluetooth hands-free included. Pure.
+/// off, the system chooses the input: Bluetooth high-quality recording where the headphones support it,
+/// the hands-free profile otherwise. Pure.
 enum MicrophoneRoute {
     /// `AVAudioSession.CategoryOptions` of the `.playAndRecord` session, mirrored.
     enum CategoryOption: String, CaseIterable, Sendable {
-        case mixWithOthers, defaultToSpeaker, allowBluetoothA2DP, allowBluetoothHFP
+        case mixWithOthers, defaultToSpeaker, allowBluetoothA2DP, allowBluetoothHFP, bluetoothHighQualityRecording
     }
 
     static let defaultUseBuiltInMicrophone = true
@@ -32,7 +33,7 @@ enum MicrophoneRoute {
         // `.defaultToSpeaker` keeps other apps' audio on the speaker instead of the earpiece either way.
         useBuiltInMicrophone
             ? [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
-            : [.mixWithOthers, .defaultToSpeaker, .allowBluetoothHFP]
+            : [.mixWithOthers, .defaultToSpeaker, .allowBluetoothHFP, .bluetoothHighQualityRecording]
     }
 
     /// The input to prefer, or nil to clear any preference and let the system choose. Without a
@@ -177,9 +178,15 @@ final class MicrophoneRouter {
     }
 
     /// Session start or foreground reconfiguration: the desired choice becomes the applied one, category
-    /// options first. Call `applyInput` once the session is active.
+    /// options first. Call `applyInput` once the session is active. A category refused with Bluetooth
+    /// high-quality recording is set once more without it, so that option alone never stops dictation.
     func configureCategory(_ session: AudioRouteSession) throws {
-        try session.setCategoryOptions(MicrophoneRoute.categoryOptions(useBuiltInMicrophone: desired))
+        let options = MicrophoneRoute.categoryOptions(useBuiltInMicrophone: desired)
+        do {
+            try session.setCategoryOptions(options)
+        } catch where options.contains(.bluetoothHighQualityRecording) {
+            try session.setCategoryOptions(options.subtracting([.bluetoothHighQualityRecording]))
+        }
         applied = desired
     }
 
