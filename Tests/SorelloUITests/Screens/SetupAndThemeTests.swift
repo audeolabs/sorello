@@ -86,6 +86,30 @@ struct SetupFlowTests {
             #expect((primary == .finish) == (step == .test))
         }
     }
+
+    /// The step showing is always one of setup's steps: a step it lacks joins them in its place, and steps that lack
+    /// the one showing move it to their first.
+    @MainActor @Test func theStepShowingIsAlwaysOneOfTheSteps() {
+        let setup = SetupModel.sample(step: .microphone)
+        setup.step = .model
+        #expect(setup.steps == SetupStep.allCases)
+        #expect(setup.step.previous(in: setup.steps) == .welcome)
+        #expect(setup.step.next(in: setup.steps) == .microphone)
+        #expect(setup.step.spokenPosition(in: setup.steps) == "Step 2 of 6")
+
+        setup.steps = SetupStep.steps(includingModel: false)
+        #expect(setup.step == .welcome)
+        setup.step = .shortcut
+        setup.steps = [.welcome, .shortcut, .test]
+        #expect(setup.step == .shortcut, "A step still among them stays")
+        setup.steps = []
+        #expect(setup.steps == [setup.step])
+
+        let opened = SetupModel(appName: "Sorello", step: .model, steps: SetupStep.steps(includingModel: false),
+                                microphone: .granted, accessibility: .granted, model: .ready,
+                                holdToTalk: ShortcutRecorderState(keys: .function))
+        #expect(opened.steps == SetupStep.allCases)
+    }
 }
 
 /// Text meets 4.5:1 on every surface it is drawn on, and the accents 3:1 (ARCHITECTURE.md, section 8).

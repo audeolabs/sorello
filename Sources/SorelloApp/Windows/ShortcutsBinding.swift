@@ -141,6 +141,13 @@ extension WindowModels {
         return SetupStep.steps(includingModel: !here)
     }
 
+    /// Readies setup to be shown. The steps are fixed as setup opens: once the model's step is there, it stays for
+    /// that setup.
+    func prepareSetup(alreadyOpen: Bool) {
+        if !alreadyOpen { setup.steps = setupSteps }
+        setup.step = setupStartStep
+    }
+
     /// The model is not on the Mac, and a download could get it: none has started, or the last one stopped.
     private var modelCanBeDownloaded: Bool {
         switch app.live.modelDownload ?? app.download?.current {

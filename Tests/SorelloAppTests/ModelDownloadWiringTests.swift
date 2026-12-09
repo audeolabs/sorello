@@ -51,6 +51,49 @@ import Testing
         #expect(harness.windows.setupStartStep == .welcome)
     }
 
+    /// Setup that opened with the model on the Mac has no step for it. Brought forward while still open after the
+    /// model has gone, it shows the model's step, which joins its steps in their place, so Back, Continue and the
+    /// progress find it.
+    @Test func setupBroughtForwardAtTheModelsStepGainsIt() async throws {
+        let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
+        let download = FakeDownload(.installed)
+        let harness = Harness(directory: directory.url, defaults: suite.defaults, download: download)
+        harness.app.settings.setupCompleted = true
+        harness.app.start()
+        #expect(await eventually { harness.windows.status.model == .ready })
+        let setup = harness.windows.setup
+        harness.windows.prepareSetup(alreadyOpen: false)
+        #expect(setup.steps == SetupStep.steps(includingModel: false))
+
+        download.publish(.absent)
+        #expect(await eventually { harness.windows.setupStartStep == .model })
+        harness.windows.prepareSetup(alreadyOpen: true)
+        #expect(setup.step == .model)
+        #expect(setup.steps == SetupStep.allCases)
+        #expect(setup.step.previous(in: setup.steps) == .welcome)
+        #expect(setup.step.next(in: setup.steps) == .microphone)
+        #expect(setup.step.spokenPosition(in: setup.steps) == "Step 2 of 6")
+    }
+
+    /// Setup that opened without the model keeps the model's step when it is brought forward after the model arrived.
+    @Test func setupBroughtForwardKeepsTheModelsStep() async throws {
+        let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
+        let download = FakeDownload(.absent)
+        let harness = Harness(directory: directory.url, defaults: suite.defaults, download: download,
+                              readiness: .failed(.modelMissing))
+        harness.app.settings.setupCompleted = true
+        harness.app.start()
+        let setup = harness.windows.setup
+        harness.windows.prepareSetup(alreadyOpen: false)
+        #expect(setup.steps == SetupStep.allCases)
+
+        download.publish(.installed)
+        #expect(await eventually { harness.windows.setupStartStep == .welcome })
+        harness.windows.prepareSetup(alreadyOpen: true)
+        #expect(setup.step == .welcome)
+        #expect(setup.steps == SetupStep.allCases)
+    }
+
     /// No build for this Mac: setup still has the step, which says so, but it is not opened for it.
     @Test func noBuildForThisMacIsSaidButNotOffered() async throws {
         let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()

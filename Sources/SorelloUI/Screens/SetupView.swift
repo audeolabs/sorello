@@ -40,11 +40,17 @@ public struct SetupActions {
 public final class SetupModel {
     /// The app's name as installed.
     public var appName: String
-    /// The step showing. The view moves it; the app layer may set it.
-    public var step: SetupStep
+    /// The step showing, which is always one of `steps`. The view moves it; the app layer may set it, and a step
+    /// setup does not have yet joins `steps` in its place.
+    public var step: SetupStep {
+        didSet { if !steps.contains(step) { steps = Self.steps(steps, with: step) } }
+    }
     /// The steps this setup has, in order: the model's is among them only when the model was not on the Mac as
-    /// setup opened. The app layer sets it when setup opens, and it stays for that setup.
-    public var steps: [SetupStep]
+    /// setup opened, or setup was brought forward at it. The app layer sets it when setup opens, and it stays for
+    /// that setup. Steps that lack the one showing move `step` to their first; none at all keep just that step.
+    public var steps: [SetupStep] {
+        didSet { if !steps.contains(step) { step = steps.first ?? step } }
+    }
     /// Microphone access, kept current by the app layer.
     public var microphone: MicrophoneStatus
     /// Accessibility access, kept current by the app layer.
@@ -67,7 +73,7 @@ public final class SetupModel {
                 holdToTalk: ShortcutRecorderState, testText: String = "", actions: SetupActions = SetupActions()) {
         self.appName = appName
         self.step = step
-        self.steps = steps
+        self.steps = Self.steps(steps, with: step)
         self.modelSize = modelSize
         self.microphone = microphone
         self.accessibility = accessibility
@@ -75,6 +81,11 @@ public final class SetupModel {
         self.holdToTalk = holdToTalk
         self.testText = testText
         self.actions = actions
+    }
+
+    /// `steps` with `step` among them, in setup's order.
+    private static func steps(_ steps: [SetupStep], with step: SetupStep) -> [SetupStep] {
+        steps.contains(step) ? steps : SetupStep.allCases.filter { steps.contains($0) || $0 == step }
     }
 }
 
