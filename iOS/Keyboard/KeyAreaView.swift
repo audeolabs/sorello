@@ -167,9 +167,9 @@ final class KeyAreaView: UIView {
     /// The open alternates row (`KeyTouchModel.alternatesTouch`) and the timers that open one.
     private let alternatesView = KeyAlternatesView()
     private var alternatesTimers: [KeyTouchModel.TouchID: Timer] = [:]
-    /// The emoji press under way, like a held key's: the field it touched down in (or, touched down before any
-    /// identity, the first one identified after), and whether it was dropped (the menu, hiding, another field).
-    private var emojiPress: (emoji: String, field: UUID?, cancelled: Bool)?
+    /// The emoji press under way, like a held key's (`EmojiPressTracker`): the field it is bound to, and whether it was
+    /// dropped (the menu, hiding, another field) or typed by rollover.
+    private var emojiPress = EmojiPressTracker()
     /// The emoji recents (ARCHITECTURE.md, "Emoji panel"), which the panel shows and emoji search ranks by.
     let emojiRecents = EmojiRecentsStore()
     /// The emoji panel, created only when the user actually switches to the emoji layer.
@@ -179,8 +179,11 @@ final class KeyAreaView: UIView {
         if let emojiPanel { return emojiPanel }
         let panel = EmojiPanelView(recents: emojiRecents)
         panel.bold = traitCollection.legibilityWeight == .bold
-        panel.onEmojiPressBegan = { [weak self] emoji in self?.emojiPressBegan(emoji) }
-        panel.onEmojiPressCancelled = { [weak self] in self?.emojiPress = nil }
+        panel.onEmojiPressBegan = { [weak self] emoji in
+            guard let self else { return nil }
+            return self.emojiPress.began(emoji, field: self.currentField())
+        }
+        panel.onEmojiPressEnded = { [weak self] press in self?.emojiPress.ended(press) }
         panel.onEmoji = { [weak self] emoji in self?.typeEmoji(emoji) }
         panel.isHidden = true
         insertSubview(panel, belowSubview: trail)
@@ -511,7 +514,7 @@ final class KeyAreaView: UIView {
 
     /// Ends every touch, for example when the keyboard disappears mid-gesture.
     func cancelAllTouches() {
-        emojiPress?.cancelled = true
+        emojiPress.cancel()
         for timer in alternatesTimers.values { timer.invalidate() }
         alternatesTimers.removeAll()
         perform(model.cancelAll(), timestamp: CACurrentMediaTime())
@@ -523,9 +526,7 @@ final class KeyAreaView: UIView {
     /// bound to a different identified field end without typing (held characters and a swipe included),
     /// the rest go on.
     func fieldChanged(to field: UUID?) {
-        if let field, let press = emojiPress {
-            if press.field == nil { emojiPress?.field = field } else if press.field != field { emojiPress?.cancelled = true }
-        }
+        emojiPress.fieldChanged(to: field)
         perform(model.fieldChanged(to: field), timestamp: CACurrentMediaTime())
         refreshPressed()
     }
@@ -641,26 +642,19 @@ final class KeyAreaView: UIView {
         }
     }
 
-    private func emojiPressBegan(_ emoji: String) {
-        emojiPress = (emoji, currentField(), false)
-    }
-
     /// An emoji tapped in the panel types like a key, in the field its press is bound to (the editor refuses it in
     /// another identified one), unless the press was dropped; settlement ends first, with the click and haptic.
     /// A selection with no press (VoiceOver activates without a touch) types in the field served now.
     private func typeEmoji(_ emoji: String) {
-        guard let press = emojiPress else { return commitEmoji(emoji, field: currentField()) }
-        emojiPress = nil
-        guard !press.cancelled, press.emoji == emoji else { return }
-        commitEmoji(press.emoji, field: press.field)
+        guard let typing = emojiPress.selected(emoji, currentField: currentField()) else { return }
+        commitEmoji(typing.emoji, field: typing.field)
     }
 
     /// Rollover: a key touched down while an emoji is held types the emoji first, as a held character would; its
     /// release then types nothing more.
     private func commitHeldEmoji() {
-        guard let press = emojiPress, !press.cancelled else { return }
-        emojiPress?.cancelled = true
-        commitEmoji(press.emoji, field: press.field)
+        guard let typing = emojiPress.rollover() else { return }
+        commitEmoji(typing.emoji, field: typing.field)
     }
 
     private func commitEmoji(_ emoji: String, field: UUID?) {
