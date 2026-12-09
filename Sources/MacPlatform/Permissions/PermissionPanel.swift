@@ -459,8 +459,12 @@ extension PermissionPanel {
         private var pollTimer: Timer?
         private var dropRace: DropRace?
         private var isFading = false
-        private var finished = false
+        private var lifecycle = Lifecycle()
+        /// Steps waiting on a delay, one of each kind at most. Ending the card cancels them all.
+        private var delays: [Delay: Task<Void, Never>] = [:]
         private let startedAt = Date()
+
+        private enum Delay { case settingsSample, handOff, reshow, grantedHold }
 
         /// `source` is the Grant Access button's frame on screen (AppKit coordinates), or nil to fade the card in
         /// where it docks. `appURL` is the bundle the row drags, the one that holds the grant; `appName` is read
@@ -477,8 +481,10 @@ extension PermissionPanel {
             self.icon = icon
         }
 
-        /// Opens System Settings and shows the card. With access already granted it finishes at once.
+        /// Opens System Settings and shows the card. With access already granted it finishes at once. Only the
+        /// first call does anything, and none does after a cancel.
         public func start() {
+            guard lifecycle.take(.start) else { return }
             if isGranted { return finish(granted: true, animated: false) }
             permission.openSettings()
             waitForSettings(deadline: Date().addingTimeInterval(6), firstSeen: nil, last: nil)
@@ -494,24 +500,25 @@ extension PermissionPanel {
         /// Waits for the Settings window to stop moving: two equal samples
         /// 100 ms apart, or 1.2 s after it first appeared (a cold launch).
         private func waitForSettings(deadline: Date, firstSeen: Date?, last: CGRect?) {
-            guard !finished else { return }
+            guard lifecycle.phase == .opening else { return }
             let now = Date()
             if let window = SettingsWindow.main() {
                 if let last, window.frame.integral == last.integral { return dock(window.id, window.frame) }
                 if let firstSeen, now.timeIntervalSince(firstSeen) >= 1.2 { return dock(window.id, window.frame) }
-                after(0.1) { [weak self] in
-                    self?.waitForSettings(deadline: deadline, firstSeen: firstSeen ?? now, last: window.frame)
+                after(0.1, .settingsSample) {
+                    $0.waitForSettings(deadline: deadline, firstSeen: firstSeen ?? now, last: window.frame)
                 }
                 return
             }
             // Settings is open on the pane even if no card appears.
             if now > deadline { return finish(granted: false, animated: false) }
-            after(0.1) { [weak self] in
-                self?.waitForSettings(deadline: deadline, firstSeen: nil, last: nil)
+            after(0.1, .settingsSample) {
+                $0.waitForSettings(deadline: deadline, firstSeen: nil, last: nil)
             }
         }
 
         private func dock(_ id: CGWindowID, _ frame: CGRect) {
+            guard lifecycle.take(.settle) else { return }
             settingsID = id
             settingsFrame = frame
             layout = Layout(settingsWidth: frame.width)
@@ -563,7 +570,7 @@ extension PermissionPanel {
         }
 
         private func fadeIn() {
-            guard let panel else { return }
+            guard let panel, lifecycle.take(.land) else { return }
             panel.alphaValue = 0
             panel.orderFrontRegardless()
             NSAnimationContext.runAnimationGroup { context in
@@ -580,19 +587,17 @@ extension PermissionPanel {
             let flight = Flight(source: source, target: target, spring: flightSpring, surface: surface, model: model, reverse: false)
             self.flight = flight
             flight.start { [weak self] in
-                guard let self, let panel = self.panel else { return }
+                guard let self, let panel = self.panel, self.lifecycle.take(.land) else { return }
                 panel.orderFrontRegardless()
                 // The overlay's card sits exactly over the panel's; drop it once the panel has drawn.
-                after(0.05) { [weak self] in
-                    flight.close()
-                    self?.flight = nil
-                }
+                self.after(0.05, .handOff) { $0.closeFlight() }
                 self.docked()
             }
         }
 
+        /// Flies the docked card back to the button. A card not yet on screen has nothing to fly back.
         private func flyBack(then done: @escaping @MainActor () -> Void) {
-            guard let panel, let surface = panelSurface else { return done() }
+            guard let panel, panel.isVisible, let surface = panelSurface else { return done() }
             let card = NSRect(origin: NSPoint(x: panel.frame.minX + Self.margin, y: panel.frame.minY + Self.margin), size: surface.frame.size)
             guard !reduceMotion, let source else { return fadeOut(then: done) }
             let model = CardModel()
@@ -648,7 +653,7 @@ extension PermissionPanel {
         /// The card follows Settings 1:1 (the user is moving it) and steps
         /// aside while another app is in front.
         private func track() {
-            guard !finished, let panel else { return }
+            guard lifecycle.phase == .docked, let panel else { return }
             var frame = settingsID.flatMap(SettingsWindow.frame(of:))
             if frame == nil, let window = SettingsWindow.main() {
                 settingsID = window.id
@@ -686,18 +691,18 @@ extension PermissionPanel {
         // MARK: Grant
 
         private func poll() {
-            guard !finished else { return }
+            guard lifecycle.phase == .docked else { return }
             if isGranted { return finish(granted: true, animated: true) }
             guard var race = dropRace else { return }
             let ended = race.observe(settingsWindowCount: SettingsWindow.count(), at: Date())
             dropRace = ended ? nil : race
             if ended {
                 // Give Settings a moment to record the grant before showing the card again.
-                after(0.2) { [weak self] in
-                    guard let self, !self.finished, self.dropRace == nil else { return }
-                    if self.isGranted { return self.finish(granted: true, animated: true) }
-                    self.panelModel.phase = .instruction
-                    self.setPanelAlpha(1)
+                after(0.2, .reshow) {
+                    guard $0.lifecycle.phase == .docked, $0.dropRace == nil else { return }
+                    if $0.isGranted { return $0.finish(granted: true, animated: true) }
+                    $0.panelModel.phase = .instruction
+                    $0.setPanelAlpha(1)
                 }
             }
         }
@@ -705,7 +710,7 @@ extension PermissionPanel {
         /// A drop is a hint, never the answer: step out of the way of whatever
         /// Settings shows, and come back if the grant isn't there.
         private func dragEnded(_ operation: NSDragOperation) {
-            guard !finished, !operation.isEmpty else { return }
+            guard lifecycle.phase == .docked, !operation.isEmpty else { return }
             dropRace = DropRace(droppedAt: Date(), settingsWindowCount: SettingsWindow.count())
             panelModel.phase = .waiting
             setPanelAlpha(0)
@@ -715,28 +720,36 @@ extension PermissionPanel {
         // MARK: Ending
 
         private func cancel(flyBack back: Bool) {
-            guard !finished else { return }
-            finished = true
-            stopTimers()
+            guard leave() else { return }
             let done: @MainActor () -> Void = { [weak self] in self?.close(granted: false) }
             if back { flyBack(then: done) } else { fadeOut(then: done) }
         }
 
         private func finish(granted: Bool, animated: Bool) {
-            guard !finished else { return }
-            finished = true
-            stopTimers()
+            guard leave() else { return }
             guard animated, panel != nil else { return close(granted: granted) }
             panelModel.phase = .granted
             setPanelAlpha(1)
-            after(0.9) { [weak self] in
-                self?.fadeOut { self?.close(granted: granted) }
+            after(0.9, .grantedHold) { controller in
+                controller.fadeOut { [weak controller] in controller?.close(granted: granted) }
             }
         }
 
+        /// Ends the card once, from whatever it was doing: nothing started before this, a flight in the air
+        /// included, goes on afterwards. False if it had already ended.
+        private func leave() -> Bool {
+            guard lifecycle.take(.leave) else { return false }
+            stopTimers()
+            cancelDelays()
+            dropRace = nil
+            closeFlight()
+            return true
+        }
+
         private func close(granted: Bool) {
-            flight?.close()
-            flight = nil
+            guard lifecycle.take(.close) else { return }
+            cancelDelays()
+            closeFlight()
             panel?.orderOut(nil)
             panel = nil
             panelSurface = nil
@@ -750,6 +763,27 @@ extension PermissionPanel {
             trackTimer = nil
             pollTimer?.invalidate()
             pollTimer = nil
+        }
+
+        private func closeFlight() {
+            flight?.close()
+            flight = nil
+        }
+
+        /// Runs `body` after `seconds`, unless the card ends first or another delay of the same kind replaces it.
+        private func after(_ seconds: Double, _ delay: Delay, _ body: @escaping @MainActor (Controller) -> Void) {
+            delays[delay]?.cancel()
+            delays[delay] = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(seconds))
+                guard !Task.isCancelled, let self else { return }
+                self.delays[delay] = nil
+                body(self)
+            }
+        }
+
+        private func cancelDelays() {
+            for task in delays.values { task.cancel() }
+            delays = [:]
         }
     }
 }
@@ -874,16 +908,5 @@ extension PermissionPanel {
             let t = min(max((x - a) / (b - a), 0), 1)
             return t * t * (3 - 2 * t)
         }
-    }
-}
-
-// MARK: - Timing
-
-/// Runs `body` on the main actor after `seconds`.
-@MainActor
-private func after(_ seconds: Double, _ body: @escaping @MainActor () -> Void) {
-    Task { @MainActor in
-        try? await Task.sleep(for: .seconds(seconds))
-        body()
     }
 }
