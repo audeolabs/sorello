@@ -8,6 +8,7 @@ enum HostSessionNoteTests {
         [
             ("inAppStartPreparesThenRecords", isolated(testInAppStartPreparesThenRecords)),
             ("noteControlAnswersOnceTheBackgroundStartReports", isolated(testNoteControlAnswersOnceTheBackgroundStartReports)),
+            ("noteControlPressAnswersForItsOwnBackgroundStart", isolated(testNoteControlPressAnswersForItsOwnBackgroundStart)),
             ("piecesAreWrittenAsTheyArrive", isolated(testPiecesAreWrittenAsTheyArrive)),
             ("aNoteHasNoDictationCap", isolated(testANoteHasNoDictationCap)),
             ("keyboardRecordsWaitForTheNote", isolated(testKeyboardRecordsWaitForTheNote)),
@@ -578,6 +579,86 @@ enum HostSessionNoteTests {
         TestSupport.expect(TestSupport.waitUntil(timeout: 2) { outcome != nil }, "the control never returned")
         TestSupport.expectEqual(outcome, .needsApp(.foreground))
         TestSupport.expectEqual(h.core.session, .inactive)
+    }
+
+    /// A "Voice Note" press answers for its own background start only. A second press that stops the note before the
+    /// capture reports leaves the session the first press started, which still needs its activity; the session
+    /// control's press ending the session leaves the first press done. Neither asks for the app.
+    @MainActor
+    private static func testNoteControlPressAnswersForItsOwnBackgroundStart() {
+        let (h, _) = harness(launch: false)
+        defer { h.cleanup() }
+        h.clock.isForeground = false
+        h.core.launch()
+        h.capture.defersCompletions = true
+        var first: NoteStartOutcome?
+
+        /// Presses the control and leaves the press waiting for its capture start.
+        func pressAndWait() {
+            first = nil
+            h.clock.controlRunning = true
+            Task { @MainActor in first = await h.core.controlToggleNote(.newNote) }
+            _ = TestSupport.waitUntil(timeout: 2) { h.capture.pendingRequests > 0 }
+            h.clock.controlRunning = false
+            TestSupport.expectEqual(h.core.session, .starting)
+            TestSupport.expectEqual(h.status?.voiceNote?.phase, .preparing)
+            TestSupport.expectEqual(first, nil)
+        }
+
+        func expectFirstPress(_ expected: NoteStartOutcome) {
+            TestSupport.expect(TestSupport.waitUntil(timeout: 2) { first != nil }, "the first press never returned")
+            TestSupport.expectEqual(first, expected)
+        }
+
+        // A second press stops the preparing note; the session goes on starting, and both presses wait for it.
+        pressAndWait()
+        var second: NoteStartOutcome?
+        h.clock.controlRunning = true
+        Task { @MainActor in second = await h.core.controlToggleNote(.newNote) }
+        _ = TestSupport.waitUntil(timeout: 2) { h.core.voiceNote == nil }
+        h.clock.controlRunning = false
+        TestSupport.expectEqual(h.core.lastNote?.ending, .stopped)
+        TestSupport.expectEqual(h.core.session, .starting)
+        h.capture.finishRequests()
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { second != nil }, "the second press never returned")
+        TestSupport.expectEqual(second, .stopped)
+        expectFirstPress(.startedInBackground)
+        TestSupport.expectEqual(h.core.session, .active)
+        TestSupport.expectEqual(h.core.voiceNote, nil)
+        h.core.userEndSession()
+
+        // A later press's start refused before its note began is not this press's note ending.
+        pressAndWait()
+        second = nil
+        h.clock.controlRunning = true
+        Task { @MainActor in second = await h.core.controlToggleNote(.newNote) }
+        _ = TestSupport.waitUntil(timeout: 2) { h.core.voiceNote == nil }
+        TestSupport.expectEqual(h.core.voiceNote, nil)
+        h.transcriber.modelState = .failed
+        h.transcriber.backingOff = true
+        var third: NoteStartOutcome?
+        Task { @MainActor in third = await h.core.controlToggleNote(.newNote) }
+        _ = TestSupport.waitUntil(timeout: 2) { h.core.lastNote?.ending == .modelFailed }
+        h.clock.controlRunning = false
+        TestSupport.expectEqual(h.core.lastNote?.ending, .modelFailed)
+        h.transcriber.modelState = .ready
+        h.transcriber.backingOff = false
+        h.capture.finishRequests()
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { second != nil && third != nil }, "a press never returned")
+        TestSupport.expectEqual(second, .stopped)
+        TestSupport.expectEqual(third, .failed(.modelFailed))
+        expectFirstPress(.startedInBackground)
+        TestSupport.expectEqual(h.core.session, .active)
+        h.core.userEndSession()
+
+        // The session control's press ends the session, and the note with it.
+        pressAndWait()
+        TestSupport.expectEqual(h.control(), .ended)
+        expectFirstPress(.stopped)
+        h.capture.finishRequests()
+        TestSupport.expectEqual(h.core.session, .inactive)
+        TestSupport.expectEqual(h.core.voiceNote, nil)
+        TestSupport.expectEqual(h.core.lastNote?.ending, .sessionEnded)
     }
 
     /// The control starts a session and a note in the background, as the session control starts a session; the next

@@ -22,7 +22,8 @@ struct HostEnvironment {
 
 /// What a press of the session control did (ARCHITECTURE.md, "Session control").
 enum SessionControlOutcome: Equatable, Sendable {
-    /// A starting or active session ended, as the user's End.
+    /// A starting or active session ended, as the user's End; or the session this press started in the background was
+    /// ended by the user (another press included) or replaced before its capture reported.
     case ended
     /// The app is in front: the session starts as `userStartSession` starts it.
     case started
@@ -79,6 +80,8 @@ final class HostSessionCore {
     private var lockedAt: Date?
 
     private var sessionGeneration: UInt64 = 0
+    /// The session that ended last, by its generation, and why: what a control press finds of its background start.
+    private var lastSessionEnd: (generation: UInt64, reason: SessionEndReason)?
     /// A session start waiting for the foreground (the permission prompt was answered elsewhere).
     private var pendingStart: UInt64?
     /// A session control press whose start needs the app in front, and when it was made.
@@ -117,6 +120,9 @@ final class HostSessionCore {
     /// The voice note (ARCHITECTURE.md, "Voice notes"): preparing, recording, closing or saving; nil when none.
     private var note: ActiveNote?
     private var noteGeneration: UInt64 = 0
+    /// The note that ended last, by its generation, and why: what a control press finds of the note it began. A start
+    /// refused before a note began leaves it, unlike `lastNote`.
+    private var lastNoteEnd: (generation: UInt64, reason: NoteEndReason)?
     /// What happened to notes since the last status write, delivered after it.
     private var noteChanges: [NoteChange] = []
     /// Content-free measurements of the current or last note, in memory only.
@@ -378,35 +384,62 @@ final class HostSessionCore {
     /// ends a starting or active session, or starts one, in the background when the app is there. Returns once the
     /// capture start it made has reported, so the intent sees the session it started running, or ended.
     func controlToggleSession() async -> SessionControlOutcome {
-        let outcome = toggleSessionFromControl()
+        let (outcome, backgroundStart) = toggleSessionFromControl()
         await captureSettled()
-        // A capture start iOS refused ended the session as a failed start.
-        guard outcome == .startedInBackground, session != .active else { return outcome }
-        let now = environment.now()
-        defer { flush(now) }
-        return requestForegroundStart(now)
+        guard let generation = backgroundStart else { return outcome }
+        switch backgroundStartFate(generation) {
+        case .running:
+            return .startedInBackground
+        case .failed:
+            let now = environment.now()
+            defer { flush(now) }
+            return requestForegroundStart(now)
+        case .superseded:
+            return .ended
+        }
     }
 
-    private func toggleSessionFromControl() -> SessionControlOutcome {
+    /// The control's outcome, or, for a session started in the background, its generation: that outcome waits for the
+    /// capture start.
+    private func toggleSessionFromControl() -> (SessionControlOutcome, backgroundStart: UInt64?) {
+        func decided(_ outcome: SessionControlOutcome) -> (SessionControlOutcome, backgroundStart: UInt64?) { (outcome, nil) }
         let now = environment.now()
         defer { flush(now) }
-        guard isLaunched else { return requestForegroundStart(now) }
+        guard isLaunched else { return decided(requestForegroundStart(now)) }
         if session != .inactive {
             endSession(.user, now)
-            return .ended
+            return decided(.ended)
         }
         liftLatchIfIntentProvesUnlock(now)
         if noteForeground(now), !isLocked {
             transcriber.prepare()
             startSession(now)
-            return .started
+            return decided(.started)
         }
         // The prompt and "Microphone off" need the app, and nothing starts while locked.
-        guard !isLocked, capture.permission == .granted else { return requestForegroundStart(now) }
+        guard !isLocked, capture.permission == .granted else { return decided(requestForegroundStart(now)) }
         transcriber.prepare()
         startSession(now, inBackground: true)
         // A capture start iOS refused at once ended the session as a failed start.
-        return session == .inactive ? requestForegroundStart(now) : .startedInBackground
+        guard session != .inactive else { return decided(requestForegroundStart(now)) }
+        return (.startedInBackground, sessionGeneration)
+    }
+
+    /// What became of a control press's background start of the session of `generation`, once its capture reported.
+    private enum BackgroundStartFate {
+        /// The session it started is still the current one.
+        case running
+        /// It ended for a reason other than the user's End, and no session started since: its start failed.
+        case failed
+        /// The user's End (another press included) ended it, or a later start replaced it: the press is done.
+        case superseded
+    }
+
+    private func backgroundStartFate(_ generation: UInt64) -> BackgroundStartFate {
+        if generation == sessionGeneration { return .running }
+        guard session == .inactive, let ended = lastSessionEnd, ended.generation == generation,
+              ended.reason != .user else { return .superseded }
+        return .failed
     }
 
     /// The background start's Live Activity does not show: the session ends at once, as the user's End, and the
@@ -471,20 +504,33 @@ final class HostSessionCore {
     /// note that prepares or records, or starts one, starting a session as `controlToggleSession` does. Returns once
     /// the capture start it made has reported.
     func controlToggleNote(_ target: NoteRunTarget) async -> NoteStartOutcome {
-        let (outcome, backgroundNote) = toggleNoteFromControl(target)
+        let (outcome, backgroundStart) = toggleNoteFromControl(target)
         await captureSettled()
-        guard let generation = backgroundNote else { return outcome }
-        let now = environment.now()
-        defer { flush(now) }
-        // A capture start iOS refused ended the session, and the note with it.
-        guard session == .active else { return .needsApp(.foreground) }
-        return noteOutcome(generation, .startedInBackground)
+        guard let start = backgroundStart else { return outcome }
+        switch backgroundStartFate(start.session) {
+        case .running:
+            // The note this press began ended on its own (its model or its storage failed): why. One that a stop (a
+            // later press, the keyboard's) ended leaves the session this press started, which still needs its activity.
+            if let ended = lastNoteEnd, ended.generation == start.note, ended.reason != .stopped {
+                return .failed(ended.reason)
+            }
+            return .startedInBackground
+        case .failed:
+            // A capture start that failed ended the session, and the note with it.
+            return .needsApp(.foreground)
+        case .superseded:
+            // The user's End, or a later start, ended the session and the note with it.
+            return .stopped
+        }
     }
 
-    /// The control's outcome, or, for a session started in the background, the note's generation: that outcome waits
-    /// for the capture start.
-    private func toggleNoteFromControl(_ target: NoteRunTarget) -> (NoteStartOutcome, backgroundNote: UInt64?) {
-        func decided(_ outcome: NoteStartOutcome) -> (NoteStartOutcome, backgroundNote: UInt64?) { (outcome, nil) }
+    /// The control's outcome, or, for a session started in the background, the note's and the session's generations:
+    /// that outcome waits for the capture start.
+    private func toggleNoteFromControl(_ target: NoteRunTarget)
+        -> (NoteStartOutcome, backgroundStart: (note: UInt64, session: UInt64)?) {
+        func decided(_ outcome: NoteStartOutcome) -> (NoteStartOutcome, backgroundStart: (note: UInt64, session: UInt64)?) {
+            (outcome, nil)
+        }
         let now = environment.now()
         defer { flush(now) }
         guard isLaunched else { return decided(.needsApp(.foreground)) }
@@ -502,7 +548,9 @@ final class HostSessionCore {
         if let refused = beginNote(target, now) { return decided(refused) }
         let generation = noteGeneration
         startSession(now, inBackground: true)
-        return (.startedInBackground, generation)
+        // A capture start iOS refused at once ended the session, and the note with it.
+        guard session != .inactive else { return decided(.needsApp(.foreground)) }
+        return (.startedInBackground, (generation, sessionGeneration))
     }
 
     /// The background start's Live Activity does not show: the session ends as the user's End, as the session
@@ -731,6 +779,7 @@ final class HostSessionCore {
     private func endNote(_ reason: NoteEndReason, _ now: Date) {
         guard let current = note else { return }
         note = nil
+        lastNoteEnd = (current.generation, reason)
         if let recordingID = current.recordingID {
             buffer.cancel(requestID: recordingID)
             capture.recordingBoundary()
@@ -1438,6 +1487,7 @@ final class HostSessionCore {
 
     private func endSession(_ reason: SessionEndReason, _ now: Date) {
         guard session != .inactive else { return }
+        lastSessionEnd = (sessionGeneration, reason)
         sessionGeneration &+= 1
         pendingStart = nil
         controlStartRequestedAt = nil
