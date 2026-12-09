@@ -154,6 +154,7 @@ import TextRules
         preferences.set(false, forKey: "spokenNumbers")
         preferences.set(true, forKey: "pressEnterCommand")
         preferences.set("[spoken]", forKey: "promptTag")
+        preferences.set(true, forKey: "spokenUnits")
         let macros = MacroStore(fileURL: fixture.data().appendingPathComponent("macros.json"))
         let macro = try macros.add(command: "blue bird", text: "Synthetic replacement.")
         try fixture.write(Data("""
@@ -172,7 +173,8 @@ import TextRules
         #expect(model.dictionary.entries == [DictionaryEntry(text: "Zorblax", strength: 2)],
                 "Only the words that apply everywhere")
         #expect(calls.calls.first?.rules == TextRuleOptions(macros: [macro], pressEnterCommand: true, spokenNumbers: false,
-                                                            spokenDelimiters: false, promptTag: "[spoken]"))
+                                                            spokenDelimiters: false, spokenUnits: true,
+                                                            promptTag: "[spoken]"))
     }
 
     @Test func aModelTheAppCarriesIsUsed() async throws {

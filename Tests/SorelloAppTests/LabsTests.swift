@@ -57,3 +57,24 @@ struct LabsTests {
         }
     }
 }
+
+/// ARCHITECTURE.md, section 1, "Rules, not a language model": the scientific units experiment is in Labs, and a
+/// dictation follows its switch.
+@MainActor
+struct ScientificUnitsLabTests {
+    @Test func scientificUnitsIsTheFirstExperiment() {
+        #expect(Lab.all.first?.experiment.id == "spokenUnits")
+        #expect(Lab.all.first?.setting == \SettingsStore.spokenUnits)
+    }
+
+    @Test func aDictationWritesUnitsAsSymbolsOnlyWhileTheExperimentIsOn() throws {
+        let suite = try TemporaryDefaults()
+        let settings = SettingsStore(defaults: suite.defaults)
+        let spoken = "Add five milliliters per minute."
+        #expect(TextRulesSnapshot(settings: settings, macros: []).process(spoken, style: .plain, context: nil).text
+                == "Add five milliliters per minute.")
+        settings.spokenUnits = true
+        #expect(TextRulesSnapshot(settings: settings, macros: []).process(spoken, style: .plain, context: nil).text
+                == "Add 5 ml min⁻¹.")
+    }
+}
