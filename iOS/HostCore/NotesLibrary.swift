@@ -265,9 +265,10 @@ final class NotesLibrary {
     }
 
     /// Reads the vault's state again, as when the app becomes active: a passcode set in Settings meanwhile counts.
-    /// When the vault stayed unlocked, updates metadata without rebuilding the search index.
+    /// When the vault stayed unlocked, updates metadata without rebuilding the search index. Does nothing while an
+    /// unlock, restore or erase runs: each reads the state when it ends, and an erase holds the vault until then.
     func refreshState() {
-        guard !isUnlocking, !isRestoring else { return }
+        guard !isUnlocking, !isRestoring, !isErasing else { return }
         let next = vault.status()
         if state == .unlocked, next.state == .unlocked, index != nil {
             let nextRecovery = vault.hasRecoveryCode

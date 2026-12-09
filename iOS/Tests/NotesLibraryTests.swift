@@ -82,6 +82,7 @@ enum NotesLibraryTests {
             ("searchFollowsTheQueryAndTheNotes", isolated(testSearchFollowsTheQueryAndTheNotes)),
             ("deleteClosesTheNoteAndWaitsForARecording", isolated(testDeleteClosesTheNoteAndWaitsForARecording)),
             ("eraseLeavesNoVaultAndWaitsForARecording", isolated(testEraseLeavesNoVaultAndWaitsForARecording)),
+            ("becomingActiveDuringAnEraseReadsNothingUntilItsEnd", isolated(testBecomingActiveDuringAnEraseReadsNothingUntilItsEnd)),
             ("theRecoveryCodeRestoresAMissingSecret", isolated(testTheRecoveryCodeRestoresAMissingSecret)),
             ("unreadableNotesAreCounted", isolated(testUnreadableNotesAreCounted)),
             ("refusedStartsSaySo", isolated(testRefusedStartsSaySo)),
@@ -498,6 +499,50 @@ enum NotesLibraryTests {
         h.settle()
         TestSupport.expectEqual(h.library.state, .noVault)
         TestSupport.expectEqual(h.library.screen, .firstUse)
+    }
+
+    /// The app becoming active while an erase runs reads nothing: the erase holds the vault, so a read would wait for
+    /// it on the main thread. The erase's end reads the state, with whatever changed meanwhile.
+    @MainActor
+    private static func testBecomingActiveDuringAnEraseReadsNothingUntilItsEnd() {
+        let h = Harness()
+        h.notes.record(["Invented note erased as the app comes back"])
+        let deleting = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        // Whether the erase was let go by the test (true) or gave up waiting (false); nil while it holds the vault.
+        // Bounded, so that a refresh which does wait for the erase fails the test instead of hanging it.
+        let released = Locked<Bool?>(nil)
+        h.notes.keyStore.whileDeleting = {
+            deleting.signal()
+            let outcome = release.wait(timeout: .now() + 10) == .success
+            released.update { $0 = outcome }
+        }
+        h.library.eraseAll()
+        var reached = false
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) {
+            reached = reached || deleting.wait(timeout: .now()) == .success
+            return reached
+        }, "the erase never reached the key store")
+        // A passcode turned off in Settings meanwhile, which the erase's end must see.
+        h.notes.keyStore.deviceHasPasscode = false
+        h.notes.keyStore.resetChecks()
+        var changes = 0
+        h.library.onChange = { changes += 1 }
+        h.library.refreshState()
+        let heldThrough = released.current == nil
+        let secretChecks = h.notes.keyStore.secretChecks, passcodeChecks = h.notes.keyStore.passcodeChecks
+        release.signal()
+        TestSupport.expect(heldThrough, "refreshState waited for the erase")
+        TestSupport.expectEqual(secretChecks, 0)
+        TestSupport.expectEqual(passcodeChecks, 0)
+        TestSupport.expectEqual(changes, 0)
+        TestSupport.expectEqual(h.library.state, .locked)
+        TestSupport.expect(h.library.isErasing, "the erase ended before it was released")
+        h.settle()
+        TestSupport.expectEqual(released.current, true)
+        TestSupport.expectEqual(h.library.state, .noVault)
+        TestSupport.expectEqual(h.library.screen, .needsPasscode)
+        TestSupport.expect(changes > 0, "the erase's end was not shown")
     }
 
     @MainActor

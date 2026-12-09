@@ -1640,6 +1640,9 @@ Notes).
     Keychain query. The state is read again when the app becomes active, so
     a passcode set meanwhile counts; while the vault stays unlocked,
     `refreshState()` updates metadata without rebuilding the search index.
+    While an unlock, restore or erase runs, `refreshState()` reads nothing:
+    each reads the state when it ends, so becoming active never makes the
+    main thread wait for the vault an erase holds.
   - It builds a full `searchIndex()` at unlock and restore, then updates it
     incrementally via `upsert(_:)` and `remove(_:)` when individual notes
     change (a note starts, a piece is written, a note ends, an edit is saved,
