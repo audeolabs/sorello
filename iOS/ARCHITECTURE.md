@@ -983,12 +983,18 @@ synthetic source in self-test builds, a fake in tests.
   starts and at every change, for the keyboard's own capture
   ([In-keyboard dictation](#in-keyboard-dictation-experiment), Capture);
   its own capture reads only its own copy.
-  - The session is `.playAndRecord`. On: options
+  - The session is `.playAndRecord` in mode `.default`. On: options
     `[.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]`, with no
     hands-free profile, and the built-in microphone is the preferred input
     (re-requested on every route change, which also overrides a wired or USB
     headset microphone). Off: `[.mixWithOthers, .defaultToSpeaker,
-    .allowBluetoothHFP]`, with the system choosing the input.
+    .allowBluetoothHFP, .bluetoothHighQualityRecording]`, with the system
+    choosing the input. Headphones that support high-quality recording (some
+    AirPods) then record full-bandwidth audio instead of the hands-free
+    profile's call audio; others fall back to the hands-free profile. The
+    option works only in mode `.default`. If iOS refuses the category with
+    it, the category is set once more without it, so the option alone never
+    stops dictation.
   - A change applies at the next session start, at once when made in the
     foreground during a session (new category, input and engine, without
     deactivating the audio session), or when the app next arrives in the

@@ -545,6 +545,7 @@ extension AVAudioSession.CategoryOptions {
             case .defaultToSpeaker: insert(.defaultToSpeaker)
             case .allowBluetoothA2DP: insert(.allowBluetoothA2DP)
             case .allowBluetoothHFP: insert(.allowBluetoothHFP)
+            case .bluetoothHighQualityRecording: insert(.bluetoothHighQualityRecording)
             }
         }
     }
