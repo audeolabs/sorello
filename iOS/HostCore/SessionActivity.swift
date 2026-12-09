@@ -45,7 +45,8 @@ struct SessionActivityContent: Equatable, Sendable {
     var staleDate: Date
 }
 
-/// ActivityKit, behind the thinnest seam: `LiveActivityBackend` (App) in the app, a fake in the tests.
+/// ActivityKit, behind the thinnest seam: `QueuedActivityBackend` over `LiveActivitySystem` (App) in the app, a fake in
+/// the tests.
 @MainActor
 protocol SessionActivityBackend: AnyObject {
     /// The user's Live Activities switch for the app.

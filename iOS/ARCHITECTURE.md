@@ -1890,8 +1890,12 @@ app. Its only buttons start and stop a voice note (Buttons, below).
 - **Decisions** (`HostCore/SessionActivity.swift`; pure, tested with a fake
   backend). `SessionActivityPolicy` maps the host state to a phase and a stale
   date; `SessionActivityDriver` starts, updates and ends the activity through
-  `SessionActivityBackend`, which `LiveActivityBackend` (App) implements with
-  ActivityKit and nothing else. `LiveActivityBackend` caches
+  `SessionActivityBackend`. `QueuedActivityBackend`
+  (`HostCore/SessionActivityQueue.swift`, tested with a fake ActivityKit)
+  implements it: it runs ActivityKit's asynchronous calls one after another,
+  in the order the driver made them, through `SessionActivitySystem`, which
+  `LiveActivitySystem` (App) implements with ActivityKit and nothing else.
+  `LiveActivitySystem` caches
   `ActivityAuthorizationInfo().areActivitiesEnabled`, observes
   `activityEnablementUpdates` asynchronously, and refreshes the cached flag
   once on foreground activation rather than making synchronous ActivityKit XPC

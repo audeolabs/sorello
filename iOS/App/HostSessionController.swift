@@ -57,7 +57,7 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
     /// The voice notes' recording side, which the core writes through; it also says whether a vault exists.
     private let noteRecorder: NoteRecorder?
     /// The session's Live Activity (ARCHITECTURE.md, "Live Activity").
-    private let activity = SessionActivityDriver(backend: LiveActivityBackend())
+    private let activity = SessionActivityDriver(backend: QueuedActivityBackend(system: LiveActivitySystem()))
     private var timer: Timer?
     private var timerSchedule: HostSessionPolicy.TickSchedule = .stopped
     private var intentObservation: DarwinNotifier.Observation?
