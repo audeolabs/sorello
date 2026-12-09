@@ -127,7 +127,7 @@ in a later version. Each is off until you turn it on, and turning it off puts th
   milligrams per milliliter" becomes "2 mg/ml". It knows units of length, volume, mass, amount, concentration and
   temperature, and seconds, minutes and hours after "per". A unit with no number before it, as in "the meter
   reading", stays a word, and so do "moles" and "molar" after a number said as a word ("two moles on her arm").
-  With "Numbers as digits" off, only numbers already said as digits count.
+  With "Numbers as digits" off, only numbers the recognizer already wrote as digits count.
 
 ### Other settings
 

@@ -5,11 +5,13 @@ import Foundation
 /// section 1, "Rules, not a language model").
 ///
 /// - The number is digits as the number rule writes them ("2.5", ".5", "10,000"), not part of a longer run of
-///   letters, digits or dots ("v2", "1.2.3"). With `numberWords`, a number word from zero to nine counts too and is
-///   written as its digit, because a symbol takes digits and the number rule leaves those as words; a number word
-///   inside a longer number left as words ("a hundred and five", "twenty-five", "three point five", "minus five")
-///   does not. "and", "point" and "oh" continue a number only after one: "salt and five grams" → "salt and 5 g".
-///   "mole" and "molar" are everyday words too ("two moles on her arm"), so they count only after digits.
+///   letters, digits or dots ("v2", "1.2.3"), and not a price or a clock time ("$5", "3:05").
+/// - With `numberWords`, a number word from zero to nine counts too and is written as its digit, because a symbol
+///   takes digits and the number rule leaves those as words. A number word inside a longer number left as words
+///   ("a hundred and five", "twenty-five", "three point five") does not; a sign before it is not part of it
+///   ("minus 5 °C"), as the number rule has it. "and", "point" and "oh" continue a number only after one:
+///   "salt and five grams" → "salt and 5 g". "mole" and "molar" are everyday words too ("two moles on her arm"),
+///   so they count only after digits.
 /// - The unit follows the number after spaces or tabs, in either spelling, singular or plural, in any case, and
 ///   ends where its word ends: "5 metersticks" and "5 meter-long" stay. The units are length (km, m, cm, mm, μm,
 ///   nm, Å), volume (l, ml, μl, nl), mass (kg, g, mg, μg, ng), amount (mol, mmol, μmol, nmol), concentration (M,
@@ -39,7 +41,7 @@ public enum SpokenUnitFormatter {
             result += source.substring(with: NSRange(location: copied, length: match.range.location - copied))
             result += quantity + source.substring(with: match.range(at: 3))
             result += symbol(source.substring(with: match.range(at: 4)))
-            if match.range(at: 5).location != NSNotFound {
+            if match.range(at: 5).length > 0 {
                 let chain = source.substring(with: match.range(at: 5))
                 for denominator in denominatorExpression.matches(in: chain, range: NSRange(location: 0,
                                                                                          length: chain.utf16.count)) {
@@ -117,12 +119,11 @@ public enum SpokenUnitFormatter {
     /// Units that are everyday words as well, so a number word before them is not enough.
     private static let digitsOnly: Set<String> = ["mole", "moles", "molar"]
 
-    /// Number words, and signs: a small number word after one ends a longer number the number rule left as words.
+    /// A small number word after one of these ends a longer number the number rule left as words.
     private static let numberWords: Set<String> = [
         "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
         "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty",
         "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "million", "billion", "trillion",
-        "minus", "negative",
     ]
 
     /// Words that join a number only after a number word ("a hundred and five", "three point five", "two oh five"),
@@ -133,8 +134,8 @@ public enum SpokenUnitFormatter {
         "point": numberWords, "oh": numberWords,
     ]
 
-    /// Whether the small number word at `location` ends a longer number: the word before it is a number word or a
-    /// sign, or joins it to one.
+    /// Whether the small number word at `location` ends a longer number: the word before it is a number word, or
+    /// joins it to one.
     private static func continuesNumber(_ source: NSString, before location: Int) -> Bool {
         guard let (previous, start) = word(in: source, before: location) else { return false }
         if numberWords.contains(previous) { return true }
@@ -142,17 +143,31 @@ public enum SpokenUnitFormatter {
         return after.contains(joined)
     }
 
-    /// The word, lowercased, that ends at `location` past spaces and tabs only, and where it starts.
+    /// The word, lowercased, that ends at `location` past spaces and tabs only, and where it starts. Every word this
+    /// looks for is ASCII letters, so the word is the run of them; anything else ends it, so a line break or an
+    /// opening bracket before it is not part of it. Nil when punctuation comes first ("twenty, five"), or the
+    /// letters end a longer word ("2hundred", "café").
     private static func word(in source: NSString, before location: Int) -> (String, Int)? {
         var end = location
         while end > 0, isBlank(source.character(at: end - 1)) { end -= 1 }
         var start = end
-        while start > 0, !isBlank(source.character(at: start - 1)) { start -= 1 }
+        while start > 0, isLetter(source.character(at: start - 1)) { start -= 1 }
         guard start < end else { return nil }
+        if start > 0, let before = Unicode.Scalar(source.character(at: start - 1)), joinsWord(before) { return nil }
         return (source.substring(with: NSRange(location: start, length: end - start)).lowercased(), start)
     }
 
     private static func isBlank(_ unit: unichar) -> Bool { unit == 0x20 || unit == 0x09 }
+
+    private static func isLetter(_ unit: unichar) -> Bool {
+        (0x41...0x5A).contains(unit) || (0x61...0x7A).contains(unit)
+    }
+
+    /// A letter, digit, underscore, apostrophe or hyphen: what the expressions treat as part of a word.
+    private static func joinsWord(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.properties.isAlphabetic || scalar.properties.numericType != nil
+            || "_'\u{2019}-".unicodeScalars.contains(scalar)
+    }
 
     // MARK: Expressions
 
@@ -170,7 +185,7 @@ public enum SpokenUnitFormatter {
     /// 1: digits; 2: a small number word; 3: the space; 4: the unit; 5: the "per" chain.
     private static let expression: NSRegularExpression? = {
         let unit = alternatives(units), denominator = alternatives(units + timeUnits)
-        let digits = "(?<![\\p{L}\\p{N}_.,])((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.[0-9]+)?|\\.[0-9]+)"
+        let digits = "(?<![\\p{L}\\p{N}\\p{Sc}_.,:])((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.[0-9]+)?|\\.[0-9]+)"
         let word = "(?<![\\p{L}\\p{N}_'\u{2019}-])(" + smallNumbers.keys.sorted().joined(separator: "|") + ")"
         let pattern = "(?:" + digits + "|" + word + ")([ \\t]+)(" + unit + ")" + wordEnd
             + "((?:[ \\t]+per[ \\t]+(?:" + denominator + ")" + wordEnd + ")*)"
@@ -179,7 +194,7 @@ public enum SpokenUnitFormatter {
 
     /// One "per" and its unit, within a chain the expression matched.
     private static let denominatorExpression: NSRegularExpression? = {
-        let pattern = "per[ \\t]+(" + alternatives(units + timeUnits) + ")" + wordEnd
+        let pattern = "[ \\t]+per[ \\t]+(" + alternatives(units + timeUnits) + ")" + wordEnd
         return try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
     }()
 }

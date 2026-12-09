@@ -39,7 +39,8 @@ import TextRules
         let cases = [
             ("1 metre", "1 m"), ("3 metres", "3 m"), ("1 litre", "1 l"), ("250 Millilitres", "250 ml"),
             ("4 MICRONS", "4 μm"), ("1 degree celsius", "1 °C"), ("2 Kilograms", "2 kg"),
-            ("6 micrometres", "6 μm"),
+            ("6 micrometres", "6 μm"), ("3 ångströms", "3 Å"), ("1 Ångström", "1 Å"),
+            ("37 degrees\tCelsius", "37 °C"), ("37 degrees  C", "37 °C"),
         ]
         for (spoken, written) in cases { #expect(format(spoken) == written, "\(spoken)") }
     }
@@ -73,9 +74,26 @@ import TextRules
     @Test func aNumberWordInsideALongerNumberIsLeftAlone() {
         let cases = [
             "a hundred and five meters", "two thousand and one meters", "twenty five meters", "twenty-five meters",
-            "three point five grams", "two oh five meters", "minus five degrees Celsius", "negative two kelvin",
+            "three point five grams", "two oh five meters",
+            // The word before is found past a line break or an opening bracket or quote.
+            "First line.\ntwenty five milliliters", "(twenty five milliliters)", "\"twenty five milliliters\"",
+            "(a hundred and five milliliters)", "(three point five grams)",
         ]
         for spoken in cases { #expect(format(spoken) == spoken, "\(spoken)") }
+    }
+
+    /// A sign is not part of the number word, as the number rule has it: "minus 5 degrees Celsius".
+    @Test func aSignBeforeASmallNumberWordStays() {
+        #expect(format("minus five degrees Celsius") == "minus 5 °C")
+        #expect(format("negative two kelvin") == "negative 2 K")
+        #expect(format("10 milliliters minus two milliliters") == "10 ml minus 2 ml")
+    }
+
+    /// A price or a clock time is not a quantity of the unit after it.
+    @Test func pricesAndTimesAreNotQuantities() {
+        for spoken in ["a $5 meter", "a €5 liter", "a £20 kilogram bag", "at 3:05 meters"] {
+            #expect(format(spoken) == spoken, "\(spoken)")
+        }
     }
 
     /// "and", "point" and "oh" continue a number only after one; elsewhere they are ordinary words.
@@ -109,6 +127,8 @@ import TextRules
             ("2 milliliters per minute", "2 ml/min"),
             ("10 milligrams per kilogram per hour", "10 mg/kg/h"),
             ("1.5 kilometers per hour", "1.5 km/h"),
+            ("5 milligrams\tper  milliliter", "5 mg/ml"),
+            ("😀 5 milligrams per milliliter", "😀 5 mg/ml"),
             // After "per", only a unit counts.
             ("5 grams per person", "5 g per person"),
         ]
