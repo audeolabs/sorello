@@ -15,6 +15,8 @@ enum VoiceSampleRecorderTests {
             ("cancelDuringTheWaitReturnsNothing", isolated(testCancelDuringTheWaitReturnsNothing)),
             ("lateRestartFailureLeavesTheNextRecordingAlone", isolated(testLateRestartFailureLeavesTheNextRecordingAlone)),
             ("failedRestartInterrupts", isolated(testFailedRestartInterrupts)),
+            ("earlierCapturesReportsChangeNothing", isolated(testEarlierCapturesReportsChangeNothing)),
+            ("aReplacedStartFails", isolated(testAReplacedStartFails)),
         ]
     }
 
@@ -159,6 +161,47 @@ enum VoiceSampleRecorderTests {
         TestSupport.expectEqual(h.result(finish), nil)
     }
 
+    /// Every capture numbers its engines from 1, so only the sender tells an earlier capture's report apart.
+    @MainActor
+    private static func testEarlierCapturesReportsChangeNothing() {
+        let h = Harness()
+        let first = h.record()
+        h.recorder.cancel()
+
+        let second = h.record()
+        TestSupport.expectEqual(first.engineGeneration, second.engineGeneration)
+        first.report(.engineFailed(generation: first.engineGeneration))
+        TestSupport.expectEqual(second.heldRestarts.count, 0)
+        first.report(.inputLost)
+        TestSupport.expectEqual(h.interruptions, 0)
+        h.buffer.append(spoken)
+        let finish = h.finish()
+        second.report(.event(.tailComplete(generation: h.buffer.generation)))
+        TestSupport.expectEqual(h.result(finish), spoken)
+    }
+
+    /// "Try another sentence" while the microphone was still starting: the first start fails even if its capture
+    /// then reports running, and the new recording is left alone.
+    @MainActor
+    private static func testAReplacedStartFails() {
+        let h = Harness()
+        h.holdsStarts = true
+        let firstStarted = h.start()
+        TestSupport.expect(TestSupport.waitUntil(timeout: 5) { h.captures.first?.heldStart != nil }, "never started")
+        let first = h.captures[0]
+        h.holdsStarts = false
+
+        let second = h.record()
+        TestSupport.expectEqual(first.stopCount, 1)
+        first.finishStart(running: true)
+        TestSupport.expectEqual(h.result(firstStarted), false)
+        TestSupport.expectEqual(h.interruptions, 0)
+        h.buffer.append(spoken)
+        let finish = h.finish()
+        second.report(.event(.tailComplete(generation: h.buffer.generation)))
+        TestSupport.expectEqual(h.result(finish), spoken)
+    }
+
     // MARK: Harness
 
     /// A recorder over fake captures, whose timeouts fire only when the test fires them.
@@ -169,12 +212,14 @@ enum VoiceSampleRecorderTests {
         private(set) var captures: [Capture] = []
         private(set) var timeouts: [Timeout] = []
         private(set) var interruptions = 0
+        /// The next captures hold their start's report until `finishStart`.
+        var holdsStarts = false
 
         init() {
             recorder = VoiceSampleRecorder(
                 makeCapture: { [unowned self] buffer, _, report in
                     self.buffer = buffer
-                    let capture = Capture(report: report)
+                    let capture = Capture(report: report, holdsStart: holdsStarts)
                     captures.append(capture)
                     return capture
                 },
@@ -189,6 +234,12 @@ enum VoiceSampleRecorderTests {
         /// Starts a recording and waits until it has begun.
         @discardableResult
         func record() -> Capture {
+            TestSupport.expectEqual(result(start()), true)
+            return captures.last!
+        }
+
+        /// Calls `start`; the outcome is whether it returned rather than threw.
+        func start() -> Outcome<Bool> {
             let started = Outcome<Bool>()
             Task { @MainActor in
                 do {
@@ -198,8 +249,7 @@ enum VoiceSampleRecorderTests {
                     started.set(false)
                 }
             }
-            TestSupport.expectEqual(result(started), true)
-            return captures.last!
+            return started
         }
 
         /// Calls `finish()` and returns once it has returned or begun waiting for the tail (its timeout is scheduled).
@@ -247,15 +297,22 @@ enum VoiceSampleRecorderTests {
         func fire() { body() }
     }
 
-    /// Starts at once; holds restart reports until `finishRestarts`. A stop makes held reports say false.
+    /// Starts at once unless told to hold the start; holds restart reports until `finishRestarts`. A stop makes held
+    /// restart reports say false.
     @MainActor
     private final class Capture: HostCapture {
         let report: @MainActor @Sendable (VoiceSampleCaptureReport) -> Void
+        private let holdsStart: Bool
         private(set) var isRunning = false
         private(set) var engineGeneration: UInt64 = 0
+        private(set) var heldStart: CaptureCompletion?
         private(set) var heldRestarts: [CaptureCompletion] = []
+        private(set) var stopCount = 0
 
-        init(report: @escaping @MainActor @Sendable (VoiceSampleCaptureReport) -> Void) { self.report = report }
+        init(report: @escaping @MainActor @Sendable (VoiceSampleCaptureReport) -> Void, holdsStart: Bool) {
+            self.report = report
+            self.holdsStart = holdsStart
+        }
 
         var permission: CapturePermission { .granted }
         func requestPermission() async -> Bool { true }
@@ -265,8 +322,16 @@ enum VoiceSampleRecorderTests {
 
         func start(completion: @escaping CaptureCompletion) {
             engineGeneration += 1
+            guard !holdsStart else { return heldStart = completion }
             isRunning = true
             completion(true)
+        }
+
+        /// Reports the held start as given, whatever happened meanwhile.
+        func finishStart(running: Bool) {
+            isRunning = running
+            heldStart?(running)
+            heldStart = nil
         }
 
         func restart(completion: @escaping CaptureCompletion) {
@@ -276,7 +341,10 @@ enum VoiceSampleRecorderTests {
 
         func reconfigure(completion: @escaping CaptureCompletion) { completion(false) }
 
-        func stop() { isRunning = false }
+        func stop() {
+            isRunning = false
+            stopCount += 1
+        }
 
         func finishRestarts(running: Bool) {
             let held = heldRestarts

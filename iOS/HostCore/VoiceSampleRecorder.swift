@@ -81,7 +81,13 @@ final class VoiceSampleRecorder {
     /// came first.
     func start(useBuiltInMicrophone: Bool) async throws {
         cancel()
-        let capture = makeCapture(buffer, useBuiltInMicrophone) { [weak self] report in self?.handle(report) }
+        // Each capture's reports count only while it is the current one: an earlier capture's engine numbers repeat.
+        let source = ReportSource()
+        let capture = makeCapture(buffer, useBuiltInMicrophone) { [weak self] report in
+            guard let self, let sender = source.capture, sender === self.capture else { return }
+            self.handle(report)
+        }
+        source.capture = capture
         state = .starting(capture)
         let running = await withCheckedContinuation { continuation in
             capture.start { continuation.resume(returning: $0) }
@@ -145,6 +151,15 @@ final class VoiceSampleRecorder {
     private func release(_ capture: HostCapture) {
         capture.recordingBoundary()
         capture.stop()
+    }
+
+    /// The capture starting or recording, nil while idle.
+    private var capture: HostCapture? {
+        switch state {
+        case .starting(let capture): capture
+        case .recording(let recording), .closingTail(let recording, _): recording.capture
+        case .idle: nil
+        }
     }
 
     /// The recording begun and not yet collected or discarded.
@@ -213,4 +228,10 @@ final class VoiceSampleRecorder {
     }
 
     private struct StartFailure: Error {}
+
+    /// Names the capture a report closure belongs to, which exists only once the closure has been handed over.
+    @MainActor
+    private final class ReportSource {
+        weak var capture: HostCapture?
+    }
 }
