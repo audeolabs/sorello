@@ -94,7 +94,7 @@ enum MicrophoneRouteTests {
         failing.failCategory = true
         let failed = MicrophoneRouter(desired: false)
         TestSupport.expect((try? failed.configureCategory(failing)) == nil, "a second refusal was swallowed")
-        TestSupport.expectEqual(failing.attempts.count, 2)
+        TestSupport.expectEqual(failing.attempts, [off, off.subtracting([.bluetoothHighQualityRecording])])
         TestSupport.expectEqual(failed.applied, nil)
 
         let builtIn = MicrophoneRouter(desired: true)
