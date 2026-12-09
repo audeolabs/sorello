@@ -131,6 +131,8 @@ public struct ToggleRow: View {
         }
         .toggleStyle(.sorello)
         .accessibilityLabel(title)
+        // The line under the title says what the title cannot, so VoiceOver reads it too.
+        .accessibilityHint(detail ?? "")
         .rowPadding()
     }
 }

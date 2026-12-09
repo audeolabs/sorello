@@ -22,6 +22,24 @@ struct LabsTests {
         for lab in Lab.all { #expect(!settings[keyPath: lab.setting], "\(lab.experiment.id)") }
     }
 
+    /// The binding itself, with an invented experiment over an existing setting, so it is proved whatever `Lab.all`
+    /// holds: Labs lists it, its switch writes the setting, and the setting changed elsewhere moves the switch.
+    @Test func aSwitchIsItsSetting() async throws {
+        let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
+        let harness = Harness(directory: directory.url, defaults: suite.defaults)
+        harness.app.start()
+        let invented = LabExperiment(id: "invented", title: "Invented", detail: "Does something invented.",
+                                     symbol: "flask")
+        harness.windows.connectLabs([Lab(experiment: invented, setting: \.pressEnterCommand)])
+        let labs = harness.windows.main.labs
+        #expect(labs.experiments == [invented])
+        await eventually { labs.switches == ["invented": false] }
+        labs.set("invented", true)
+        #expect(harness.app.settings.pressEnterCommand)
+        harness.app.settings.pressEnterCommand = false
+        await eventually { !labs.isOn("invented") }
+    }
+
     /// Labs lists every experiment; a switch writes its setting, and a setting changed elsewhere moves the switch.
     @Test func labsShowsEachExperimentsSettingAndChangesIt() async throws {
         let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()

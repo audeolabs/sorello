@@ -12,9 +12,10 @@ struct Lab {
 }
 
 extension WindowModels {
-    /// Labs: each experiment's switch, read from its setting and written back when flipped.
-    func connectLabs() {
-        let labs = main.labs, app = self.app, all = Lab.all
+    /// Labs: each experiment's switch, read from its setting and written back when flipped. `all` is every
+    /// experiment; tests give their own.
+    func connectLabs(_ all: [Lab] = Lab.all) {
+        let labs = main.labs, app = self.app
         labs.experiments = all.map(\.experiment)
         follow(for: .main) {
             labs.switches = Dictionary(uniqueKeysWithValues: all.map {
