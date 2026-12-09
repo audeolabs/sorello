@@ -4,7 +4,8 @@ import Foundation
 // (ARCHITECTURE.md, section 8, "Windows").
 
 /// The steps of setup, in order. The model's step is in a setup only when the model was not on the Mac as it
-/// opened, so a setup has the steps `steps(includingModel:)` gives it, and moves through those.
+/// opened, or when setup, already open, was brought forward to that step; a setup has the steps
+/// `steps(includingModel:)` gives it, and moves through those.
 nonisolated public enum SetupStep: Int, CaseIterable, Sendable {
     case welcome
     /// The speech model, and its download.

@@ -206,9 +206,7 @@ final class AppShell: NSObject, NSApplicationDelegate {
 
     private func showSetup() {
         guard let models, let app else { return }
-        // The steps are fixed as setup opens: once the model's step is there, it stays for that setup.
-        if !windows.isOpen(.setup) { models.setup.steps = models.setupSteps }
-        models.setup.step = models.setupStartStep
+        models.prepareSetup(alreadyOpen: windows.isOpen(.setup))
         windows.showSetup(models.setup, title: app.info.name)
     }
 

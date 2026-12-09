@@ -1099,9 +1099,11 @@ which `SorelloSnapshots` writes.
   An empty list still says what goes in it.
 - **Setup**: welcome, the speech model, microphone, Accessibility,
   shortcut, and a live test. The model's step is there only when the
-  model is not on the Mac as setup opens, and then it stays for that
-  setup. It says how large the download is and that nothing said to
-  Sorello leaves the Mac; the General screen says where it comes from.
+  model is not on the Mac as setup opens, or when setup, already open,
+  is brought forward to the model's step; then it stays for that
+  setup. The step showing is always one of setup's steps. It says how
+  large the download is and that nothing said to Sorello leaves the
+  Mac; the General screen says where it comes from.
   Its button starts the download. Once it has started, the user
   can go on, and it continues behind the later steps. The test has a text
   field of its own with keyboard focus, so the dictation is pasted there
