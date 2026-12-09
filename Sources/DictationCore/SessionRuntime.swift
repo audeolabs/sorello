@@ -58,6 +58,12 @@ public final class SessionRuntime: TriggerHandling {
     /// Again.
     @ObservationIgnored public var willInsert: InsertionHook?
 
+    /// Called once for every dictation, when its `startCapture` is performed (before the microphone has started,
+    /// which may still fail), with its id and the app in front read for it. Read the dictation from here, never from
+    /// `state`, which may have moved on to a later one by then. When the dictation leaves the session,
+    /// `onCompletion` follows for it.
+    @ObservationIgnored public var onStart: (@MainActor (DictationID, AppIdentity?) -> Void)?
+
     /// Called once for every dictation that leaves the session, however it ends.
     @ObservationIgnored public var onCompletion: (@MainActor (DictationCompletion) -> Void)?
 
@@ -211,11 +217,12 @@ public final class SessionRuntime: TriggerHandling {
 
     // MARK: The dictation's task
 
-    /// Reads the app in front and the text rules, which stay with the dictation, and starts its task.
+    /// Reads the app in front and the text rules, which stay with the dictation, starts its task and reports the
+    /// start.
     private func startCapture(_ id: DictationID, _ request: CaptureRequest) {
         let (finishRequests, finishRequest) = AsyncStream<Void>.makeStream()
-        let dictation = DictationWork(app: ports.frontmostApp.frontmostApp(), textRules: textRules(),
-                                      finishRequest: finishRequest)
+        let app = ports.frontmostApp.frontmostApp()
+        let dictation = DictationWork(app: app, textRules: textRules(), finishRequest: finishRequest)
         dictations[id] = dictation
         let capturing = ports.capture
         let levels = ports.levels
@@ -224,6 +231,7 @@ public final class SessionRuntime: TriggerHandling {
             await SessionRuntime.run(id, request, capturing: capturing, levels: levels,
                                      finishRequests: finishRequests, runtime: runtime)
         }
+        onStart?(id, app)
     }
 
     /// One dictation from the microphone to its transcript, off the main actor. It is the only reader of the

@@ -316,9 +316,15 @@ cancels that phase's timer.
 12. **Notices** expire by their own timer: 1.4 s for information, 4 s for
     errors. Starting a dictation dismisses the notice.
 
-When a dictation leaves the session, the runtime also reports a
-`DictationCompletion` to the app: its id, how it ended, the speech result
-if there was one, and the processed text and flags if composition ran.
+When the runtime performs a dictation's `startCapture`, it reports the
+start to the app (`onStart`): that dictation's id and the app in front it
+read for it. The app learns of a start only this way, never by reading the
+session's state, which may already have moved on to a later dictation by
+the time the effect is performed. When a dictation leaves the session, the
+runtime also reports a `DictationCompletion` to the app: its id, how it
+ended, the speech result if there was one, and the processed text and
+flags if composition ran. A dictation reported as started is reported as
+completed after it.
 Clearing the Run Log also makes the session forget the remembered text.
 
 ### What the pill shows

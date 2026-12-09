@@ -421,11 +421,22 @@ final class FakeMicrophone: MicrophoneAuthorizing {
 }
 
 final class FakeFrontmostApp: FrontmostAppReading {
-    private let app = Mutex<AppIdentity?>(AppIdentity(bundleID: "com.example.notes", name: "Notes"))
+    private struct State {
+        var app: AppIdentity? = AppIdentity(bundleID: "com.example.notes", name: "Notes")
+        /// Answers for the next reads, one each, before `app` is answered again.
+        var upcoming: [AppIdentity?] = []
+    }
 
-    func set(_ app: AppIdentity?) { self.app.withLock { $0 = app } }
+    private let state = Mutex(State())
 
-    @MainActor func frontmostApp() -> AppIdentity? { app.withLock { $0 } }
+    func set(_ app: AppIdentity?) { state.withLock { $0.app = app } }
+
+    /// The next reads answer these, in order; later reads answer the app that was set.
+    func answerNext(_ apps: [AppIdentity?]) { state.withLock { $0.upcoming += apps } }
+
+    @MainActor func frontmostApp() -> AppIdentity? {
+        state.withLock { $0.upcoming.isEmpty ? $0.app : $0.upcoming.removeFirst() }
+    }
 }
 
 final class FakeHistory: HistoryRecording {
