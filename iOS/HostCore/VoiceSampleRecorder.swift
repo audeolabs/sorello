@@ -1,13 +1,33 @@
 import Foundation
 
+/// What a voice sample's capture reports, on main.
+enum VoiceSampleCaptureReport: Equatable, Sendable {
+    /// From the capture thread's pipeline.
+    case event(CaptureEvent)
+    /// The input was lost: an interruption or a media services reset.
+    case inputLost
+    /// Engine `generation` stopped or its configuration changed, within a surviving audio session.
+    case engineFailed(generation: UInt64)
+}
+
 /// "Find strength": one sentence from the microphone, at most `maxDuration`, kept in memory only
-/// (invariant 1). It has its own `MicrophoneCapture` and `DictationSampleBuffer`, so it runs only while
-/// no dictation session holds the microphone, and only in the foreground.
+/// (invariant 1). It has its own capture and `DictationSampleBuffer`, so it runs only while no dictation
+/// session holds the microphone, and only in the foreground. The app makes the capture on the microphone
+/// (`VoiceSampleRecorder()`); tests pass a fake capture and fire the timeouts themselves.
 @MainActor
 final class VoiceSampleRecorder {
     static let maxDuration: TimeInterval = 15
     /// How long `finish()` waits for audio captured before Done that is still in flight.
     static let tailTimeout: TimeInterval = 0.5
+
+    /// Makes the capture for one recording over `buffer`, with the input choice applied. It reports through
+    /// `report` on main.
+    typealias MakeCapture = @MainActor (_ buffer: DictationSampleBuffer, _ useBuiltInMicrophone: Bool,
+                                        _ report: @escaping @MainActor @Sendable (VoiceSampleCaptureReport) -> Void)
+        -> HostCapture
+    /// Runs `body` on main once `interval` has passed, unless the returned closure cancels it first.
+    typealias ScheduleTimeout = @MainActor (_ interval: TimeInterval, _ body: @escaping @MainActor @Sendable () -> Void)
+        -> @MainActor () -> Void
 
     /// The duration cap was reached: the owner should call `finish()`.
     var onLimit: (@MainActor () -> Void)?
@@ -16,30 +36,27 @@ final class VoiceSampleRecorder {
     var onInterrupted: (@MainActor () -> Void)?
 
     private let buffer = DictationSampleBuffer(maxDuration: VoiceSampleRecorder.maxDuration)
-    private var capture: MicrophoneCapture?
+    private let makeCapture: MakeCapture
+    private let scheduleTimeout: ScheduleTimeout
+    private var capture: HostCapture?
     private var requestID: UUID?
     private var generation: UInt64 = 0
     /// Numbers each engine restart, so only the latest one's report counts.
     private var restarts = 0
     private var tailWaiter: CheckedContinuation<Void, Never>?
 
+    init(makeCapture: @escaping MakeCapture, scheduleTimeout: @escaping ScheduleTimeout) {
+        self.makeCapture = makeCapture
+        self.scheduleTimeout = scheduleTimeout
+    }
+
     var level: Float { buffer.level }
-
-    var permission: CapturePermission { MicrophoneCapture.currentPermission }
-
-    func requestPermission() async -> Bool { await MicrophoneCapture.requestRecordPermission() }
 
     /// Returns once the microphone runs and the recording has begun; throws if it could not start, or if `cancel()`
     /// came first.
     func start(useBuiltInMicrophone: Bool) async throws {
         cancel()
-        let capture = MicrophoneCapture(buffer: buffer) { [weak self] event in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.handle(event) } }
-        }
-        capture.setUseBuiltInMicrophone(useBuiltInMicrophone)
-        capture.onInterruption = { [weak self] in self?.interrupted() }
-        capture.onMediaServicesReset = { [weak self] in self?.interrupted() }
-        capture.onFailure = { [weak self] generation in self?.engineFailed(generation) }
+        let capture = makeCapture(buffer, useBuiltInMicrophone) { [weak self] report in self?.handle(report) }
         // Held while it starts, so a `cancel()` meanwhile stops it.
         self.capture = capture
         let running = await withCheckedContinuation { continuation in
@@ -65,9 +82,7 @@ final class VoiceSampleRecorder {
         if !buffer.hasReachedLimit, capture?.isRunning == true {
             await withCheckedContinuation { continuation in
                 tailWaiter = continuation
-                DispatchQueue.main.asyncAfter(deadline: .now() + Self.tailTimeout) { [weak self] in
-                    MainActor.assumeIsolated { self?.resumeTailWaiter() }
-                }
+                _ = scheduleTimeout(Self.tailTimeout) { [weak self] in self?.resumeTailWaiter() }
             }
         }
         // A cancel during the wait has already discarded everything.
@@ -90,6 +105,14 @@ final class VoiceSampleRecorder {
         capture.recordingBoundary()
         capture.stop()
         self.capture = nil
+    }
+
+    private func handle(_ report: VoiceSampleCaptureReport) {
+        switch report {
+        case .event(let event): handle(event)
+        case .inputLost: interrupted()
+        case .engineFailed(let generation): engineFailed(generation)
+        }
     }
 
     private func handle(_ event: CaptureEvent) {
