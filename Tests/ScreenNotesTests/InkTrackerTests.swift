@@ -85,6 +85,19 @@ import Testing
         #expect(tracker.strokes.map { $0.points.first } == [TimedPoint(t: 2, x: 0.1, y: 0.2)])
     }
 
+    @Test func aShiftClickHeardAfterTheSampleThatSawShiftLetGoIsAPinAndHoldsNothing() {
+        var tracker = InkTracker(display: Self.display)
+        tracker.pointer(at: CGPoint(x: 500, y: 250), time: 1, shift: true)
+        tracker.pointer(at: CGPoint(x: 500, y: 250), time: 1.15, shift: false)
+        // The button's events arrive after that sample, the press with ⇧ down as it was then.
+        tracker.buttonDown(at: CGPoint(x: 500, y: 250), time: 1.1, shift: true)
+        tracker.buttonUp(at: CGPoint(x: 500, y: 250), time: 1.2)
+        #expect(tracker.pins == [Pin(number: 1, time: 1.1, x: 0.5, y: 0.5)])
+        Self.draw(&tracker, [CGPoint(x: 100, y: 100), CGPoint(x: 200, y: 100)], from: 2)
+        tracker.pointer(at: CGPoint(x: 200, y: 100), time: 2.1, shift: false)
+        #expect(tracker.strokes.map { $0.points.first } == [TimedPoint(t: 2, x: 0.1, y: 0.2)])
+    }
+
     @Test func aShiftPressThatDrawsInkIsPartOfTheDrawingWhenShiftIsLetGoFirst() {
         var far = InkTracker(display: Self.display)
         far.buttonDown(at: CGPoint(x: 100, y: 100), time: 1, shift: true)
@@ -104,6 +117,57 @@ import Testing
         #expect(near.strokes.count == 1)
         #expect(near.pins.isEmpty, "its hold drew ink, so it is not a pin")
         #expect(near.clicks.isEmpty)
+    }
+
+    @Test func shiftDownAgainDuringAShiftPressDrawsOrLeavesItAPin() {
+        var still = InkTracker(display: Self.display)
+        still.buttonDown(at: CGPoint(x: 500, y: 250), time: 1, shift: true)
+        still.pointer(at: CGPoint(x: 500, y: 250), time: 1.05, shift: false)
+        still.pointer(at: CGPoint(x: 500, y: 250), time: 1.1, shift: true)
+        still.pointer(at: CGPoint(x: 500, y: 250), time: 1.15, shift: false)
+        still.buttonUp(at: CGPoint(x: 500, y: 250), time: 1.2)
+        #expect(still.pins == [Pin(number: 1, time: 1, x: 0.5, y: 0.5)])
+
+        var drawn = InkTracker(display: Self.display)
+        drawn.buttonDown(at: CGPoint(x: 500, y: 250), time: 1, shift: true)
+        drawn.pointer(at: CGPoint(x: 500, y: 250), time: 1.05, shift: false)
+        Self.draw(&drawn, [CGPoint(x: 500, y: 250), CGPoint(x: 600, y: 250)], from: 1.1)
+        drawn.pointer(at: CGPoint(x: 600, y: 250), time: 1.2, shift: false)
+        drawn.buttonUp(at: CGPoint(x: 600, y: 250), time: 1.3)
+        #expect(drawn.strokes.count == 1)
+        #expect(drawn.pins.isEmpty && drawn.clicks.isEmpty, "its hold drew ink")
+    }
+
+    @Test func aShiftPressDraggedAfterShiftIsLetGoIsAClick() {
+        var tracker = InkTracker(display: Self.display)
+        tracker.buttonDown(at: CGPoint(x: 100, y: 100), time: 1, shift: true)
+        tracker.pointer(at: CGPoint(x: 100, y: 100), time: 1.05, shift: false)
+        tracker.pointer(at: CGPoint(x: 200, y: 100), time: 1.1, shift: false)
+        tracker.buttonUp(at: CGPoint(x: 100, y: 100), time: 1.15)
+        #expect(tracker.clicks == [Click(time: 1, x: 0.1, y: 0.2)], "it went 100 pt and back, too far for a pin")
+        #expect(tracker.pins.isEmpty && tracker.strokes.isEmpty)
+
+        // Its hold drew no ink, so ink drawn with ⇧ pressed again before the button comes up does not undo the click.
+        var drawnAfter = InkTracker(display: Self.display)
+        drawnAfter.buttonDown(at: CGPoint(x: 100, y: 100), time: 1, shift: true)
+        drawnAfter.pointer(at: CGPoint(x: 100, y: 100), time: 1.05, shift: false)
+        drawnAfter.pointer(at: CGPoint(x: 300, y: 100), time: 1.1, shift: false)
+        Self.draw(&drawnAfter, [CGPoint(x: 300, y: 100), CGPoint(x: 400, y: 100)], from: 1.2)
+        drawnAfter.pointer(at: CGPoint(x: 400, y: 100), time: 1.3, shift: false)
+        drawnAfter.buttonUp(at: CGPoint(x: 400, y: 100), time: 1.4)
+        #expect(drawnAfter.clicks == [Click(time: 1, x: 0.1, y: 0.2)])
+        #expect(drawnAfter.strokes.count == 1 && drawnAfter.pins.isEmpty)
+    }
+
+    @Test func aShiftClickBetweenSamplesLeavesTheFingerFree() {
+        // ⇧ went down and up between two samples, around the whole click; no sample saw it.
+        var tracker = InkTracker(display: Self.display)
+        tracker.pointer(at: CGPoint(x: 500, y: 250), time: 1, shift: false)
+        tracker.buttonDown(at: CGPoint(x: 500, y: 250), time: 1.002, shift: true)
+        tracker.buttonUp(at: CGPoint(x: 500, y: 250), time: 1.008)
+        #expect(tracker.pins.count == 1)
+        Self.touch(&tracker, [CGPoint(x: 100, y: 100), CGPoint(x: 200, y: 100)], from: 2)
+        #expect(tracker.strokes.map { $0.points.first } == [TimedPoint(t: 2, x: 0.1, y: 0.2)])
     }
 
     @Test func aShiftPressThatMovesOrLastsTooLongIsNoPin() {
@@ -250,6 +314,16 @@ import Testing
         tracker.pointer(at: CGPoint(x: 200, y: 100), time: 1.2, shift: false)
         #expect(tracker.strokes.map { $0.points.first } == [TimedPoint(t: 1, x: 0.1, y: 0.2)])
         #expect(tracker.pins.isEmpty)
+    }
+
+    @Test func aFingerDrawsNothingWhileAShiftPressIsDown() {
+        var tracker = InkTracker(display: Self.display)
+        tracker.buttonDown(at: CGPoint(x: 500, y: 250), time: 1, shift: true)
+        tracker.pointer(at: CGPoint(x: 500, y: 250), time: 1.05, shift: false)
+        Self.touch(&tracker, [CGPoint(x: 100, y: 100), CGPoint(x: 200, y: 100)], from: 1.1)
+        tracker.buttonUp(at: CGPoint(x: 500, y: 250), time: 1.2)
+        #expect(tracker.strokes.isEmpty)
+        #expect(tracker.pins == [Pin(number: 1, time: 1, x: 0.5, y: 0.5)])
     }
 
     @Test func shiftDrawsNothingWhileAFingerIsDownAndAShiftClickIsAClick() {

@@ -1819,8 +1819,9 @@ one input it does take (below, "Touch").
   under the pointer never takes its clicks. A finger's touch is not a
   click of the note, and on a display without touch there is no
   catcher.
-  One thing draws at a time: a finger is ignored while ⇧ is held, and
-  while a finger is down ⇧ draws nothing and a ⇧-click is a click.
+- **One at a time.** One thing draws at a time: a finger is ignored
+  while ⇧ is held or a ⇧-press is down, and while a finger is down ⇧
+  draws nothing and a ⇧-click is a click.
 - **Undo.** ⌘Z while a note records removes its last stroke or pin, which
   then appears nowhere. The shortcut adapter consumes ⌘Z only then
   (`undoPressed`, which the session never sees); otherwise ⌘Z goes on to

@@ -11,8 +11,8 @@ import Foundation
 ///   later in the same hold, or one during which it draws ink, is drawing.
 /// - Any other left click is a click.
 /// - On a touch screen a finger draws without ⇧: a drag is a stroke, a short small tap a pin. One finger at a time.
-/// - One thing draws at a time: a finger is ignored while ⇧ is held, and while a finger is down ⇧ draws nothing and a
-///   ⇧-click is a click.
+/// - One thing draws at a time: a finger is ignored while ⇧ is held or a ⇧-press is down, and while a finger is down
+///   ⇧ draws nothing and a ⇧-click is a click.
 /// - `undo` removes the last stroke or pin.
 public struct InkTracker: Sendable {
     /// Shorter than this, in points, a ⇧ hold's path is not ink.
@@ -61,14 +61,15 @@ public struct InkTracker: Sendable {
         var isInk: Bool { length >= InkTracker.minimumInk }
     }
 
-    /// What is drawing now. One thing draws at a time: a finger, or the pointer with ⇧; whichever began first keeps
-    /// it until it ends.
+    /// What is drawing now. One thing draws at a time: a finger, or the pointer with ⇧ or a ⇧-press; whichever began
+    /// first keeps it until it ends.
     private enum Gesture {
         case idle
         case touch(Touch)
         /// ⇧ is held.
         case hold(Hold)
-        /// ⇧ was let go while a press that may be a pin was down, and the hold drew no ink.
+        /// A press that may be a pin, with ⇧ not held: let go while the button was down, before the hold drew ink, or
+        /// not yet seen held by a sample.
         case press(Press)
     }
 
@@ -94,6 +95,7 @@ public struct InkTracker: Sendable {
 
     /// A finger touched the screen at `point`. Ignored while anything else is drawing.
     public mutating func touchBegan(at point: CGPoint, time: Double) {
+        settlePress(at: time)
         guard case .idle = gesture else { return }
         gesture = .touch(Touch(path: [fraction(point, time)], at: point, time: time, last: point))
     }
@@ -128,15 +130,19 @@ public struct InkTracker: Sendable {
     public mutating func pointer(at point: CGPoint, time: Double, shift: Bool) {
         defer { last = point }
         let here = fraction(point, time)
+        if case .press(var press) = gesture {
+            press.farthest = max(press.farthest, distance(press.at, point))
+            gesture = .press(press)
+            settlePress(at: time)
+        }
         switch gesture {
         case .touch:
             return
         case .idle:
             if shift { gesture = .hold(Hold(path: [here])) }
-        case .press(var press):
-            press.farthest = max(press.farthest, distance(press.at, point))
+        case .press(let press):
             // ⇧ down again while the button is still down: a new hold, in which the press may still be a pin.
-            gesture = shift ? .hold(Hold(path: [here], press: press)) : .press(press)
+            if shift { gesture = .hold(Hold(path: [here], press: press)) }
         case .hold(var hold):
             if var press = hold.press {
                 press.farthest = max(press.farthest, distance(press.at, point))
@@ -163,20 +169,26 @@ public struct InkTracker: Sendable {
         let press = Press(time: time, at: point)
         switch gesture {
         case .idle where shift, .press where shift:
-            gesture = .hold(Hold(path: [fraction(point, time)], press: press))
+            // ⇧ was down at the press, but the samples have not shown it held, or have shown it let go since (a
+            // button's event can arrive after them): nothing is held until a sample shows ⇧ down.
+            gesture = .press(press)
+            return
         case .hold(var hold) where shift:
             if !hold.isInk { hold.press = press }
             gesture = .hold(hold)
-        default:
-            // A press without ⇧, or while a finger draws, is a click. A press whose button up was missed is no pin.
-            switch gesture {
-            case .press: gesture = .idle
-            case .hold(var hold): hold.press = nil; gesture = .hold(hold)
-            case .idle, .touch: break
-            }
-            let place = fraction(point, time)
-            clicks.append(Click(time: time, x: place.x, y: place.y))
+            return
+        // A press whose button up was missed is no pin.
+        case .hold(var hold):
+            hold.press = nil
+            gesture = .hold(hold)
+        case .press:
+            gesture = .idle
+        case .idle, .touch:
+            break
         }
+        // A press without ⇧, or while a finger draws, is a click.
+        let place = fraction(point, time)
+        clicks.append(Click(time: time, x: place.x, y: place.y))
     }
 
     /// The left button came up at `point`.
@@ -206,6 +218,16 @@ public struct InkTracker: Sendable {
         made.append(.pin)
         // The movement before the pin is not the start of a stroke.
         if case .hold = gesture { gesture = .hold(Hold(path: [fraction(point, time)])) }
+    }
+
+    /// A press with ⇧ let go, already too far or too long for a pin, and whose hold drew no ink, is a click now, where
+    /// and when the button went down, whatever happens before the button comes up.
+    private mutating func settlePress(at time: Double) {
+        guard case .press(let press) = gesture,
+              press.farthest >= Self.pinSlop || time - press.time >= Self.pinDuration else { return }
+        gesture = .idle
+        let place = fraction(press.at, press.time)
+        clicks.append(Click(time: press.time, x: place.x, y: place.y))
     }
 
     /// Removes the last stroke or pin. Returns whether there was one.
