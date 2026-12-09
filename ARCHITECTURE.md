@@ -39,7 +39,11 @@ two apps share and what keeps them apart.
   "press enter" presses Return after the paste. Prompt style prefixes the
   text with a tag so an AI agent knows it was dictated; the double tap of
   Hold to Talk can be set to start one, in place of a hands-free dictation.
-  All of these are small deterministic rules.
+  An experiment in Labs (section 8, "Windows") writes a scientific unit
+  said right after a number as its symbol: "5 milliliters" becomes "5 ml",
+  "10 microns" "10 μm", "milligrams per milliliter" "mg/ml". It runs after
+  numbers and before spoken delimiters, and `SpokenUnitFormatter` says
+  exactly what it changes. All of these are small deterministic rules.
 - **Dictionary.** Names and terms bias the recognizer, each with its own
   strength, optionally limited to chosen apps. When the user corrects a
   word right after a dictation, Sorello can offer to add it.
@@ -68,7 +72,7 @@ Sendable` without a comment that says which lock or queue makes it safe.
 | Module | Kind | Depends on | Holds |
 |---|---|---|---|
 | `DictationCore` | neutral, pure | nothing | The session state machine, its runtime, the ports every adapter implements, and `Diagnostics` |
-| `TextRules` | neutral, pure | nothing | Numbers, spoken delimiters, macros, prompt tag, insertion-context fitting |
+| `TextRules` | neutral, pure | nothing | Numbers, scientific units, spoken delimiters, macros, prompt tag, insertion-context fitting |
 | `DictionaryKit` | neutral | nothing | Entries, validation, tokenizer, bias graph, casing, correction decisions and the correction watch, the `TextFieldReading` protocol it reads text through, the dictionary file |
 | `DesignCore` | neutral, pure | nothing | Palette, dot wave, level meter, pill geometry, motion constants, the mark |
 | `SpeechEngine` | neutral | `DictationCore`, `DictionaryKit` | The model's pin, download and store, feature front end, Core ML encoder, decoder, chunked streaming |
@@ -1113,7 +1117,10 @@ which `SorelloSnapshots` writes.
   never changes, so it survives an update; an experiment that leaves Labs,
   to General or out of the app, takes its row with it. With no
   experiments, the section says there are none. Labs is the Mac app's;
-  the iPhone app has none.
+  the iPhone app has none. The experiments, in order:
+  - *Scientific units as symbols* (`spokenUnits`): section 1, "Rules, not
+    a language model". Like every text rule it applies to dictations, a
+    Run Log retry, a transcribed file and the `sorello` command.
 - **Setup**: welcome, the speech model, microphone, Accessibility,
   shortcut, and a live test. The model's step is there only when the
   model is not on the Mac as setup opens, or when setup, already open,

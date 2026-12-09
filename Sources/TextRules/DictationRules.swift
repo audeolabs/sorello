@@ -11,16 +11,20 @@ public struct TextRuleOptions: Sendable, Equatable {
     public var spokenNumbers: Bool
     /// Spoken pairs such as "quote … end quote" become punctuation (`SpokenDelimiterFormatter`).
     public var spokenDelimiters: Bool
+    /// A scientific unit said after a number becomes its symbol: "5 milliliters" → "5 ml" (`SpokenUnitFormatter`).
+    /// A Labs experiment on the Mac, off unless asked for.
+    public var spokenUnits: Bool
     /// Put before a prompt-style dictation so an AI agent reading it knows it was dictated. Trimmed; an empty tag
     /// adds nothing.
     public var promptTag: String
 
     public init(macros: [VoiceMacro] = [], pressEnterCommand: Bool, spokenNumbers: Bool, spokenDelimiters: Bool,
-                promptTag: String) {
+                spokenUnits: Bool = false, promptTag: String) {
         self.macros = macros
         self.pressEnterCommand = pressEnterCommand
         self.spokenNumbers = spokenNumbers
         self.spokenDelimiters = spokenDelimiters
+        self.spokenUnits = spokenUnits
         self.promptTag = promptTag
     }
 }
@@ -63,8 +67,9 @@ public enum DictationRules {
     ///    is removed and sets `pressEnter`. What is left is `spoken`.
     /// 2. If `spoken` is exactly a macro's command (`VoiceMacro.matchKey`), the macro's saved text, trimmed, is the
     ///    result. Saved text is the user's own words: it is not fitted to the cursor and never tagged.
-    /// 3. Otherwise spoken numbers, then spoken delimiters, are applied; the result is fitted to `before` and
-    ///    `after` (`InsertionContextFormatter`); and in prompt style the tag goes in front of the fitted words.
+    /// 3. Otherwise spoken numbers, then units, then spoken delimiters, are applied; the result is fitted to
+    ///    `before` and `after` (`InsertionContextFormatter`); and in prompt style the tag goes in front of the fitted
+    ///    words.
     ///    The tag is never inserted alone.
     ///
     /// `before` and `after` are the text either side of the cursor, nil when they could not be read.
@@ -88,7 +93,9 @@ public enum DictationRules {
         }
 
         let numbered = options.spokenNumbers ? SpokenNumberFormatter.format(spoken) : spoken
-        let dictated = options.spokenDelimiters ? SpokenDelimiterFormatter.format(numbered) : numbered
+        let measured = options.spokenUnits
+            ? SpokenUnitFormatter.format(numbered, numberWords: options.spokenNumbers) : numbered
+        let dictated = options.spokenDelimiters ? SpokenDelimiterFormatter.format(measured) : measured
         let tag = promptStyle ? options.promptTag.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         let text = InsertionContextFormatter.text(for: dictated, prefix: tag, before: before, after: after)
         return TextRuleResult(heard: transcript, spoken: spoken, text: text, pressEnter: pressEnter,

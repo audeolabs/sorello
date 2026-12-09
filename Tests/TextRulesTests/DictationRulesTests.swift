@@ -9,10 +9,10 @@ import TextRules
     private let macro = VoiceMacro(command: "Blue Bird", text: "Synthetic replacement.")
 
     private func process(_ transcript: String, macros: [VoiceMacro] = [], pressEnter: Bool = true,
-                         numbers: Bool = false, delimiters: Bool = true, promptTag: String? = nil,
-                         before: String? = nil, after: String? = nil) -> TextRuleResult {
+                         numbers: Bool = false, delimiters: Bool = true, units: Bool = false,
+                         promptTag: String? = nil, before: String? = nil, after: String? = nil) -> TextRuleResult {
         let options = TextRuleOptions(macros: macros, pressEnterCommand: pressEnter, spokenNumbers: numbers,
-                                      spokenDelimiters: delimiters, promptTag: promptTag ?? "")
+                                      spokenDelimiters: delimiters, spokenUnits: units, promptTag: promptTag ?? "")
         return DictationRules.process(transcript, options: options, promptStyle: promptTag != nil,
                                       before: before, after: after)
     }
@@ -114,6 +114,32 @@ import TextRules
         #expect(enabled.spoken == "Step three takes twenty minutes.")
         #expect(process("Step three takes twenty minutes.", numbers: false).text
             == "Step three takes twenty minutes.")
+    }
+
+    // MARK: Scientific units (Labs)
+
+    @Test func unitsFollowTheirSettingAndAreOffUnlessAskedFor() {
+        #expect(process("Add twenty milliliters.", numbers: true, units: true).text == "Add 20 ml.")
+        #expect(process("Add twenty milliliters.", numbers: true).text == "Add 20 milliliters.")
+        #expect(TextRuleOptions(pressEnterCommand: true, spokenNumbers: true, spokenDelimiters: true, promptTag: "")
+            .spokenUnits == false)
+    }
+
+    /// Small number words are digits before a symbol only while numbers are written as digits.
+    @Test func unitsAfterNumberWordsFollowTheNumbersSetting() {
+        #expect(process("five milliliters", numbers: true, units: true).text == "5 ml")
+        #expect(process("five milliliters", numbers: false, units: true).text == "five milliliters")
+        #expect(process("5 milliliters", numbers: false, units: true).text == "5 ml")
+    }
+
+    @Test func unitsComposeWithTheOtherRules() {
+        let result = process("Quote two point five milligrams per milliliter end quote, press enter.", numbers: true,
+                             units: true, promptTag: "[dictated]")
+        #expect(result.text == "[dictated] \"2.5 mg/ml\"")
+        #expect(result.spoken == "Quote two point five milligrams per milliliter end quote")
+        #expect(result.pressEnter && result.addedPromptTag)
+        let macro = VoiceMacro(command: "five meters", text: "Synthetic text.")
+        #expect(process("Five meters.", macros: [macro], numbers: true, units: true).text == "Synthetic text.")
     }
 
     @Test func everyRuleComposes() {

@@ -7,6 +7,7 @@ extension TextRuleOptions {
     @MainActor
     public init(settings: SettingsStore, macros: [VoiceMacro]) {
         self.init(macros: macros, pressEnterCommand: settings.pressEnterCommand, spokenNumbers: settings.spokenNumbers,
-                  spokenDelimiters: settings.spokenDelimiters, promptTag: settings.promptTag)
+                  spokenDelimiters: settings.spokenDelimiters, spokenUnits: settings.spokenUnits,
+                  promptTag: settings.promptTag)
     }
 }

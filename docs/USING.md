@@ -122,6 +122,12 @@ the ones already there, so use Clear All for that.
 Labs, in Settings, holds experiments: features that work but aren't ready for everyone, and may change or be removed
 in a later version. Each is off until you turn it on, and turning it off puts things back as they were.
 
+- **Scientific units as symbols.** A unit said right after a number is written as its symbol: "Add five milliliters"
+  becomes "Add 5 ml", "ten microns" becomes "10 μm", "thirty seven degrees Celsius" becomes "37 °C", and "two
+  milligrams per milliliter" becomes "2 mg/ml". It knows units of length, volume, mass, amount, concentration and
+  temperature, and seconds, minutes and hours after "per". A unit with no number before it, as in "the meter
+  reading", stays a word. With "Numbers as digits" off, only numbers already said as digits count.
+
 ### Other settings
 
 On the General screen: which microphone to use (the system default unless you choose one), and whether Sorello

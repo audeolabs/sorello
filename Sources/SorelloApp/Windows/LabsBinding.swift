@@ -8,7 +8,14 @@ struct Lab {
     let setting: ReferenceWritableKeyPath<SettingsStore, Bool>
 
     /// Every experiment, in the order Labs lists them.
-    static var all: [Lab] { [] }
+    static var all: [Lab] {
+        [Lab(experiment: LabExperiment(
+                id: "spokenUnits",
+                title: String(localized: "Scientific units as symbols"),
+                detail: String(localized: "“5 milliliters” becomes “5 ml”, and “10 microns” “10 μm”."),
+                symbol: "ruler"),
+             setting: \.spokenUnits)]
+    }
 }
 
 extension WindowModels {

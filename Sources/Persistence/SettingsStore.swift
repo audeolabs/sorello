@@ -58,6 +58,12 @@ public final class SettingsStore {
         didSet { Keys.spokenDelimiters.write(spokenDelimiters, to: defaults) }
     }
 
+    /// Write a scientific unit said after a number as its symbol, "5 milliliters" as "5 ml". A Labs experiment, off by
+    /// default.
+    public var spokenUnits: Bool {
+        didSet { Keys.spokenUnits.write(spokenUnits, to: defaults) }
+    }
+
     /// A trailing "press enter" presses Return after the paste. Off by default.
     public var pressEnterCommand: Bool {
         didSet { Keys.pressEnterCommand.write(pressEnterCommand, to: defaults) }
@@ -116,6 +122,7 @@ public final class SettingsStore {
         restoreClipboard = Keys.restoreClipboard.read(from: defaults)
         spokenNumbers = Keys.spokenNumbers.read(from: defaults)
         spokenDelimiters = Keys.spokenDelimiters.read(from: defaults)
+        spokenUnits = Keys.spokenUnits.read(from: defaults)
         pressEnterCommand = Keys.pressEnterCommand.read(from: defaults)
         doubleTap = Keys.doubleTap.read(from: defaults)
         promptTag = Keys.promptTag.read(from: defaults)
@@ -164,6 +171,7 @@ enum Keys {
     static let restoreClipboard = PlainKey("restoreClipboard", default: true)
     static let spokenNumbers = PlainKey("spokenNumbers", default: true)
     static let spokenDelimiters = PlainKey("spokenDelimiters", default: false)
+    static let spokenUnits = PlainKey("spokenUnits", default: false)
     static let pressEnterCommand = PlainKey("pressEnterCommand", default: false)
     static let doubleTap = PlainKey<DoubleTapAction>("doubleTap", default: .handsFree)
     static let promptTag = PlainKey("promptTag", default: "[dictated]")
