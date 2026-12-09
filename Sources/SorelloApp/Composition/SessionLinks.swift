@@ -43,25 +43,6 @@ final class TriggerRelay: TriggerHandling {
     }
 }
 
-/// The app in front, read by the session once, as each dictation starts (`SessionEffect.startCapture`). The reading
-/// is also told to `onRead`, which is how the app learns that a dictation started and where it is going: the
-/// correction coordinator needs both, and the session reports neither until the dictation ends.
-@MainActor
-final class NotingFrontmostApp: FrontmostAppReading {
-    private let reader: any FrontmostAppReading
-    var onRead: (@MainActor (AppIdentity?) -> Void)?
-
-    init(_ reader: any FrontmostAppReading) {
-        self.reader = reader
-    }
-
-    func frontmostApp() -> AppIdentity? {
-        let app = reader.frontmostApp()
-        onRead?(app)
-        return app
-    }
-}
-
 /// Where the pill is drawn. The real one is `PillOverlayController`; tests record what it was shown.
 @MainActor
 protocol PillPresenting: AnyObject {

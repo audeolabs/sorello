@@ -100,8 +100,8 @@ final class CorrectionCoordinator {
 
     // MARK: - A dictation's life
 
-    /// A dictation started recording, into `app`. Called when the session reads the app in front, which it does
-    /// once, as the dictation starts.
+    /// A dictation started recording, into `app`. Called from the session's `onStart`, with the app in front it
+    /// read for that dictation.
     func dictationStarted(_ id: DictationID, app: AppIdentity?) {
         withdraw()
         stopCorrectionWork()

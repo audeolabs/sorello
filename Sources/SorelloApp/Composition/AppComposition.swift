@@ -132,9 +132,8 @@ final class AppComposition {
         self.pill = pill
 
         let live = self.live
-        let frontmost = NotingFrontmostApp(platform.frontmostApp)
         let ports = SessionPorts(capture: platform.capture, speech: speech, inserter: platform.inserter,
-                                 microphone: platform.microphone, frontmostApp: frontmost, history: history,
+                                 microphone: platform.microphone, frontmostApp: platform.frontmostApp, history: history,
                                  levels: LevelFeedSink(feed: levels), clock: platform.clock)
         let runtime = SessionRuntime(
             ports: ports,
@@ -173,10 +172,7 @@ final class AppComposition {
         self.notes = notes
         relay.notes = notes
 
-        frontmost.onRead = { [weak runtime, weak corrections] app in
-            guard let id = runtime?.state.capture.live?.id else { return }
-            corrections?.dictationStarted(id, app: app)
-        }
+        runtime.onStart = { [weak corrections] id, app in corrections?.dictationStarted(id, app: app) }
         runtime.willInsert = { [weak corrections] id, _, destination in
             await corrections?.willInsert(id, destination: destination)
         }

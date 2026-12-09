@@ -41,6 +41,31 @@ struct RuntimeTests {
         rig.expectAllReleased()
     }
 
+    @Test func eachStartIsReportedWithItsOwnDictationAndAppEvenWhenTheSessionHasMovedOn() async throws {
+        let rig = Rig()
+        let mail = AppIdentity(bundleID: "com.example.mail", name: "Mail")
+        let notes = AppIdentity(bundleID: "com.example.notes", name: "Notes")
+        rig.app.answerNext([mail, notes])
+        // Press, a chord that abandons it, and a new press, all decided before the runtime performs any effect.
+        rig.runtime.handle(.holdPressed, at: rig.clock.now)
+        rig.runtime.handle(.holdAbandoned, at: rig.clock.now + 0.05)
+        rig.runtime.handle(.holdPressed, at: rig.clock.now + 0.1)
+        #expect(rig.lifecycle.isEmpty, "handle only decides; the starts are reported as their effects are performed")
+        #expect(rig.runtime.state.capture.live?.id == id2, "the session is on the second dictation already")
+
+        await eventually("both starts") { rig.lifecycle.count == 3 }
+        #expect(rig.lifecycle == [.started(id1, app: mail), .completed(id1), .started(id2, app: notes)])
+        #expect(rig.speech.options.map(\.appBundleID) == ["com.example.mail", "com.example.notes"])
+
+        rig.runtime.handle(.cancelPressed, at: rig.clock.now + 0.2)
+        await eventually("the second discard") { rig.completions.count == 2 }
+        #expect(rig.lifecycle.last == .completed(id2))
+        await eventually("both captures let go") {
+            rig.capturing.captures.count == 2 && rig.capturing.captures.allSatisfy(\.isReleased)
+        }
+        rig.expectAllReleased()
+    }
+
     @Test func aStopWhoseLastChunkIsStillQueuedIsTranscribedWhole() async throws {
         let rig = Rig()
         rig.runtime.handle(.togglePressed, at: rig.clock.now)
@@ -402,6 +427,8 @@ final class Rig {
     let rules: Shared<any TranscriptProcessing>
     let hookCalls: Recorded<HookCall>
     private(set) var completions: [DictationCompletion] = []
+    /// What `onStart` and `onCompletion` reported, in the order they reported it.
+    private(set) var lifecycle: [Lifecycle] = []
     let runtime: SessionRuntime
 
     init(microphone access: MicrophoneAccess = .granted, autoResult: Result<SpeechResult, SpeechFailure>? = nil) {
@@ -422,7 +449,11 @@ final class Rig {
             if case .cursor(_, let token?) = destination { field = token.value as? String }
             hookCalls.append(HookCall(id: id, processed: processed, field: field))
         }
-        runtime.onCompletion = { [weak self] completion in self?.completions.append(completion) }
+        runtime.onStart = { [weak self] id, app in self?.lifecycle.append(.started(id, app: app)) }
+        runtime.onCompletion = { [weak self] completion in
+            self?.completions.append(completion)
+            self?.lifecycle.append(.completed(completion.id))
+        }
         runtime.start()
     }
 
@@ -475,6 +506,11 @@ final class Rig {
                 sourceLocation: sourceLocation)
         #expect(runtime.state.output == .free, sourceLocation: sourceLocation)
     }
+}
+
+enum Lifecycle: Equatable {
+    case started(DictationID, app: AppIdentity?)
+    case completed(DictationID)
 }
 
 struct HookCall: Equatable, Sendable {
