@@ -1791,9 +1791,10 @@ one input it does take (below, "Touch").
   ends; in the note it stays.
 - **Pins.** A click made while ⇧ is held, before that hold has drawn any
   ink, drops a numbered pin where the button went down, if the press
-  moved less than 12 pt and lasted less than 1 s. The overlay shows a
-  brief ring there. A click later in the same hold is part of the
-  drawing.
+  moved less than 12 pt and lasted less than 1 s. ⇧ must be down when
+  the button goes down, and may be let go before it comes up. The
+  overlay shows a brief ring there. A click later in the same hold, or
+  one during which the hold draws ink, is part of the drawing.
 - **Clicks.** Any other left click on the recorded display, in another
   app, is recorded with its place and time, a ⇧-press too long or too far
   for a pin included, unless its hold drew ink. It is not drawn. Clicks
@@ -1818,6 +1819,8 @@ one input it does take (below, "Touch").
   under the pointer never takes its clicks. A finger's touch is not a
   click of the note, and on a display without touch there is no
   catcher.
+  One thing draws at a time: a finger is ignored while ⇧ is held, and
+  while a finger is down ⇧ draws nothing and a ⇧-click is a click.
 - **Undo.** ⌘Z while a note records removes its last stroke or pin, which
   then appears nowhere. The shortcut adapter consumes ⌘Z only then
   (`undoPressed`, which the session never sees); otherwise ⌘Z goes on to
