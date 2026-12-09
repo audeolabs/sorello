@@ -1128,6 +1128,12 @@ the microphone.
     microphone permission it needs the app (`needsApp(.microphone)`); otherwise
     capture starts in the background (`startedInBackground`), and a capture
     start that fails ends the session and the note (`needsApp(.foreground)`).
+    That press answers for its own start, as the session control's does: when
+    the user's End or a later start ended or replaced its session before the
+    capture reported, it returns `stopped`; when a stop (a later press, the
+    keyboard's) stopped its note, the session it started goes on and it
+    returns `startedInBackground`, so the session still gets its activity; a
+    note that ended on its own meanwhile returns `failed` with why.
     After `startedInBackground` the caller shows the session's Live Activity,
     or calls `noteNeedsForeground`, which ends the session as the user's End,
     and the note with it (`needsApp(.liveActivity)`). A start that needs the
@@ -2101,6 +2107,13 @@ Control Center or on the Lock Screen.
     the start needs the foreground. Otherwise the model starts preparing and
     capture starts in the background; a capture start that fails ends the
     session as a failed start, and the start needs the foreground.
+  - A background start's press returns once its capture start has reported,
+    and answers for that start only: `startedInBackground` while the session
+    it started is the current one; the start needs the foreground only when
+    that session ended for a reason other than the user's End and no session
+    started since. When the user's End (another press included) ended it, or
+    a later start replaced it, the press returns `ended`, and nothing is
+    remembered for the app's arrival.
 - **Its Live Activity is required.** After a background start, the controller
   lets the Live Activity driver start the activity (`mayStart`) and waits for
   ActivityKit's answer (`settle()`) before the intent returns. With Live

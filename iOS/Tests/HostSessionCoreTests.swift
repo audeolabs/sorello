@@ -33,6 +33,7 @@ enum HostSessionCoreTests {
             ("aRecoveryReportAfterAnInterruptionIsIgnored", isolated(testARecoveryReportAfterAnInterruptionIsIgnored)),
             ("aLateReconfigurationFailureEndsTheSession", isolated(testALateReconfigurationFailureEndsTheSession)),
             ("controlAnswersOnceTheBackgroundStartReports", isolated(testControlAnswersOnceTheBackgroundStartReports)),
+            ("controlPressAnswersForItsOwnBackgroundStart", isolated(testControlPressAnswersForItsOwnBackgroundStart)),
             ("aChoiceMadeWhileStartingAppliesOnceActive", isolated(testAChoiceMadeWhileStartingAppliesOnceActive)),
             ("starvedEngineIsRestartedThenGivenUp", isolated(testStarvedEngineIsRestartedThenGivenUp)),
             ("stalledRecordingFails", isolated(testStalledRecordingFails)),
@@ -892,6 +893,90 @@ enum HostSessionCoreTests {
         TestSupport.expectEqual(outcome, .needsForeground)
         TestSupport.expectEqual(h.core.session, .inactive)
         h.clock.controlRunning = false
+    }
+
+    /// A press answers for its own background start only. A second press, or the user's End, that ends the session
+    /// before its capture reports leaves the first press done: nothing waits for the app's arrival. A start that ended
+    /// for any other reason meanwhile failed, and needs the foreground.
+    @MainActor
+    private static func testControlPressAnswersForItsOwnBackgroundStart() {
+        let h = CoreHarness(launch: false)
+        defer { h.cleanup() }
+        h.clock.isForeground = false
+        h.core.launch()
+        h.capture.defersCompletions = true
+        var first: SessionControlOutcome?
+
+        /// Presses the control and leaves the press waiting for its capture start.
+        func pressAndWait() {
+            first = nil
+            h.clock.controlRunning = true
+            Task { @MainActor in first = await h.core.controlToggleSession() }
+            _ = TestSupport.waitUntil(timeout: 2) { h.capture.pendingRequests > 0 }
+            h.clock.controlRunning = false
+            TestSupport.expectEqual(h.core.session, .starting)
+            TestSupport.expectEqual(first, nil)
+        }
+
+        func expectFirstPress(_ expected: SessionControlOutcome) {
+            TestSupport.expect(TestSupport.waitUntil(timeout: 2) { first != nil }, "the first press never returned")
+            TestSupport.expectEqual(first, expected)
+        }
+
+        /// The app's arrival in front within the window starts nothing, then it goes back to the background.
+        func expectNothingRemembered() {
+            let starts = h.capture.startCount
+            h.clock.now += 1
+            h.clock.isForeground = true
+            h.core.appDidBecomeActive()
+            TestSupport.expectEqual(h.core.session, .inactive)
+            TestSupport.expectEqual(h.capture.startCount, starts)
+            h.clock.isForeground = false
+            h.core.foregroundChanged()
+        }
+
+        // A second press ends the session while the first waits.
+        pressAndWait()
+        TestSupport.expectEqual(h.control(), .ended)
+        expectFirstPress(.ended)
+        h.capture.finishRequests()
+        TestSupport.expectEqual(h.core.session, .inactive)
+        expectNothingRemembered()
+
+        // The user's End does too.
+        pressAndWait()
+        h.core.userEndSession()
+        expectFirstPress(.ended)
+        h.capture.finishRequests()
+        expectNothingRemembered()
+
+        // A start that ended for another reason, then was replaced by a newer session before the press saw it: the
+        // newer session is not the press's to answer for.
+        pressAndWait()
+        h.core.captureInterrupted()
+        h.clock.now += 1
+        h.clock.isForeground = true
+        h.core.userStartSession()
+        expectFirstPress(.ended)
+        TestSupport.expectEqual(h.core.session, .starting)
+        h.capture.finishRequests()
+        TestSupport.expectEqual(h.core.session, .active)
+        h.core.userEndSession()
+        h.clock.isForeground = false
+        h.core.foregroundChanged()
+        expectNothingRemembered()
+
+        // An interruption is not the user's: the start failed, and the app's arrival starts the session.
+        pressAndWait()
+        h.core.captureInterrupted()
+        expectFirstPress(.needsForeground)
+        h.capture.finishRequests()
+        h.clock.now += 1
+        h.clock.isForeground = true
+        h.core.appDidBecomeActive()
+        TestSupport.expectEqual(h.core.session, .starting)
+        h.capture.finishRequests()
+        TestSupport.expectEqual(h.core.session, .active)
     }
 
     /// The microphone choice changes in front while the session starts: it applies as soon as the session is active.
