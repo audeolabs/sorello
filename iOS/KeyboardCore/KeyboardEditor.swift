@@ -1084,6 +1084,8 @@ final class KeyboardEditor {
         neverCorrectWords = Set(neverCorrectStore.add(offer.word).words)
         swipe = nil
         typingSuggestions = nil
+        // Closed, not waiting for a late proxy to show the word: that would bring the strip back.
+        typingSuggestionsAwaitProxy = false
         refreshNextWords()
     }
 

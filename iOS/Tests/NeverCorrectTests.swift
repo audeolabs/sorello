@@ -359,6 +359,7 @@ enum NeverCorrectTests {
         }
     }
 
+    /// The rig predicts no next words, so the bar is left with none (`acceptingShowsTheNextWordsWhereTheyFollow`).
     private static func testAcceptingFromTheStripClosesIt() {
         withStore { store in
             let rig = rig(store, alternatives: ["teh": ["the"]])
@@ -410,6 +411,21 @@ enum NeverCorrectTests {
             TestSupport.expect(rig.editor.neverCorrectOffer != nil, "no offer")
             rig.editor.acceptNeverCorrect()
             TestSupport.expectEqual(rig.editor.neverCorrectOffer, nil)
+            TestSupport.expectEqual(rig.strip, nil)
+        }
+        // A proxy that still shows the correction when the revert is made: once it shows the word, the strip stays closed.
+        withStore { store in
+            let rig = rig(store)
+            rig.corrector.predicted["teh"] = WordPredictions(correction: "the", words: ["the", "ten"], isWord: false)
+            rig.tap("teh")
+            rig.press(.space)
+            rig.document.lateBefore = .some("the ")
+            rig.heldDelete()
+            TestSupport.expectEqual(rig.text, "teh")
+            TestSupport.expect(rig.editor.neverCorrectOffer != nil, "no offer")
+            rig.editor.acceptNeverCorrect()
+            rig.document.lateBefore = nil
+            rig.editor.service(now: rig.tick())
             TestSupport.expectEqual(rig.strip, nil)
         }
     }
