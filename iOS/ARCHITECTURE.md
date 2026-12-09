@@ -1297,7 +1297,12 @@ word's strength from that dictation's audio before it saves it.
   overwritten.
 - **Find strength.** The app records one sentence of at most 15 s, in the
   foreground only and in memory only, with its own `MicrophoneCapture` and
-  `DictationSampleBuffer`. A running dictation session is ended first and
+  `DictationSampleBuffer` (`VoiceSampleRecorder`, HostCore, tested with a fake
+  capture). Done waits for the audio captured before it until the capture
+  reports that recording's tail complete or `tailTimeout` (0.5 s) passes.
+  Nothing left from an earlier recording (its timeout, its capture's reports,
+  an engine restart it asked for) ends a later recording's wait or interrupts
+  it. A running dictation session is ended first and
   started again when the sheet closes, if the app is still in front; it is not
   offered while a dictation is in progress. `SpeechEngine.probeStrength`
   transcribes the samples with the dictionary minus the word, then re-decodes

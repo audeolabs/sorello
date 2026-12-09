@@ -110,6 +110,7 @@ struct SorelloIOSTests {
             ("NoteSearch", NoteSearchTests.tests),
             ("NoteScreens", NoteScreensTests.tests),
             ("NotesLibrary", NotesLibraryTests.tests),
+            ("VoiceSampleRecorder", VoiceSampleRecorderTests.tests),
         ]
         var count = 0
         for (suite, tests) in suites {
