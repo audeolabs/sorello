@@ -156,6 +156,18 @@ public extension RunLogModel {
     }
 }
 
+/// A sample Labs screen: two invented experiments, the first on.
+public extension LabsModel {
+    static func sample() -> LabsModel {
+        LabsModel(experiments: [
+            LabExperiment(id: "sample-tidy", title: "Tidy lists",
+                          detail: "“first … second …” becomes a numbered list.", symbol: "list.number"),
+            LabExperiment(id: "sample-dates", title: "Written dates",
+                          detail: "“the fourth of march” becomes “4 March”.", symbol: "calendar"),
+        ], switches: ["sample-tidy": true])
+    }
+}
+
 /// A sample About screen.
 public extension AboutModel {
     static func sample() -> AboutModel {
@@ -178,7 +190,7 @@ public extension MainWindowModel {
                        transcribe: TranscribeState = .empty) -> MainWindowModel {
         MainWindowModel(section: section, general: .sample(status: status), shortcuts: .sample(),
                         dictionary: .sample(), macros: .sample(), transcribe: .sample(transcribe), runLog: .sample(),
-                        about: .sample())
+                        labs: .sample(), about: .sample())
     }
 }
 

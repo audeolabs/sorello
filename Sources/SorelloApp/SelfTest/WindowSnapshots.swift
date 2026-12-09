@@ -247,6 +247,7 @@ enum WindowSnapshots {
         case .macros: "macros"
         case .transcribe: "transcribe"
         case .runLog: "runlog"
+        case .labs: "labs"
         case .about: "about"
         }
     }

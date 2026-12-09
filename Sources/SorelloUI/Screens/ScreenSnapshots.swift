@@ -60,6 +60,8 @@ public enum ScreenSnapshots {
             main("runlog", height: 760, .sample(section: .runLog)),
             main("runlog-empty", height: 640, window(.runLog) { $0.runLogReplaced(RunLogModel(items: [])) }),
             main("runlog-off", height: 640, window(.runLog) { $0.runLogReplaced(RunLogModel(items: [], isEnabled: false)) }),
+            main("labs", height: 640, .sample(section: .labs)),
+            main("labs-empty", height: 640, window(.labs) { $0.labsReplaced(LabsModel()) }),
             main("about", height: 860, .sample(section: .about)),
             main("about-updates", height: 860, window(.about) { window in
                 window.about.checksForUpdates = true
@@ -217,6 +219,7 @@ private extension MainSection {
         case .macros: "macros"
         case .transcribe: "transcribe"
         case .runLog: "runlog"
+        case .labs: "labs"
         case .about: "about"
         }
     }
@@ -225,26 +228,31 @@ private extension MainSection {
 private extension MainWindowModel {
     func generalReplaced(_ general: GeneralModel) -> MainWindowModel {
         MainWindowModel(section: section, general: general, shortcuts: shortcuts, dictionary: dictionary,
-                        macros: macros, transcribe: transcribe, runLog: runLog, about: about)
+                        macros: macros, transcribe: transcribe, runLog: runLog, labs: labs, about: about)
+    }
+
+    func labsReplaced(_ labs: LabsModel) -> MainWindowModel {
+        MainWindowModel(section: section, general: general, shortcuts: shortcuts, dictionary: dictionary,
+                        macros: macros, transcribe: transcribe, runLog: runLog, labs: labs, about: about)
     }
 
     func shortcutsReplaced(_ shortcuts: ShortcutsModel) -> MainWindowModel {
         MainWindowModel(section: section, general: general, shortcuts: shortcuts, dictionary: dictionary,
-                        macros: macros, transcribe: transcribe, runLog: runLog, about: about)
+                        macros: macros, transcribe: transcribe, runLog: runLog, labs: labs, about: about)
     }
 
     func dictionaryReplaced(_ dictionary: DictionaryModel) -> MainWindowModel {
         MainWindowModel(section: section, general: general, shortcuts: shortcuts, dictionary: dictionary,
-                        macros: macros, transcribe: transcribe, runLog: runLog, about: about)
+                        macros: macros, transcribe: transcribe, runLog: runLog, labs: labs, about: about)
     }
 
     func macrosReplaced(_ macros: MacrosModel) -> MainWindowModel {
         MainWindowModel(section: section, general: general, shortcuts: shortcuts, dictionary: dictionary,
-                        macros: macros, transcribe: transcribe, runLog: runLog, about: about)
+                        macros: macros, transcribe: transcribe, runLog: runLog, labs: labs, about: about)
     }
 
     func runLogReplaced(_ runLog: RunLogModel) -> MainWindowModel {
         MainWindowModel(section: section, general: general, shortcuts: shortcuts, dictionary: dictionary,
-                        macros: macros, transcribe: transcribe, runLog: runLog, about: about)
+                        macros: macros, transcribe: transcribe, runLog: runLog, labs: labs, about: about)
     }
 }

@@ -70,6 +70,7 @@ final class WindowModels {
         connectDictionary()
         connectMacros()
         connectRunLog()
+        connectLabs()
         connectAbout()
         connectSetup()
         player.onStop = { [weak self] in self?.app.live.playingID = nil }
