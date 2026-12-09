@@ -2272,8 +2272,9 @@ Lock Screen.
     in-keyboard dictation runs, and hiding withdraws the in-keyboard one.
   - **Notices** (a failed write, no speech, open Sorello, the dictionary's
     outcomes) are one value: their text, when they end, and whether they
-    name a word sent to the dictionary. Clearing a notice clears all three,
-    and hiding clears a notice that names a word.
+    name a word sent to the dictionary. Clearing a notice clears all three.
+    Hiding takes off the bar a notice that names a word, and one already
+    cleared that the bar may still show.
 - **`HostAppLauncher`** walks the responder chain to the `UIApplication` object
   and calls `open(_:options:completionHandler:)` through the Objective-C
   runtime. It is experimental and an App Review gray area: validate it on

@@ -306,9 +306,9 @@ final class KeyboardDictationClient: ObservableObject {
         levelSampledAt = nil
         lastLevelSequence = nil
         // Hiding forgets the word on its way, and every notice that names it; an outcome that arrives later shows
-        // nothing.
+        // nothing. A notice already cleared can still be on the bar (Undo publishes only itself): it goes too.
         pendingWord = nil
-        if notice?.namesWord == true {
+        if notice?.namesWord ?? true {
             notice = nil
             state.notice = nil
         }
