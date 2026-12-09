@@ -38,6 +38,19 @@ protocol WordCorrecting: AnyObject {
     /// next words given the sentence so far (`context`, normalized), lowercase, best first by the word model; only words
     /// likely enough, and none far less likely than the best. None for a limit below 1.
     func nextWords(context: String, limit: Int) -> [String]
+    /// A missed space (ARCHITECTURE.md, "Word autocorrect", Missed spaces): for the same inputs as `correct`, the word as two
+    /// lexicon words separated by a space ("see how"), lowercase, when they beat keeping it and its best single-word
+    /// correction by the split margin; nil otherwise.
+    func split(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
+               params: AutocorrectParams) -> String?
+    /// An accidental space (ARCHITECTURE.md, "Word autocorrect", Accidental spaces): for `previous` and `word` (lowercase
+    /// letters) typed with a space between them tapped at `space`, the lexicon word `previous` + a letter + `word`
+    /// ("delicate" for "deli ate"), lowercase, when the space tap as that letter and the merged word beat keeping both
+    /// words, and `previous` with `correction` (what a commit would otherwise make of `word`, if anything: a word, or a
+    /// split's two words), by the merge
+    /// margin; nil otherwise. `context` is the normalized text before `previous`.
+    func merge(context: String, previous: String, space: (x: Double, y: Double), word: String, correction: String?,
+               keys: [PlacedKey], params: AutocorrectParams) -> String?
     /// Drops every cache that holds context or words (the keyboard calls it when it hides). Results after it
     /// are the same as before.
     func forgetContext()
@@ -53,7 +66,8 @@ extension WordCorrecting {
         WordReview(
             correction: correct(context: context, word: word, points: points, keys: keys, params: params),
             suggestions: suggestions(context: context, word: word, points: points, keys: keys, params: params, limit: limit),
-            spellingMatches: spellingMatches(context: context, word: word, params: params, limit: limit)
+            spellingMatches: spellingMatches(context: context, word: word, params: params, limit: limit),
+            split: split(context: context, word: word, points: points, keys: keys, params: params)
         )
     }
 }
@@ -66,6 +80,8 @@ struct WordReview: Equatable, Sendable {
     var suggestions: [String]
     /// Up to `limit` spelling matches for a word outside the lexicon, fewest edits first.
     var spellingMatches: [String]
+    /// The word as two lexicon words (`WordCorrecting.split`), or nil.
+    var split: String? = nil
 }
 
 /// The corrector's predictions for a word being typed (`WordCorrecting.predictions`), lowercase lexicon forms.
@@ -76,10 +92,13 @@ struct WordPredictions: Equatable, Sendable {
     var words: [String]
     /// The word is a lexicon form.
     var isWord: Bool
+    /// What a commit key would split the word into (`WordCorrecting.split`); nil for none.
+    var split: String?
 
-    init(correction: String? = nil, words: [String], isWord: Bool) {
+    init(correction: String? = nil, words: [String], isWord: Bool, split: String? = nil) {
         self.correction = correction
         self.words = words
         self.isWord = isWord
+        self.split = split
     }
 }

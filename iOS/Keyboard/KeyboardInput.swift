@@ -569,7 +569,8 @@ final class KeyboardInput: KeyAreaViewDelegate {
         editor.press(action, field: field, at: timestamp, now: now)
     }
 
-    /// A letter tap decided at touch-down, typed now with its touch-down point (recorded for autocorrect).
+    /// A letter tap decided at touch-down, or a space bar tap on the letters layer, typed now with its touch-down point
+    /// (recorded for autocorrect).
     func keyArea(_ keyArea: KeyAreaView, typed action: KeyAction, x: Double, y: Double, field: UUID?, timestamp: TimeInterval) {
         editor.press(action, field: field, at: timestamp, now: now, point: TapPoint(x: x, y: y))
     }

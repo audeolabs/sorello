@@ -33,8 +33,9 @@ protocol KeyAreaViewDelegate: AnyObject {
     /// its nearest key, the touch-down point and its field. The key returned shows in its callout and types
     /// at release or rollover; nil leaves it to `tapped`.
     func keyArea(_ keyArea: KeyAreaView, decideTap action: KeyAction, x: Double, y: Double, field: UUID?) -> KeyAction?
-    /// A letter tap decided at touch-down, typed now (only while `softTapsEnabled`): the decided key, the
-    /// touch-down point and the field, for autocorrect to record (ARCHITECTURE.md, "Word autocorrect").
+    /// A letter tap decided at touch-down, or a space bar tap on the letters layer, typed now (only while
+    /// `softTapsEnabled`): the key, the touch-down point and the field, for autocorrect to record (ARCHITECTURE.md,
+    /// "Word autocorrect").
     func keyArea(_ keyArea: KeyAreaView, typed action: KeyAction, x: Double, y: Double, field: UUID?, timestamp: TimeInterval)
     /// The letters layer's geometry changed (a resize, a rotation or the globe key shown or hidden), not merely
     /// the layer shown: touch-down points recorded before no longer match the keys.

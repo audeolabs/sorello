@@ -85,7 +85,8 @@ enum WordAutocorrect {
     static let chatWords: Set<String> = [
         "lol", "lmao", "lmk", "omg", "btw", "idk", "tbh", "imo", "brb", "ty", "thx", "np", "smh", "ikr", "nvm",
         "ok", "okay", "haha", "hahaha", "ugh", "yay", "gonna", "wanna", "gotta", "kinda", "sorta", "yeah", "nah",
-        "yep", "nope", "ur",
+        "yep", "nope", "ur", "shoulda", "coulda", "woulda", "musta", "outta", "lotta", "oughta", "hafta", "gimme", "lemme",
+        "dunno", "hehe",
     ]
 
     /// Two words typed run together, corrected to the two words as Apple's keyboard does, whatever the corrector says
@@ -184,10 +185,13 @@ enum WordAutocorrect {
         let lower = correction.lowercased()
         let letters = typed.filter(\.isLetter)
         if letters.count >= 2, letters.allSatisfy(\.isUppercase) { return lower.uppercased() }
-        guard let head = lower.first else { return lower }
         let capital = typed.first(where: \.isLetter)?.isUppercase == true
-        guard capital || takesCapital(lower) else { return lower }
-        return head.uppercased() + lower.dropFirst()
+        // Two words (a run split, or typed together): the first takes the case, each later one its own capital.
+        return lower.split(separator: " ", omittingEmptySubsequences: false).enumerated().map { index, part in
+            let word = String(part)
+            guard let head = word.first, (index == 0 && capital) || takesCapital(word) else { return word }
+            return head.uppercased() + word.dropFirst()
+        }.joined(separator: " ")
     }
 
     /// A correction to make: what it replaces (the owned word's characters from the word's start, apostrophes
@@ -223,7 +227,7 @@ enum WordAutocorrect {
     /// holding other characters, reverted in this keyboard session, one the user asked never to correct
     /// (`neverCorrect`) or a chat word (`chatWords`).
     static func review(before: String, record: WordTapRecord, reverted: Set<String>, neverCorrect: Set<String> = [],
-                       setup: AutocorrectSetup?) -> Review? {
+                       merges: Bool = false, setup: AutocorrectSetup?) -> Review? {
         guard let setup, !setup.secureTextEntry, !setup.autocorrectionDisabled, record.owned,
               let found = word(before: record.text) else { return nil }
         // An emoji search's letters stay as typed (ARCHITECTURE.md, "Emoji search").
@@ -239,13 +243,14 @@ enum WordAutocorrect {
         let context = before.hasSuffix(found.run) ? TapPrior.normalizeContext(String(before.dropLast(leading))) : ""
         let reviewed = setup.corrector.review(context: context, word: lowered, points: points, keys: setup.keys,
                                               params: setup.params, limit: SwipeStrip.limit)
-        let modelled = reviewed.correction
+        // A missed space beats the single-word correction it was scored against.
+        let modelled = reviewed.split ?? reviewed.correction
         let fixed = fixedCorrection(lowered, context: context)
         // A vowel rival about as likely as the corrector's choice: the word stays as typed, and both are offered.
-        let rival = fixed == nil && !modelled.isEmpty && modelled != lowered
+        let rival = fixed == nil && reviewed.split == nil && !modelled.isEmpty && modelled != lowered
             ? setup.corrector.vowelRival(context: context, word: lowered, correction: modelled, keys: setup.keys) : nil
         // An apostrophe twin too little likelier than the word: the word stays as typed, and the twin is offered.
-        let twin = fixed == nil && rival == nil && !modelled.isEmpty && modelled != lowered
+        let twin = fixed == nil && rival == nil && reviewed.split == nil && !modelled.isEmpty && modelled != lowered
             && setup.corrector.keepsWordOverTwin(context: context, word: lowered, correction: modelled)
         let corrected = fixed ?? (rival == nil && !twin ? modelled : lowered)
         let suggested = reviewed.suggestions
@@ -259,6 +264,13 @@ enum WordAutocorrect {
             // length, or a day or month name) gets it, the rest as typed.
             correction = Correction(word: lowered, typed: typed, replacement: first.uppercased() + word.dropFirst() + tail,
                                     record: record)
+        }
+        // An accidental space before the word: the word before it, the space as a letter and this word may be one word, against
+        // keeping both and against this word's own correction or split (never a fixed correction, which is certain).
+        if merges, fixed == nil, let merged = merge(before: before, record: record, word: word, lowered: lowered,
+                                                    corrected: corrected != lowered && !corrected.isEmpty ? corrected : nil,
+                                                    reverted: reverted, neverCorrect: neverCorrect, setup: setup) {
+            return merged
         }
         var choices = [typed]
         let held = (rival.map { [modelled, $0] } ?? (twin ? [modelled] : [])).map { cased($0, like: word) + tail }
@@ -274,6 +286,33 @@ enum WordAutocorrect {
             choices = adding(spelling: [form], to: choices, protected: protected)
         }
         return Review(correction: correction, typed: typed, choices: choices.count > 1 ? choices : [])
+    }
+
+    /// An accidental space (ARCHITECTURE.md, "Word autocorrect", Accidental spaces): the owned word (with `corrected`, the
+    /// correction a commit would otherwise make of it, if any), the word the space before it finished (`record.finished`) and that space's tap as one lexicon word (`WordCorrecting.merge`),
+    /// cased as the two words typed together. Its correction replaces both words and the space (`typed`, "deli ate"), and
+    /// the strip offers them and the merged word. Nil when the space had no point (another key or layer, or a point the
+    /// keys moved from), either word holds anything but letters, is reverted, never corrected or a chat word, the pair was
+    /// reverted, or the corrector keeps them.
+    private static func merge(before: String, record: WordTapRecord, word: String, lowered: String, corrected: String?,
+                              reverted: Set<String>, neverCorrect: Set<String>, setup: AutocorrectSetup) -> Review? {
+        guard record.boundary == " ", let finished = record.finished, let space = finished.space,
+              record.entries.allSatisfy(\.character.isLetter), finished.entries.allSatisfy(\.character.isLetter) else { return nil }
+        let previous = String(finished.entries.map(\.character))
+        let head = correctorWord(previous)
+        guard isCorrectable(previous), isCorrectable(word), !reverted.contains(head + " " + lowered) else { return nil }
+        for kept in [head, lowered] where reverted.contains(kept) || neverCorrect.contains(kept) || chatWords.contains(kept) {
+            return nil
+        }
+        let typed = previous + " " + word
+        guard before.hasSuffix(typed) else { return nil }
+        let context = TapPrior.normalizeContext(String(before.dropLast(typed.count)))
+        guard let merged = setup.corrector.merge(context: context, previous: head, space: (space.x, space.y), word: lowered,
+                                                 correction: corrected, keys: setup.keys, params: setup.params) else { return nil }
+        let replacement = cased(merged, like: previous + word)
+        guard replacement != typed else { return nil }
+        let correction = Correction(word: head + " " + lowered, typed: typed, replacement: replacement, record: record)
+        return Review(correction: correction, typed: typed, choices: [typed, replacement])
     }
 
     /// The strip while a word is typed (ARCHITECTURE.md, "Word autocorrect", Suggestions while typing), and what a
@@ -328,7 +367,7 @@ enum WordAutocorrect {
         // A vowel rival as likely as the correction: no correction pending; the word as typed, the correction and the rival.
         var held: [String] = []
         if !kept, !contraction {
-            let fixed = fixedCorrection(lowered, context: context)
+            let fixed = fixedCorrection(lowered, context: context) ?? predicted.split
             if let corrected = fixed ?? predicted.correction, corrected.lowercased() != lowered, cased(corrected, like: word) != word {
                 if fixed == nil, let rival = setup.corrector.vowelRival(context: context, word: lowered, correction: corrected,
                                                                          keys: setup.keys) {

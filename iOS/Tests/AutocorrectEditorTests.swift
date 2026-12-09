@@ -1582,6 +1582,25 @@ final class FakeCorrector: WordCorrecting {
         return Array((following[context] ?? followingAny).prefix(limit))
     }
 
+    /// The splits of a missed space, by word; none for any other.
+    var splits: [String: String] = [:]
+    private(set) var splitCalls: [Call] = []
+    /// The merges of an accidental space, by "previous word"; none for any other.
+    var merges: [String: String] = [:]
+    private(set) var mergeCalls: [(context: String, previous: String, space: TapPoint, word: String, correction: String?)] = []
+
+    func split(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
+               params: AutocorrectParams) -> String? {
+        splitCalls.append(Call(context: context, word: word, points: points, keys: keys, params: params))
+        return splits[word]
+    }
+
+    func merge(context: String, previous: String, space: (x: Double, y: Double), word: String, correction: String?,
+               keys: [PlacedKey], params: AutocorrectParams) -> String? {
+        mergeCalls.append((context, previous, TapPoint(x: space.x, y: space.y), word, correction))
+        return merges[previous + " " + word]
+    }
+
     func forgetContext() {}
 }
 
@@ -1661,6 +1680,13 @@ final class AutocorrectRig {
     func press(_ action: KeyAction) {
         tick()
         editor.press(action, field: document.documentID, at: time, now: time)
+    }
+
+    /// The space bar tapped on the letters layer at `point`, which goes with the space (ARCHITECTURE.md, "Word autocorrect",
+    /// Accidental spaces).
+    func tapSpace(at point: TapPoint) {
+        tick()
+        editor.press(.space, field: document.documentID, at: time, now: time, point: point)
     }
 
     func heldDelete(_ unit: DeleteRepeat.Unit = .character) {

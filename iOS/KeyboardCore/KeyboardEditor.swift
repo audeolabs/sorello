@@ -532,7 +532,7 @@ final class KeyboardEditor {
             break
         case .character, .space, .returnKey, .delete:
             if WordAutocorrect.isCommitKey(action) {
-                commit(action, field: field, at: timestamp, now: now)
+                commit(action, field: field, at: timestamp, now: now, point: point)
                 // A Return typed right after text (not whitespace, not an empty field) predicts the next line's first words,
                 // read in the field the Return went to (`commit` adopts one the proxy serves before its first callback).
                 let afterBreak = action == .returnKey && currentBefore.map(Self.followsTextAndBreak) == true
@@ -945,10 +945,10 @@ final class KeyboardEditor {
     /// by its correction, in the same edit as the key: exactly the word's characters this keyboard typed are
     /// deleted, the correction is inserted, and then the key's text as its own insertion. A Delete right after
     /// can revert it. The strip then shows the review's choices, except after Return (which may move focus).
-    private func commit(_ action: KeyAction, field: UUID?, at timestamp: TimeInterval, now: TimeInterval) {
+    private func commit(_ action: KeyAction, field: UUID?, at timestamp: TimeInterval, now: TimeInterval, point: TapPoint?) {
         var made: (correction: WordAutocorrect.Correction, context: SwipeEditContext)?
         var offered: (review: WordAutocorrect.Review, keyText: String, context: SwipeEditContext)?
-        typeInParts(field: field, now: now, recordEachDeletion: true) { [self] before in
+        let typed = typeInParts(field: field, now: now, recordEachDeletion: true) { [self] before in
             let text = before ?? ""
             // Owned AND shown by the host: the proxy must show exactly the word after its separator (a host may
             // have rejected characters, or not show our edits yet). A veto only: the deletions still come from
@@ -956,8 +956,13 @@ final class KeyboardEditor {
             let shown = wordTaps.isShown(before: document.contextBefore)
             if !shown { wordTaps.clear() }
             let setup = document.hasSelection || !shown ? nil : autocorrect()
+            // A merge across the space before the word deletes the word before it too: only where the proxy shows that
+            // word, the space and this word, and the same text after the caret as when the space was typed (as for
+            // taking the word back with Delete), so a caret the host moved without a report vetoes it.
+            let merges = wordTaps.finishedIsShown(before: document.contextBefore)
+                && Self.digest(before: nil, after: document.contextAfter) == finishedWordAfter
             let review = WordAutocorrect.review(before: text, record: wordTaps, reverted: revertedWords,
-                                                neverCorrect: neverCorrectWords, setup: setup)
+                                                neverCorrect: neverCorrectWords, merges: merges, setup: setup)
             guard let review, let correction = review.correction else {
                 let edit = resolve(action, before: before, at: timestamp)
                 // A key that deletes (a double space's period) follows a space, never a word; kept for safety.
@@ -976,6 +981,9 @@ final class KeyboardEditor {
             offered = (review, edit.text, context)
             return (correction.typed.count, [correction.replacement, edit.text])
         }
+        // A space bar tap after a word kept as typed: its point stays with the word it finished, for a merge at the next
+        // commit key (ARCHITECTURE.md, "Word autocorrect", Accidental spaces).
+        if typed, made == nil, action == .space { wordTaps.noteSpace(at: point) }
         guard let offered else { return }
         let review = offered.review
         let showsStrip = action != .returnKey && !review.choices.isEmpty

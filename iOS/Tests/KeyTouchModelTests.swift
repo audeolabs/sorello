@@ -50,6 +50,7 @@ enum KeyTouchModelTests {
             ("softTapsAreOnlyLetterTouches", testSoftTapsAreOnlyLetterTouches),
             ("softTapsLeaveFunctionKeysAndSwipesAlone", testSoftTapsLeaveFunctionKeysAndSwipesAlone),
             ("softTapsOffTypeAsBefore", testSoftTapsOffTypeAsBefore),
+            ("spaceCarriesItsTouchDownPoint", testSpaceCarriesItsTouchDownPoint),
             ("aDecidedTapShowsAndTypesItsDecision", testADecidedTapShowsAndTypesItsDecision),
             ("aResizeUnderADecidedTapTypesTheTouchedKey", testAResizeUnderADecidedTapTypesTheTouchedKey),
             ("aTapHeldThroughAResizeLosesItsPoint", testATapHeldThroughAResizeLosesItsPoint),
@@ -852,7 +853,8 @@ extension KeyTouchModelTests {
         _ = spaced.moved(1, x: d.x, y: d.y + over, t: 0.05)
         TestSupport.expectEqual(spaced.began(2, x: space.x, y: space.y, t: 0.1),
                                 [.keyDown, .tap(.character("d"), x: d.x, y: d.y, field: nil), .startHoldTimer(2)])
-        TestSupport.expectEqual(spaced.ended(2, x: space.x, y: space.y, t: 0.2), [.cancelHoldTimer(2), .type(.space)])
+        TestSupport.expectEqual(spaced.ended(2, x: space.x, y: space.y, t: 0.2),
+                                [.cancelHoldTimer(2), .typeDecided(.space, x: space.x, y: space.y, field: nil)])
         // At `skidDuration`, or once a pitch away, the swipe goes on and the new finger is ignored, as before.
         var late = self.model(swipe: true)
         _ = late.began(1, x: d.x, y: d.y, t: 0)
@@ -1120,11 +1122,12 @@ extension KeyTouchModelTests {
         _ = model.began(1, x: a.x, y: a.y)
         TestSupport.expectEqual(model.began(2, x: s.x, y: s.y), [.keyDown, .tap(.character("a"), x: a.x, y: a.y, field: nil)])
         TestSupport.expectEqual(model.ended(1, x: a.x, y: a.y), [])
-        // Press order holds across a space: the letter commits first, the space types as before.
+        // Press order holds across a space: the letter commits first, the space types with its touch-down point.
         TestSupport.expectEqual(model.began(3, x: space.x, y: space.y),
                                 [.keyDown, .tap(.character("s"), x: s.x, y: s.y, field: nil), .startHoldTimer(3)])
         TestSupport.expectEqual(model.ended(2, x: s.x, y: s.y), [])
-        TestSupport.expectEqual(model.ended(3, x: space.x, y: space.y), [.cancelHoldTimer(3), .type(.space)])
+        TestSupport.expectEqual(model.ended(3, x: space.x, y: space.y),
+                                [.cancelHoldTimer(3), .typeDecided(.space, x: space.x, y: space.y, field: nil)])
     }
 
     private static func testSoftTapsAreOnlyLetterTouches() {
@@ -1145,8 +1148,9 @@ extension KeyTouchModelTests {
     }
 
     private static func testSoftTapsLeaveFunctionKeysAndSwipesAlone() {
-        // Space, delete, Return, Shift and the layer key act exactly as with soft taps off.
-        for action in [KeyAction.space, .delete, .returnKey, .shift, .layer(.numbers)] {
+        // Delete, Return, Shift and the layer key act exactly as with soft taps off (the space bar types its space with its
+        // point: `spaceCarriesItsTouchDownPoint`).
+        for action in [KeyAction.delete, .returnKey, .shift, .layer(.numbers)] {
             var on = model(softTaps: true), off = model()
             let point = center(action)
             TestSupport.expectEqual(on.began(1, x: point.x, y: point.y), off.began(1, x: point.x, y: point.y))
@@ -1169,6 +1173,47 @@ extension KeyTouchModelTests {
         _ = swipe.began(2, x: a.x, y: a.y, t: 1)
         _ = swipe.moved(2, x: a.x + 3, y: a.y, t: 1.05)
         TestSupport.expectEqual(swipe.ended(2, x: a.x + 3, y: a.y, t: 1.1), [.tap(.character("a"), x: a.x, y: a.y, field: nil)])
+    }
+
+    /// ARCHITECTURE.md, "Word autocorrect", Accidental spaces: with soft taps on, a space bar tap on the letters layer types
+    /// its space as decided, with its touch-down point (wherever it lifts, at release or rollover, in its field); never
+    /// re-decided. Elsewhere, and after the letters were laid out anew while it was held, a plain space.
+    private static func testSpaceCarriesItsTouchDownPoint() {
+        let field = UUID()
+        let bar = frame(.space), a = center(.character("a"))
+        let x = bar.x + 20, y = bar.y + 2
+        var model = model(softTaps: true)
+        TestSupport.expectEqual(model.began(1, x: x, y: y, field: field), [.keyDown, .startHoldTimer(1)])
+        TestSupport.expect(!model.needsTapDecision(1), "the space bar is never decided")
+        TestSupport.expectEqual(model.ended(1, x: x + 4, y: y + 6),
+                                [.cancelHoldTimer(1), .typeDecided(.space, x: x, y: y, field: field)])
+        // At rollover, in press order.
+        _ = model.began(2, x: x, y: y)
+        TestSupport.expectEqual(model.began(3, x: a.x, y: a.y),
+                                [.keyDown, .cancelHoldTimer(2), .typeDecided(.space, x: x, y: y, field: nil)])
+        _ = model.ended(2, x: x, y: y)
+        _ = model.ended(3, x: a.x, y: a.y)
+        // Soft taps off: a plain space.
+        var off = self.model()
+        _ = off.began(1, x: x, y: y)
+        TestSupport.expectEqual(off.ended(1, x: x, y: y), [.cancelHoldTimer(1), .type(.space)])
+        // Another layer: a plain space.
+        var numbers = self.model(.numbers, softTaps: true)
+        let numbersBar = frame(.space, .numbers)
+        _ = numbers.began(1, x: numbersBar.midX, y: numbersBar.midY)
+        TestSupport.expectEqual(numbers.ended(1, x: numbersBar.midX, y: numbersBar.midY), [.cancelHoldTimer(1), .type(.space)])
+        // The letters laid out anew while it is held: its point is the old geometry's, so a plain space.
+        var resized = self.model(softTaps: true)
+        _ = resized.began(1, x: x, y: y)
+        let wider = KeyboardLayout.keys(for: .letters, metrics: KeyboardMetrics(width: 440, height: KeyboardMetrics.regularHeight),
+                                        showsGlobe: false)
+        _ = resized.keysChanged(wider, layer: .letters)
+        TestSupport.expectEqual(resized.ended(1, x: x, y: y), [.cancelHoldTimer(1), .type(.space)])
+        // Held into the trackpad: no space at all.
+        var held = self.model(softTaps: true)
+        _ = held.began(1, x: x, y: y)
+        TestSupport.expectEqual(held.holdElapsed(1), [.cancelHoldTimer(1), .beginTrackpad])
+        TestSupport.expectEqual(held.ended(1, x: x, y: y), [.endTrackpad(cancelled: false)])
     }
 
     private static func testSoftTapsOffTypeAsBefore() {
@@ -1229,7 +1274,8 @@ extension KeyTouchModelTests {
         _ = functions.began(1, x: space.x, y: space.y)
         TestSupport.expect(!functions.needsTapDecision(1), "the space bar")
         functions.decideTap(1, as: .character("f"))
-        TestSupport.expectEqual(functions.ended(1, x: space.x, y: space.y), [.cancelHoldTimer(1), .type(.space)])
+        TestSupport.expectEqual(functions.ended(1, x: space.x, y: space.y),
+                                [.cancelHoldTimer(1), .typeDecided(.space, x: space.x, y: space.y, field: nil)])
         var committed = self.model(softTaps: true)
         _ = committed.began(1, x: x, y: y)
         _ = committed.began(2, x: a.x, y: a.y)
