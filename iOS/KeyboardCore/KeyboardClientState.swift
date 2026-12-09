@@ -20,8 +20,8 @@ enum KeyboardVisibility: Equatable, Sendable {
     /// `viewDidAppear` has run in this appearance: warm standby may open.
     var hasAppeared: Bool { self == .visible }
 
-    /// `viewWillAppear`: the keyboard is appearing, whatever it was. Returns whether it was hidden, so the client
-    /// starts observing; after a cancelled hide what runs keeps running, and a repeated call changes nothing.
+    /// `viewWillAppear`: a hidden or hiding keyboard is appearing; a repeated call changes nothing. Returns whether it
+    /// was hidden, so the client starts observing; after a cancelled hide what runs keeps running.
     @discardableResult
     mutating func appear() -> Bool {
         switch self {

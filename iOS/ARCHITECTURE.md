@@ -2255,11 +2255,15 @@ Lock Screen.
     value, never separate flags: `hidden` → `appearing` (`viewWillAppear`)
     → `visible` (`viewDidAppear`) → `hiding` (`viewWillDisappear`) →
     `hidden` (`viewDidDisappear`). The client runs from `appearing` until
-    `hidden`. Every `viewWillAppear` leaves it `appearing`, with or without
-    Full Access, so nothing a hide set outlives the next appearance; one
-    that cancels a hide (no `viewDidDisappear` between them) keeps the
-    observation that still runs. Only an `appearing` keyboard becomes
-    `visible`, and a `hidden` one stays `hidden` at `viewWillDisappear`.
+    `hidden`. A `viewWillAppear` after a hide, finished or cancelled (no
+    `viewDidDisappear` between them), leaves it `appearing`, with or
+    without Full Access, so nothing a hide set outlives the next
+    appearance; after a cancelled hide the observation that still runs is
+    kept. A repeated `viewWillAppear` changes nothing. Only an `appearing`
+    keyboard becomes `visible`, and a `hidden` one stays `hidden` at
+    `viewWillDisappear`. Without the experiment compiled in, the controller
+    reports only `viewWillAppear` and `viewDidDisappear`, so a shown
+    keyboard stays `appearing`.
   - **The chip** ("Insert last dictation", `OfferedChip`, KeyboardCore;
     pure, tested) offers one result by id, a host request's or, in an
     experiment build, an in-keyboard attempt's, never both. Every pass that
