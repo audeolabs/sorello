@@ -3386,8 +3386,16 @@ keyboard hides.
   cut at the same place, so no cell layout fixes it.
 - An emoji's press binds to its field like a held key's: adopted when the
   field is identified, dropped when another identified field becomes current,
-  the menu opens, the keyboard hides or the grid scrolls, and typed first
-  when a key touches down while it is held (rollover).
+  the menu opens or the keyboard hides, over when the grid scrolls, and typed
+  first when a key touches down while it is held (rollover).
+- Each press has its own identity (`EmojiPressTracker`, pure): held, then
+  dropped, typed by rollover, or over. The panel ends a press a turn of the
+  run loop after its finger leaves, so that the selection UIKit sends in that
+  turn still finds it, and the end names its press: a late end never ends a
+  newer press. A selection types the held press's emoji in its field, or
+  nothing when that press was dropped, typed by rollover or is of another
+  emoji; with no press (VoiceOver activates without a touch) it types in the
+  field served now.
 - A tap types the emoji like a key and moves it to the front of the recents
   (`EmojiRecents`: newest first, each once, at most 30, only catalog emoji),
   as an emoji chosen by search does. The recents live in the keyboard's own

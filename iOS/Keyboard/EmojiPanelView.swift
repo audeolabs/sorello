@@ -8,9 +8,10 @@ import UIKit
 /// only touches in the grid and the jump bar.
 final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionViewDelegate {
     /// An emoji was touched down: the press binds to the field served now, and the key area may drop or commit it.
-    var onEmojiPressBegan: ((String) -> Void)?
-    /// The press became a scroll, or ended without a selection: it types nothing.
-    var onEmojiPressCancelled: (() -> Void)?
+    /// Returns the press's identity, which the panel gives back when it ends.
+    var onEmojiPressBegan: ((String) -> EmojiPressTracker.PressID?)?
+    /// That press is over: it became a scroll, or ended with or without a selection.
+    var onEmojiPressEnded: ((EmojiPressTracker.PressID) -> Void)?
     var onEmoji: ((String) -> Void)?
     /// Bold Text: the category name and the jump bar's symbols are bold.
     var bold = false {
@@ -29,6 +30,9 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
     private let recents: EmojiRecentsStore
     private var sections: [Section] = []
     private var shownSection = 0
+    /// The last press on the grid, kept until the next one so that a scroll ends it at once even after its finger
+    /// left; ending a press again does nothing.
+    private var press: EmojiPressTracker.PressID?
     private let flow = UICollectionViewFlowLayout()
     private lazy var grid = UICollectionView(frame: .zero, collectionViewLayout: flow)
     private let jumpBar = UIStackView()
@@ -157,13 +161,14 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
     }
 
     func collectionView(_ collectionView: UICollectionView, didHighlightItemAt indexPath: IndexPath) {
-        onEmojiPressBegan?(sections[indexPath.section].emoji[indexPath.item])
+        press = onEmojiPressBegan?(sections[indexPath.section].emoji[indexPath.item])
     }
 
     /// The finger left the cell: a selection, if any, comes in this same turn of the run loop; after it, the press is
-    /// over either way.
+    /// over either way. The end names its press, so it cannot end one that touched down before it ran.
     func collectionView(_ collectionView: UICollectionView, didUnhighlightItemAt indexPath: IndexPath) {
-        DispatchQueue.main.async { [weak self] in self?.onEmojiPressCancelled?() }
+        guard let ended = press else { return }
+        DispatchQueue.main.async { [weak self] in self?.onEmojiPressEnded?(ended) }
     }
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
@@ -172,7 +177,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        onEmojiPressCancelled?()
+        if let press { onEmojiPressEnded?(press) }
     }
 
     /// The jump bar follows the section at the grid's left edge.

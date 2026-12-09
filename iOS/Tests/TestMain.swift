@@ -69,6 +69,7 @@ struct SorelloIOSTests {
             ("FieldProfile", FieldProfileTests.tests),
             ("KeyTouchModel", KeyTouchModelTests.tests),
             ("CalloutTracker", CalloutTrackerTests.tests),
+            ("EmojiPressTracker", EmojiPressTrackerTests.tests),
             ("BarControlRegions", BarControlRegionsTests.tests),
             ("BarContent", BarContentTests.tests),
             ("MenuPalette", MenuPaletteTests.tests),
