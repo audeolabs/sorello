@@ -837,7 +837,10 @@ in the meantime. Insertion sits behind `TextInserting` so another strategy
 - Microphone access is requested the first time a dictation needs it.
   Accessibility is granted in System Settings; setup opens the pane with a
   card to drag in (adapted from Scrawl and AskForPermission, MIT, notices
-  in `ThirdPartyNotices.md`).
+  in `ThirdPartyNotices.md`). A card starts once and ends once. Ending
+  it, from any point and in the air included, takes down its flight,
+  timers and pending delays, so nothing that was under way brings it back
+  or calls its finish a second time.
 
 ### Updates
 

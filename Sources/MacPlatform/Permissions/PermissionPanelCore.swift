@@ -139,6 +139,45 @@ public enum PermissionPanel {
         return CGPoint(x: (source.midX + target.midX) / 2, y: max(top, min(top + lift, ceiling)))
     }
 
+    /// Where one card is in its life. Each step is taken once, from the phase it belongs to. A step that comes
+    /// late, such as a flight landing after a cancel, a delay firing after the end or a second start, is refused,
+    /// and the caller then does nothing.
+    struct Lifecycle: Sendable {
+        enum Phase: Hashable, Sendable, CaseIterable {
+            /// Made, not started.
+            case idle
+            /// System Settings is opening; waiting for its window to settle.
+            case opening
+            /// The card is flying in. A card that fades in docks at once.
+            case arriving
+            /// By the Settings window, following it and watching for the grant.
+            case docked
+            /// Ended: showing the grant, or flying or fading out.
+            case leaving
+            /// Closed, and its finish called.
+            case done
+        }
+
+        enum Step: Hashable, Sendable, CaseIterable { case start, settle, land, leave, close }
+
+        private(set) var phase = Phase.idle
+
+        /// Moves to the step's phase and returns true, or returns false and stays put if the step is out of turn.
+        mutating func take(_ step: Step) -> Bool {
+            let next: Phase? = switch (step, phase) {
+            case (.start, .idle): .opening
+            case (.settle, .opening): .arriving
+            case (.land, .arriving): .docked
+            case (.leave, .idle), (.leave, .opening), (.leave, .arriving), (.leave, .docked): .leaving
+            case (.close, .leaving): .done
+            default: nil
+            }
+            guard let next else { return false }
+            phase = next
+            return true
+        }
+    }
+
     /// A drop is only a hint. Settings may ask to authenticate first, so the
     /// card steps aside until that sheet is dismissed (its window count drops
     /// below the highest seen since the drop) or 10 s pass, and the grant is

@@ -251,6 +251,21 @@ struct PermissionPanelWindowTests {
             #expect(!panel.isVisible)
         }
     }
+
+    @Test("A card cancelled before it starts finishes once, without a grant, with nothing on screen")
+    func cancelBeforeStart() {
+        _ = NSApplication.shared
+        let style = PermissionCardStyle(ink: .init(red: 1, green: 1, blue: 1), secondaryInkAlpha: 0.6,
+                                        surface: .init(red: 0, green: 0, blue: 0), row: .init(red: 0, green: 0, blue: 0),
+                                        edge: .init(red: 0, green: 0, blue: 0), done: .init(red: 0, green: 1, blue: 0))
+        let controller = PermissionPanel.Controller(source: nil, style: style, appName: "Synthetic Dictation")
+        var finishes: [Bool] = []
+        controller.onFinish = { finishes.append($0) }
+        controller.cancel()
+        controller.cancel()
+        #expect(finishes == [false])
+        #expect(!NSApp.windows.contains { $0 is PermissionPanel.OverlayPanel && $0.isVisible })
+    }
 }
 
 @Suite("Drag card geometry")
@@ -344,5 +359,72 @@ struct PermissionPanelTests {
         #expect(run(from: 1, [(1, 9.9), (1, 10.1)]) == [false, true])
         // A Settings window closing also ends it.
         #expect(run(from: 2, [(1, 1)]) == [true])
+    }
+}
+
+@Suite("Drag card lifecycle")
+struct PermissionPanelLifecycleTests {
+    typealias Lifecycle = PermissionPanel.Lifecycle
+
+    /// Takes `steps` from a new card; the phase after each, or nil where the step was refused.
+    private func run(_ steps: [Lifecycle.Step]) -> (Lifecycle.Phase, [Lifecycle.Phase?]) {
+        var lifecycle = Lifecycle()
+        let phases = steps.map { lifecycle.take($0) ? lifecycle.phase : nil }
+        return (lifecycle.phase, phases)
+    }
+
+    @Test("A card opens Settings, arrives, docks, leaves and closes, in that order")
+    func order() {
+        #expect(Lifecycle().phase == .idle)
+        let (end, phases) = run([.start, .settle, .land, .leave, .close])
+        #expect(phases == [.opening, .arriving, .docked, .leaving, .done])
+        #expect(end == .done)
+    }
+
+    @Test("A card ends from any phase before it closes, and only once")
+    func endsOnce() {
+        for prefix: [Lifecycle.Step] in [[], [.start], [.start, .settle], [.start, .settle, .land]] {
+            let (end, phases) = run(prefix + [.leave, .leave, .close, .close, .leave])
+            #expect(Array(phases.suffix(5)) == [.leaving, nil, .done, nil, nil], "\(prefix)")
+            #expect(end == .done)
+        }
+    }
+
+    @Test("A flight that lands after the card was cancelled does nothing")
+    func lateLanding() {
+        let (end, phases) = run([.start, .settle, .leave, .land])
+        #expect(phases == [.opening, .arriving, .leaving, nil])
+        #expect(end == .leaving)
+        #expect(run([.start, .settle, .leave, .close, .land]).0 == .done)
+    }
+
+    @Test("A second start, or a start after the card ended, does nothing")
+    func startsOnce() {
+        #expect(run([.start, .start]).1 == [.opening, nil])
+        #expect(run([.start, .settle, .land, .start]).0 == .docked)
+        #expect(run([.leave, .close, .start]).1 == [.leaving, .done, nil])
+    }
+
+    @Test("Every step out of turn is refused and leaves the phase as it was")
+    func outOfTurn() {
+        let reach: [Lifecycle.Phase: [Lifecycle.Step]] = [
+            .idle: [], .opening: [.start], .arriving: [.start, .settle], .docked: [.start, .settle, .land],
+            .leaving: [.leave], .done: [.leave, .close],
+        ]
+        let allowed: [Lifecycle.Phase: Set<Lifecycle.Step>] = [
+            .idle: [.start, .leave], .opening: [.settle, .leave], .arriving: [.land, .leave], .docked: [.leave],
+            .leaving: [.close], .done: [],
+        ]
+        #expect(Set(reach.keys) == Set(Lifecycle.Phase.allCases))
+        for (phase, path) in reach {
+            for step in Lifecycle.Step.allCases {
+                var lifecycle = Lifecycle()
+                for earlier in path { _ = lifecycle.take(earlier) }
+                #expect(lifecycle.phase == phase)
+                let taken = lifecycle.take(step)
+                #expect(taken == allowed[phase]!.contains(step), "\(step) from \(phase)")
+                if !taken { #expect(lifecycle.phase == phase, "\(step) from \(phase)") }
+            }
+        }
     }
 }
