@@ -702,3 +702,32 @@ public enum SpokenNumberFormatter {
         }
     }
 }
+
+// MARK: For other rules
+
+extension SpokenNumberFormatter {
+    /// Whether `word`, lowercased, is a number word: zero to ninety, "hundred", a scale such as "thousand", or "oh".
+    static func isCardinalWord(_ word: String) -> Bool { isNumberWord(word) }
+
+    /// Digits for a run of lowercased number words that is one number, whatever its size: "twenty five" → "25",
+    /// "a hundred and five" → "105", "three point five" → "3.5", "thirteen thousand" → "13,000". Nil when the words
+    /// are not one number ("two oh five", "two and five"). For a rule that needs digits where this rule keeps words,
+    /// such as before a unit's symbol; this rule itself never calls it.
+    static func digits(forNumberWords words: [String]) -> String? {
+        var words = words
+        if words.first == "a", words.count > 1, words[1] == "hundred" || scales[words[1]] != nil { words[0] = "one" }
+        guard let point = words.firstIndex(of: "point") else {
+            return parseCardinal(words).map(group)
+        }
+        let fraction = words[(point + 1)...]
+        guard !fraction.isEmpty else { return nil }
+        var decimals = ""
+        for word in fraction {
+            guard let digit = singleDigit(word) else { return nil }
+            decimals += String(digit)
+        }
+        let whole = Array(words[..<point])
+        if whole.isEmpty { return "0." + decimals }
+        return parseCardinal(whole).map { group($0) + "." + decimals }
+    }
+}

@@ -39,11 +39,14 @@ two apps share and what keeps them apart.
   "press enter" presses Return after the paste. Prompt style prefixes the
   text with a tag so an AI agent knows it was dictated; the double tap of
   Hold to Talk can be set to start one, in place of a hands-free dictation.
-  An experiment in Labs (section 8, "Windows") writes a scientific unit
-  said right after a number as its symbol: "5 milliliters" becomes "5 ml",
-  "10 microns" "10 μm", "5 milligrams per milliliter" "5 mg/ml". It runs after
-  numbers and before spoken delimiters, and `SpokenUnitFormatter` says
-  exactly what it changes. All of these are small deterministic rules.
+  An experiment in Labs (section 8, "Windows") writes a unit right after
+  a number as Nature writes it, whether it was said as a word or the
+  recognizer wrote a symbol: "5 milliliters" and "5 mL" become "5 ml",
+  "twenty five microns" "25 μm", "1 mg/mL" "1 mg ml⁻¹", "minus eighty
+  degrees Celsius" "−80 °C". Nature's style decides because it has the
+  highest impact factor of the journals compared (Nature, Science, JACS).
+  It runs after numbers and before spoken delimiters, and
+  `SpokenUnitFormatter` says exactly what it changes. All of these are small deterministic rules.
 - **Dictionary.** Names and terms bias the recognizer, each with its own
   strength, optionally limited to chosen apps. When the user corrects a
   word right after a dictation, Sorello can offer to add it.

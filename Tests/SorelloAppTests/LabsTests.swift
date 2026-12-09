@@ -75,6 +75,6 @@ struct ScientificUnitsLabTests {
                 == "Add five milliliters per minute.")
         settings.spokenUnits = true
         #expect(TextRulesSnapshot(settings: settings, macros: []).process(spoken, style: .plain, context: nil).text
-                == "Add 5 ml/min.")
+                == "Add 5 ml min⁻¹.")
     }
 }

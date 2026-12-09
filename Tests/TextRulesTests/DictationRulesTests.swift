@@ -135,7 +135,7 @@ import TextRules
     @Test func unitsComposeWithTheOtherRules() {
         let result = process("Quote two point five milligrams per milliliter end quote, press enter.", numbers: true,
                              units: true, promptTag: "[dictated]")
-        #expect(result.text == "[dictated] \"2.5 mg/ml\"")
+        #expect(result.text == "[dictated] \"2.5 mg ml⁻¹\"")
         #expect(result.spoken == "Quote two point five milligrams per milliliter end quote")
         #expect(result.pressEnter && result.addedPromptTag)
         #expect(process("Add five grams and five milliliters.", numbers: true, units: true).text
