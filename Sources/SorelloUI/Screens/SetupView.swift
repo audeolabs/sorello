@@ -46,10 +46,13 @@ public final class SetupModel {
         didSet { if !steps.contains(step) { steps = Self.steps(steps, with: step) } }
     }
     /// The steps this setup has, in order: the model's is among them only when the model was not on the Mac as
-    /// setup opened, or setup was brought forward at it. The app layer sets it when setup opens, and it stays for
-    /// that setup. Steps that lack the one showing move `step` to their first; none at all keep just that step.
+    /// setup opened, or setup, already open, was brought forward to the model's step. The app layer sets it when
+    /// setup opens, and it stays for that setup. Steps that lack the one showing move `step` to their first; none at
+    /// all keep just the step showing.
     public var steps: [SetupStep] {
-        didSet { if !steps.contains(step) { step = steps.first ?? step } }
+        didSet {
+            if steps.isEmpty { steps = [step] } else if !steps.contains(step) { step = steps[0] }
+        }
     }
     /// Microphone access, kept current by the app layer.
     public var microphone: MicrophoneStatus

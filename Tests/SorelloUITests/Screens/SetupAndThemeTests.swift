@@ -103,7 +103,8 @@ struct SetupFlowTests {
         setup.steps = [.welcome, .shortcut, .test]
         #expect(setup.step == .shortcut, "A step still among them stays")
         setup.steps = []
-        #expect(setup.steps == [setup.step])
+        #expect(setup.step == .shortcut)
+        #expect(setup.steps == [.shortcut])
 
         let opened = SetupModel(appName: "Sorello", step: .model, steps: SetupStep.steps(includingModel: false),
                                 microphone: .granted, accessibility: .granted, model: .ready,
