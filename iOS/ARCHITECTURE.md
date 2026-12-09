@@ -1911,7 +1911,11 @@ app. Its only buttons start and stop a voice note (Buttons, below).
     session control's or the "Voice Note" control's intent runs (`mayStart`),
     the user's Live Activities switch on, and a session `active`. A start the
     system refuses
-    is not asked again for that session. The app never prompts or explains
+    is not asked again for that session. A start made while an end is still in
+    flight (a leftover's at launch, the previous session's) waits its turn; it
+    is requested then only if the driver has asked for no end or start since,
+    and a refusal then counts as one made at once, whether or not anything
+    settles. The app never prompts or explains
     when Live Activities are off; iOS asks the user itself on the first
     activity.
   - **Update.** Only when the phase, a date or a flag changes: never for

@@ -19,6 +19,8 @@ enum SessionActivityTests {
             ("sessionEndEndsAtOnce", isolated(testSessionEndEndsAtOnce)),
             ("newSessionReplacesTheOldActivity", isolated(testNewSessionReplacesTheOldActivity)),
             ("settleReportsWhetherTheActivityShows", isolated(testSettleReportsWhetherTheActivityShows)),
+            ("aQueuedStartRefusedLaterIsForgottenWithoutSettle", isolated(testAQueuedStartRefusedLaterIsForgottenWithoutSettle)),
+            ("aQueuedStartEndedBeforeItsTurnIsNeverRequested", isolated(testAQueuedStartEndedBeforeItsTurnIsNeverRequested)),
             ("startedAtIsWhenTheActivityStarted", isolated(testStartedAtIsWhenTheActivityStarted)),
             ("aRemovedActivityIsReportedAndShownAgainOnlyWhenItMayStart",
              isolated(testARemovedActivityIsReportedAndShownAgainOnlyWhenItMayStart)),
@@ -401,6 +403,55 @@ enum SessionActivityTests {
         TestSupport.expectEqual(settled(other), true)
     }
 
+    /// A start queued behind an end still in flight (here a leftover's, at launch) that ActivityKit refuses when its
+    /// turn comes counts as refused (ARCHITECTURE.md, "Live Activity", Start), in the foreground too, where nothing
+    /// calls `settle()`: the driver shows none and does not ask again for that session.
+    @MainActor
+    private static func testAQueuedStartRefusedLaterIsForgottenWithoutSettle() {
+        let system = FakeActivitySystem()
+        system.holdLeftover()
+        let driver = SessionActivityDriver(backend: QueuedActivityBackend(system: system))
+        driver.launch()
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { system.holdsLeftover }, "the leftover's end never began")
+        system.refuses = true
+        driver.sync(input(), mayStart: true, now: now)
+        TestSupport.expectEqual(system.requests.count, 0)   // waits behind the leftover's end
+        system.releaseLeftover()
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { system.requests.count == 1 }, "the queued start never ran")
+        TestSupport.expectEqual(driver.startedAt, nil)
+        // Not asked again for that session, in the foreground or from a control.
+        driver.sync(input(dictation: Fixture.dictation(.recording)), mayStart: true, now: now + 1)
+        driver.sync(input(), mayStart: true, now: now + 2)
+        TestSupport.expectEqual(system.requests.count, 1)
+        TestSupport.expectEqual(driver.startedAt, nil)
+        // Another session may ask again.
+        system.refuses = false
+        driver.sync(input(id: sessionB), mayStart: true, now: now + 3)
+        TestSupport.expectEqual(system.requests.count, 2)
+        TestSupport.expectEqual(driver.startedAt, now + 3)
+        TestSupport.expectEqual(settled(driver), true)
+    }
+
+    /// A start queued behind an end in flight, then ended or replaced before its turn, is never requested: ActivityKit
+    /// sees only the start that is current when the queue reaches it.
+    @MainActor
+    private static func testAQueuedStartEndedBeforeItsTurnIsNeverRequested() {
+        let system = FakeActivitySystem()
+        system.holdLeftover()
+        let backend = QueuedActivityBackend(system: system)
+        let driver = SessionActivityDriver(backend: backend)
+        driver.launch()
+        TestSupport.expect(TestSupport.waitUntil(timeout: 2) { system.holdsLeftover }, "the leftover's end never began")
+        driver.sync(input(), mayStart: true, now: now)
+        driver.sync(input(.inactive, expiresAt: nil), mayStart: true, now: now + 1)
+        driver.sync(input(id: sessionB, expiresAt: now + 400), mayStart: true, now: now + 2)
+        TestSupport.expectEqual(system.requests.count, 0)   // all wait behind the leftover's end
+        system.releaseLeftover()
+        TestSupport.expectEqual(settled(driver), true)
+        TestSupport.expectEqual(system.requests.map(\.state), [ready(endsAt: now + 400)])
+        TestSupport.expectEqual(system.ended, 1)   // the leftover's, and no activity of session A's
+    }
+
     /// The user removes the activity from the Lock Screen, or the system ends it (ARCHITECTURE.md, "Live Activity",
     /// Removed): the driver says so once and shows none, and nothing brings it back but a sync that may start one.
     @MainActor
@@ -495,6 +546,7 @@ final class FakeActivityBackend: SessionActivityBackend {
     private var exists = false
 
     var onRemoved: (@MainActor () -> Void)?
+    var onStartRefused: (@MainActor () -> Void)?
     var onEnablementChanged: (@MainActor () -> Void)?
 
     var areActivitiesEnabled: Bool { enabled }
@@ -527,4 +579,59 @@ final class FakeActivityBackend: SessionActivityBackend {
         await Task.yield()
         return exists
     }
+}
+
+/// ActivityKit's calls, faked under the real `QueuedActivityBackend`: what was requested and ended, a leftover whose
+/// end waits until released, and refusals.
+@MainActor
+final class FakeActivitySystem: SessionActivitySystem {
+    final class Handle {}
+
+    var areActivitiesEnabled = true
+    var onEnablementChanged: (@MainActor () -> Void)?
+    /// `request` throws, as ActivityKit does when it refuses.
+    var refuses = false
+    private(set) var requests: [SessionActivityContent] = []
+    private(set) var ended = 0
+    private var leftovers: [Handle] = []
+    private var leftoverHeld = false
+    private var held: CheckedContinuation<Void, Never>?
+
+    struct Refused: Error {}
+
+    /// An earlier run left an activity, whose end, once asked for, waits for `releaseLeftover()`.
+    func holdLeftover() {
+        leftovers = [Handle()]
+        leftoverHeld = true
+    }
+
+    /// The leftover's end has begun and waits.
+    var holdsLeftover: Bool { held != nil }
+
+    func releaseLeftover() {
+        leftoverHeld = false
+        held?.resume()
+        held = nil
+    }
+
+    func refreshEnablement() {}
+
+    func activities() -> [Handle] { leftovers }
+
+    func request(_ content: SessionActivityContent) throws -> Handle {
+        requests.append(content)
+        if refuses { throw Refused() }
+        return Handle()
+    }
+
+    func update(_ activity: Handle, _ content: SessionActivityContent, alert: SessionActivityAlert?) async {}
+
+    func end(_ activity: Handle) async {
+        if leftovers.contains(where: { $0 === activity }), leftoverHeld {
+            await withCheckedContinuation { held = $0 }
+        }
+        ended += 1
+    }
+
+    func removal(of activity: Handle) async -> Bool { false }
 }

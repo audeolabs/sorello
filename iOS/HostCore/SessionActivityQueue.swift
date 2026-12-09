@@ -33,6 +33,7 @@ final class QueuedActivityBackend<System: SessionActivitySystem>: SessionActivit
     /// Calls queued and not yet finished.
     private var pending = 0
     var onRemoved: (@MainActor () -> Void)?
+    var onStartRefused: (@MainActor () -> Void)?
     /// Counts the driver's starts and ends, as they are asked for, not as their queued calls run. An activity reports
     /// its removal only while the count is still the one its start was asked under: once the driver has asked to end
     /// it, or started another, it is on its way out and never reports.
@@ -62,14 +63,18 @@ final class QueuedActivityBackend<System: SessionActivitySystem>: SessionActivit
         }
     }
 
-    /// With nothing queued, the request is made now and its refusal reported. Behind an end still in flight (a leftover
+    /// With nothing queued, the request is made now and its refusal returned. Behind an end still in flight (a leftover
     /// at launch, the previous session's) it waits its turn, so the ended activity no longer counts against the
-    /// system's limit; a refusal then only leaves the session without an activity.
+    /// system's limit. It is made then only if the driver has asked for no end or start since, and its refusal is
+    /// reported (`onStartRefused`).
     func start(_ content: SessionActivityContent) -> Bool {
         epoch += 1
         let epoch = epoch
         guard pending > 0 else { return request(content, epoch) }
-        enqueue { [weak self] in _ = self?.request(content, epoch) }
+        enqueue { [weak self] in
+            guard let self, self.epoch == epoch else { return }
+            if !self.request(content, epoch) { self.onStartRefused?() }
+        }
         return true
     }
 

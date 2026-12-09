@@ -53,7 +53,9 @@ protocol SessionActivityBackend: AnyObject {
     var areActivitiesEnabled: Bool { get }
     /// Ends, at once, every activity an earlier run left behind.
     func endLeftovers()
-    /// Requests the activity; false when the system refuses.
+    /// Requests the activity; false when the system refuses. True for a request that waits its turn behind an end
+    /// still in flight: it is made then only if no end or start has been asked for since, and a refusal is reported
+    /// through `onStartRefused`.
     func start(_ content: SessionActivityContent) -> Bool
     /// Updates the activity this run started, without an alert unless `alert` says one.
     func update(_ content: SessionActivityContent, alert: SessionActivityAlert?)
@@ -64,6 +66,8 @@ protocol SessionActivityBackend: AnyObject {
     /// Hears that the activity this run started is gone other than by `end`: the user removed it, or the system
     /// ended it.
     var onRemoved: (@MainActor () -> Void)? { get set }
+    /// Hears that a start that waited its turn, and was still the last start or end asked for, was refused.
+    var onStartRefused: (@MainActor () -> Void)? { get set }
     /// Hears that the user's Live Activities enablement switch changed (optional; default no-op).
     var onEnablementChanged: (@MainActor () -> Void)? { get set }
     /// Refreshes cached enablement once (for example on foreground activation); optional, default no-op.
@@ -202,6 +206,7 @@ final class SessionActivityDriver {
     init(backend: SessionActivityBackend) {
         self.backend = backend
         backend.onRemoved = { [weak self] in self?.activityRemoved() }
+        backend.onStartRefused = { [weak self] in self?.startRefused() }
         backend.onEnablementChanged = { [weak self] in self?.onEnablementChanged?() }
     }
 
@@ -213,6 +218,16 @@ final class SessionActivityDriver {
         startedAt = nil
         needsFastTick = false
         onRemoved?()
+    }
+
+    /// A start the system refused once it was queued: refused, as one refused at once, and not asked again for that
+    /// session. Reported only for the last start asked for, so `shown` is still the session it was asked for.
+    private func startRefused() {
+        guard let current = shown else { return }
+        refusedSessionID = current.sessionID
+        shown = nil
+        startedAt = nil
+        needsFastTick = false
     }
 
     /// Once, at launch, before any session can start.
