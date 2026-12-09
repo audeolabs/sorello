@@ -126,11 +126,12 @@ in a later version. Each is off until you turn it on, and turning it off puts th
   the word or Sorello heard a symbol: "Add five milliliters" and "Add 5 mL" become "Add 5 ml", "twenty five
   microns" becomes "25 μm", "two milligrams per milliliter" and "2 mg/mL" become "2 mg ml⁻¹", "spin for ten
   minutes" becomes "spin for 10 min", and "store at minus eighty degrees Celsius" becomes "store at −80 °C". It
-  knows units of length, volume, mass, amount, concentration, temperature and time. A number said in words
-  before a unit is written in digits, and so are both ends of a range ("between 2 and 5 ml"). A unit with no
-  number before it, as in "the meter reading", stays a word, as do "degrees" on its own and "moles" and "molar"
-  after a number said as a word ("two moles on her arm"). With "Numbers as digits" off, only numbers already in
-  digits count.
+  knows units of length, volume, mass, amount, concentration, temperature and time, and "squared" and "cubed"
+  ("9.8 m s⁻²"). A number said in words before a unit is written in digits, and so are both ends of a range
+  ("between 2 and 5 ml", "−20 to −80 °C"). A unit with no number before it, as in "the meter reading", stays a
+  word, as does "degrees" on its own. "Moles", "molar", "hours", "minutes" and "seconds" after a number said as a
+  word also stay, because they are everyday words too ("give me one minute"); after digits ("2 hours") they become
+  symbols. With "Numbers as digits" off, only numbers already in digits count.
 
 ### Other settings
 

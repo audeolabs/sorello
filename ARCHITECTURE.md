@@ -46,7 +46,8 @@ two apps share and what keeps them apart.
   degrees Celsius" "−80 °C". Nature's style decides because it has the
   highest impact factor of the journals compared (Nature, Science, JACS).
   It runs after numbers and before spoken delimiters, and
-  `SpokenUnitFormatter` says exactly what it changes. All of these are small deterministic rules.
+  `SpokenUnitFormatter` says exactly what it changes. All of these are
+  small deterministic rules.
 - **Dictionary.** Names and terms bias the recognizer, each with its own
   strength, optionally limited to chosen apps. When the user corrects a
   word right after a dictation, Sorello can offer to add it.

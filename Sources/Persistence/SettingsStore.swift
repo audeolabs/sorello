@@ -58,7 +58,7 @@ public final class SettingsStore {
         didSet { Keys.spokenDelimiters.write(spokenDelimiters, to: defaults) }
     }
 
-    /// Write a scientific unit said after a number as its symbol, "5 milliliters" as "5 ml". A Labs experiment, off by
+    /// Write a unit after a number as Nature writes it, "5 milliliters" and "5 mL" as "5 ml". A Labs experiment, off by
     /// default.
     public var spokenUnits: Bool {
         didSet { Keys.spokenUnits.write(spokenUnits, to: defaults) }

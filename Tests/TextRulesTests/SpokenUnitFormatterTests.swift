@@ -31,6 +31,13 @@ import TextRules
         ])
     }
 
+    /// Hours, minutes and seconds are everyday words too ("give me one minute"), so they are symbols only after
+    /// digits, as the recognizer writes a timing ("2 hours").
+    @Test func timeNeedsDigits() {
+        check([("Incubate for 2 hours", "Incubate for 2 h"), ("30 seconds", "30 s"), ("five milliseconds", "5 ms")])
+        unchanged(["Hold on one second", "Give me one minute", "Wait two seconds", "a few minutes later"])
+    }
+
     @Test func everySpokenUnitHasItsSymbol() {
         let cases = [
             ("kilometers", "km"), ("meters", "m"), ("centimeters", "cm"), ("millimeters", "mm"),
@@ -58,6 +65,23 @@ import TextRules
         ])
     }
 
+    @Test func everyWrittenFormHasItsSymbol() {
+        let cases = [
+            ("km", "km"), ("m", "m"), ("cm", "cm"), ("mm", "mm"), ("μm", "μm"), ("µm", "μm"), ("nm", "nm"),
+            ("Å", "Å"), ("l", "l"), ("L", "l"), ("ml", "ml"), ("mL", "ml"), ("μl", "μl"), ("μL", "μl"),
+            ("µl", "μl"), ("µL", "μl"), ("ul", "μl"), ("uL", "μl"), ("nl", "nl"), ("nL", "nl"), ("kg", "kg"), ("g", "g"),
+            ("mg", "mg"), ("μg", "μg"), ("µg", "μg"), ("ug", "μg"), ("mcg", "μg"), ("ng", "ng"), ("mol", "mol"),
+            ("mmol", "mmol"), ("μmol", "μmol"), ("µmol", "μmol"), ("umol", "μmol"), ("nmol", "nmol"), ("M", "M"),
+            ("mM", "mM"), ("μM", "μM"), ("µM", "μM"), ("uM", "μM"), ("nM", "nM"), ("°C", "°C"), ("ºC", "°C"),
+            ("°F", "°F"), ("ºF", "°F"), ("K", "K"), ("h", "h"), ("hr", "h"), ("hrs", "h"), ("min", "min"),
+            ("mins", "min"), ("s", "s"), ("sec", "s"), ("secs", "s"), ("ms", "ms"), ("μs", "μs"), ("µs", "μs"),
+            ("ns", "ns"),
+        ]
+        check(cases.map { ("12 \($0.0)", "12 \($0.1)") })
+        // Written forms match only as written.
+        unchanged(["5 MG", "5 ML", "2 Min", "5 S", "3 KG", "4 Hrs", "2 UL"])
+    }
+
     /// Singular and plural, British and American spellings, any case; symbols keep their case.
     @Test func spellingsAndCaseDoNotMatter() {
         check([
@@ -68,11 +92,11 @@ import TextRules
         ])
         // "M" is molar and "m" a metre; "MG" is not a symbol.
         check([("5 M", "5 M"), ("5 m", "5 m")])
-        unchanged(["5 MG", "5 ML"])
     }
 
     @Test func decimalsAndThousandsAreNumbers() {
         check([
+            ("5 million milliliters", "5 million ml"), ("2.5 billion nanometers", "2.5 billion nm"),
             ("2.5 milliliters", "2.5 ml"), (".5 grams", ".5 g"), ("0.25 millimolar", "0.25 mM"),
             ("10,000 meters", "10,000 m"), ("5-10 milligrams", "5-10 mg"),
         ])
@@ -85,7 +109,8 @@ import TextRules
             ("one meter", "1 m"), ("(twenty five milliliters)", "(25 ml)"), ("twenty-five meters", "25 m"),
             ("a hundred and five meters", "105 m"), ("Add a hundred milliliters", "Add 100 ml"),
             ("two thousand and one meters", "2001 m"), ("thirteen thousand grams", "13,000 g"),
-            ("three point five grams", "3.5 g"), ("First line.\ntwenty five milliliters", "First line.\n25 ml"),
+            ("three point five grams", "3.5 g"), ("Add point oh five milliliters", "Add 0.05 ml"),
+            ("three point oh five grams", "3.05 g"), ("First line.\ntwenty five milliliters", "First line.\n25 ml"),
             ("\"twenty five milliliters\"", "\"25 ml\""),
         ])
     }
@@ -112,9 +137,11 @@ import TextRules
     @Test func bothEndsOfARangeAreDigits() {
         check([
             ("between two and five milliliters", "between 2 and 5 ml"), ("two to five grams", "2 to 5 g"),
-            ("Add between 2 and 5 mL", "Add between 2 and 5 ml"), ("two or three hours", "2 or 3 h"),
-            ("two to 5 mL", "2 to 5 ml"),
+            ("Add between 2 and 5 mL", "Add between 2 and 5 ml"), ("two or three grams", "2 or 3 g"),
+            ("two to 5 mL", "2 to 5 ml"), ("two through five milliliters", "2 through 5 ml"),
         ])
+        // "and" joins a range only after "between".
+        check([("steps one and five grams", "steps one and 5 g")])
     }
 
     /// A temperature below zero takes the minus sign, said or written.
@@ -123,7 +150,13 @@ import TextRules
             ("Store at minus eighty degrees Celsius", "Store at −80 °C"), ("minus 80 degrees C", "−80 °C"),
             ("negative two kelvin", "−2 K"), ("at -20 °C", "at −20 °C"), ("at -20°C", "at −20 °C"),
             ("from 5-10 °C", "from 5-10 °C"),
+            ("Store at minus twenty to minus eighty degrees Celsius", "Store at −20 to −80 °C"),
+            ("between minus ten and five degrees C", "between −10 and 5 °C"),
+            ("minus two to five degrees Celsius", "−2 to 5 °C"),
+            ("-20 to -5 °C", "−20 to −5 °C"), ("between -10 and 5 °C", "between −10 and 5 °C"),
         ])
+        // After a number, "minus" is arithmetic.
+        check([("100 minus 20 degrees Celsius", "100 minus 20 °C")])
         // Only a temperature: elsewhere "minus" is arithmetic.
         check([("10 milliliters minus two milliliters", "10 ml minus 2 ml")])
     }
@@ -152,6 +185,9 @@ import TextRules
             ("😀 5 milligrams per milliliter", "😀 5 mg ml⁻¹"),
             // After "per", only a unit counts.
             ("5 grams per person", "5 g per person"),
+            ("9.8 meters per second squared", "9.8 m s⁻²"),
+            ("2 grams per centimeter cubed", "2 g cm⁻³"),
+            ("5 meters squared", "5 m²"),
         ])
     }
 
@@ -162,6 +198,7 @@ import TextRules
             "5 metersticks", "5 meter-long rods", "5\nmeters", "v2 meters", "1.2.3 meters", "3 molars",
             "5 degrees", "Store at minus 80 degrees", "5 degrees Cooler", "5 percent", "5mL", "4K", "I'm 5", "five", "",
             "a $5 meter", "a €5 liter", "a £20 kilogram bag", "at 3:05 meters", "and/or 5 per",
+            "We took 2 L.A. trips", "two M&Ms", "the 2 M.D. reports", "𝑥5 meters", "٢5 meters",
         ])
     }
 
