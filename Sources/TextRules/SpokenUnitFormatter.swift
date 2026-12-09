@@ -7,7 +7,9 @@ import Foundation
 /// - The number is digits as the number rule writes them ("2.5", ".5", "10,000"), not part of a longer run of
 ///   letters, digits or dots ("v2", "1.2.3"). With `numberWords`, a number word from zero to nine counts too and is
 ///   written as its digit, because a symbol takes digits and the number rule leaves those as words; a number word
-///   inside a longer number left as words ("a hundred and five", "twenty-five", "point five") does not.
+///   inside a longer number left as words ("a hundred and five", "twenty-five", "three point five", "minus five")
+///   does not. "and", "point" and "oh" continue a number only after one: "salt and five grams" → "salt and 5 g".
+///   "mole" and "molar" are everyday words too ("two moles on her arm"), so they count only after digits.
 /// - The unit follows the number after spaces or tabs, in either spelling, singular or plural, in any case, and
 ///   ends where its word ends: "5 metersticks" and "5 meter-long" stay. The units are length (km, m, cm, mm, μm,
 ///   nm, Å), volume (l, ml, μl, nl), mass (kg, g, mg, μg, ng), amount (mol, mmol, μmol, nmol), concentration (M,
@@ -30,7 +32,8 @@ public enum SpokenUnitFormatter {
             } else {
                 guard numberWords,
                       let digit = smallNumbers[source.substring(with: match.range(at: 2)).lowercased()],
-                      !followsNumberWord(source, before: match.range.location) else { continue }
+                      !digitsOnly.contains(source.substring(with: match.range(at: 4)).lowercased()),
+                      !continuesNumber(source, before: match.range.location) else { continue }
                 quantity = digit
             }
             result += source.substring(with: NSRange(location: copied, length: match.range.location - copied))
@@ -111,22 +114,42 @@ public enum SpokenUnitFormatter {
         "eight": "8", "nine": "9",
     ]
 
-    /// Words after which a small number word is the end of a longer number the number rule left as words.
+    /// Units that are everyday words as well, so a number word before them is not enough.
+    private static let digitsOnly: Set<String> = ["mole", "moles", "molar"]
+
+    /// Number words, and signs: a small number word after one ends a longer number the number rule left as words.
     private static let numberWords: Set<String> = [
         "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
         "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty",
         "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "million", "billion", "trillion",
-        "and", "point", "minus", "negative", "plus", "oh",
+        "minus", "negative",
     ]
 
-    /// Whether the word before `location`, past spaces and tabs only, is a number word.
-    private static func followsNumberWord(_ source: NSString, before location: Int) -> Bool {
+    /// Words that join a number only after a number word ("a hundred and five", "three point five", "two oh five"),
+    /// and are ordinary words elsewhere ("salt and five grams"). "and" joins only after a scale word: "two and five"
+    /// is a range.
+    private static let joiners: [String: Set<String>] = [
+        "and": ["hundred", "thousand", "million", "billion", "trillion"],
+        "point": numberWords, "oh": numberWords,
+    ]
+
+    /// Whether the small number word at `location` ends a longer number: the word before it is a number word or a
+    /// sign, or joins it to one.
+    private static func continuesNumber(_ source: NSString, before location: Int) -> Bool {
+        guard let (previous, start) = word(in: source, before: location) else { return false }
+        if numberWords.contains(previous) { return true }
+        guard let after = joiners[previous], let (joined, _) = word(in: source, before: start) else { return false }
+        return after.contains(joined)
+    }
+
+    /// The word, lowercased, that ends at `location` past spaces and tabs only, and where it starts.
+    private static func word(in source: NSString, before location: Int) -> (String, Int)? {
         var end = location
         while end > 0, isBlank(source.character(at: end - 1)) { end -= 1 }
         var start = end
         while start > 0, !isBlank(source.character(at: start - 1)) { start -= 1 }
-        guard start < end else { return false }
-        return numberWords.contains(source.substring(with: NSRange(location: start, length: end - start)).lowercased())
+        guard start < end else { return nil }
+        return (source.substring(with: NSRange(location: start, length: end - start)).lowercased(), start)
     }
 
     private static func isBlank(_ unit: unichar) -> Bool { unit == 0x20 || unit == 0x09 }

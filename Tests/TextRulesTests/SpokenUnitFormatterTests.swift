@@ -72,10 +72,33 @@ import TextRules
     /// A number word that is part of a longer number left as words is not the whole number.
     @Test func aNumberWordInsideALongerNumberIsLeftAlone() {
         let cases = [
-            "a hundred and five meters", "twenty five meters", "twenty-five meters", "three point five grams",
-            "minus five degrees Celsius",
+            "a hundred and five meters", "two thousand and one meters", "twenty five meters", "twenty-five meters",
+            "three point five grams", "two oh five meters", "minus five degrees Celsius", "negative two kelvin",
         ]
         for spoken in cases { #expect(format(spoken) == spoken, "\(spoken)") }
+    }
+
+    /// "and", "point" and "oh" continue a number only after one; elsewhere they are ordinary words.
+    @Test func aConjunctionBeforeANumberWordDoesNotHideIt() {
+        let cases = [
+            ("Add buffer and five milliliters.", "Add buffer and 5 ml."),
+            ("salt and two grams", "salt and 2 g"),
+            ("a good point five meters on", "a good point 5 m on"),
+            ("And five grams", "And 5 g"),
+        ]
+        for (spoken, written) in cases { #expect(format(spoken) == written, "\(spoken)") }
+    }
+
+    /// "mole" and "molar" are also everyday words, so they are units only after digits.
+    @Test func molesAndMolarsNeedDigits() {
+        let cases = [
+            ("She has two moles on her back", "She has two moles on her back"),
+            ("One molar was extracted", "One molar was extracted"),
+            ("2 moles of salt", "2 mol of salt"),
+            ("0.5 molar", "0.5 M"),
+            ("five millimolar", "5 mM"),
+        ]
+        for (spoken, written) in cases { #expect(format(spoken) == written, "\(spoken)") }
     }
 
     /// "per" between units becomes a slash, and seconds, minutes and hours count after "per".

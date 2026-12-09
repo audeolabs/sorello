@@ -12,7 +12,8 @@ struct Lab {
         [Lab(experiment: LabExperiment(
                 id: "spokenUnits",
                 title: String(localized: "Scientific units as symbols"),
-                detail: String(localized: "“5 milliliters” becomes “5 ml”, and “10 microns” “10 μm”."),
+                detail: String(localized:
+                    "A unit said after a number is written as its symbol: “5 milliliters” becomes “5 ml”."),
                 symbol: "ruler"),
              setting: \.spokenUnits)]
     }

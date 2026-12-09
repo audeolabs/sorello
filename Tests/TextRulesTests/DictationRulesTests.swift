@@ -138,6 +138,8 @@ import TextRules
         #expect(result.text == "[dictated] \"2.5 mg/ml\"")
         #expect(result.spoken == "Quote two point five milligrams per milliliter end quote")
         #expect(result.pressEnter && result.addedPromptTag)
+        #expect(process("Add five grams and five milliliters.", numbers: true, units: true).text
+            == "Add 5 g and 5 ml.")
         let macro = VoiceMacro(command: "five meters", text: "Synthetic text.")
         #expect(process("Five meters.", macros: [macro], numbers: true, units: true).text == "Synthetic text.")
     }

@@ -41,7 +41,7 @@ two apps share and what keeps them apart.
   Hold to Talk can be set to start one, in place of a hands-free dictation.
   An experiment in Labs (section 8, "Windows") writes a scientific unit
   said right after a number as its symbol: "5 milliliters" becomes "5 ml",
-  "10 microns" "10 μm", "milligrams per milliliter" "mg/ml". It runs after
+  "10 microns" "10 μm", "5 milligrams per milliliter" "5 mg/ml". It runs after
   numbers and before spoken delimiters, and `SpokenUnitFormatter` says
   exactly what it changes. All of these are small deterministic rules.
 - **Dictionary.** Names and terms bias the recognizer, each with its own
