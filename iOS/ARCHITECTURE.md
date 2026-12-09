@@ -5062,7 +5062,10 @@ nothing is stored unless the user accepts:
 - **Accepting** (`acceptNeverCorrect`) adds the word to the store, makes the
   words in memory what the store now holds, ends the offer and closes the
   strip. The word is then never corrected or offered, in this instance and
-  every later one, in any case, and the corrector is not asked.
+  every later one, in any case, and the corrector is not asked. Where the
+  next words follow ("Next words": a strip revert ends with the keyboard's
+  own space), they show at once, as a Shift would bring them; after a
+  Delete's revert the caret is after the word, and none follow.
 - **Ending without storing:** any key action (a Delete after the revert,
   Shift and layer keys included), another strip choice (the correction chosen
   back), a swipe, dictation or its undo, the trackpad, a caret move or outside

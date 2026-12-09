@@ -1075,7 +1075,8 @@ final class KeyboardEditor {
     }
 
     /// The user tapped the offer: its word is added to the store (and to the words in memory, as the store now
-    /// holds them), the offer goes, and the strip closes, its choice made. Nothing without an offer or a store.
+    /// holds them), the offer goes, and the strip closes, its choice made; the next words then show where they follow (a
+    /// strip revert's own space), as a Shift would bring them. Nothing without an offer or a store.
     func acceptNeverCorrect() {
         guard let offer = neverCorrectOffer, let neverCorrectStore else { return }
         neverCorrectOffer = nil
@@ -1083,6 +1084,7 @@ final class KeyboardEditor {
         neverCorrectWords = Set(neverCorrectStore.add(offer.word).words)
         swipe = nil
         typingSuggestions = nil
+        refreshNextWords()
     }
 
     /// A revert offers to never correct its word, with a store bound and a word the store can keep.

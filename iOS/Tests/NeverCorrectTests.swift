@@ -25,6 +25,7 @@ enum NeverCorrectTests {
             ("aRevertOffersToNeverCorrectTheWord", testARevertOffersToNeverCorrectTheWord),
             ("acceptingStoresTheWordForEveryInstance", testAcceptingStoresTheWordForEveryInstance),
             ("acceptingFromTheStripClosesIt", testAcceptingFromTheStripClosesIt),
+            ("acceptingShowsTheNextWordsWhereTheyFollow", testAcceptingShowsTheNextWordsWhereTheyFollow),
             ("acceptingClosesTheTypingStripToo", testAcceptingClosesTheTypingStripToo),
             ("anythingElseEndsTheOffer", testAnythingElseEndsTheOffer),
             ("ownEchoesKeepTheOffer", testOwnEchoesKeepTheOffer),
@@ -368,6 +369,34 @@ enum NeverCorrectTests {
             TestSupport.expectEqual(rig.strip, nil)
             TestSupport.expectEqual(rig.text, "teh ")
             TestSupport.expectEqual(store.load().words, ["teh"])
+        }
+    }
+
+    /// A strip revert ends with the keyboard's own space, so once accepting closes the strip the next words show at once,
+    /// as a Shift would bring them, and a Shift after only recases them. A Delete's revert leaves the caret after the word,
+    /// where no next words follow, before or after a Shift.
+    private static func testAcceptingShowsTheNextWordsWhereTheyFollow() {
+        withStore { store in
+            let rig = rig(store, alternatives: ["teh": ["the"]])
+            rig.corrector.following = ["teh ": ["you", "later"]]
+            rig.tap("teh")
+            rig.press(.space)
+            rig.choose(0)
+            TestSupport.expectEqual(rig.text, "teh ")
+            rig.editor.acceptNeverCorrect()
+            TestSupport.expectEqual(rig.strip, NextWordTests.plain(["you", "later"]))
+            rig.press(.shift)
+            TestSupport.expectEqual(rig.strip, NextWordTests.plain(["You", "Later"]))
+        }
+        withStore { store in
+            let rig = rig(store)
+            rig.corrector.followingAny = ["you", "later"]
+            revert(rig)
+            TestSupport.expectEqual(rig.text, "teh")
+            rig.editor.acceptNeverCorrect()
+            TestSupport.expectEqual(rig.strip, nil)
+            rig.press(.shift)
+            TestSupport.expectEqual(rig.strip, nil)
         }
     }
 
