@@ -203,26 +203,37 @@ final class CoreMLSpeechModel: SpeechModel {
     /// user content is read.
     func prepare() throws(EngineFailure) {
         do {
-            try models.prepare(load: loadEncoder, warm: Self.warm)
+            try models.prepare(load: loadEncoder, warm: warm)
         } catch {
             throw .loadFailed
         }
     }
 
     private func loadEncoder(seconds: Int) throws -> MLModel {
-        let configuration = MLModelConfiguration()
-        configuration.computeUnits = compute.computeUnits
-        configuration.functionName = "b\(seconds)"
-        return try MLModel(contentsOf: directory.appendingPathComponent("Encoder.mlmodelc"), configuration: configuration)
+        try autoreleasepool {
+            let configuration = MLModelConfiguration()
+            configuration.computeUnits = compute.computeUnits
+            configuration.functionName = "b\(seconds)"
+            return try MLModel(contentsOf: directory.appendingPathComponent("Encoder.mlmodelc"),
+                               configuration: configuration)
+        }
     }
 
-    private static func warm(seconds: Int, model: MLModel) throws {
+    /// Warms the encoder reusing `melInput`/`lengthInput`/`encoderInput` inside an `autoreleasepool`, avoiding a
+    /// duplicate `[1, 128, 1501]` `MLMultiArray` allocation and draining Core ML temporaries immediately. Relies on
+    /// `init` having verified `melRowStride >= Self.encoderFrameSize` and `mel.strides[2] == 1`.
+    private func warm(seconds: Int, model: MLModel) throws {
         let size = seconds * 100 + 1
-        let mel = try MLMultiArray(shape: [1, 128, NSNumber(value: size)], dataType: .float32)
-        mel.dataPointer.bindMemory(to: Float.self, capacity: mel.count).initialize(repeating: 0, count: mel.count)
-        let length = try MLMultiArray(shape: [1], dataType: .int32)
-        length[0] = NSNumber(value: size)
-        _ = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: ["mel": mel, "mel_length": length]))
+        precondition(size == Self.encoderFrameSize, "Encoder frame size must match the 15 s function")
+        try autoreleasepool {
+            let rowBytes = Self.encoderFrameSize * MemoryLayout<Float>.size
+            let rowStrideBytes = melRowStride * MemoryLayout<Float>.size
+            for row in 0..<128 {
+                memset(melInput.dataPointer.advanced(by: row * rowStrideBytes), 0, rowBytes)
+            }
+            lengthInput.dataPointer.storeBytes(of: Int32(size), as: Int32.self)
+            _ = try model.prediction(from: encoderInput)
+        }
     }
 
     func project(_ input: [Float], check: () throws -> Void) throws -> Projection? {
@@ -238,17 +249,19 @@ final class CoreMLSpeechModel: SpeechModel {
         precondition(size == Self.encoderFrameSize, "Encoder frame size must match the 15 s function")
         let destination = melInput.dataPointer.bindMemory(to: Float.self, capacity: 128 * melRowStride)
         let features = frontend.compute(pcm, into: destination, stride: melRowStride)
-        lengthInput.dataPointer.bindMemory(to: Int32.self, capacity: 1).pointee = Int32(features.valid)
-        let result = try model.prediction(from: encoderInput)
-        guard let output = result.featureValue(for: "encoder")?.multiArrayValue,
-              let valid = result.featureValue(for: "encoder_length")?.multiArrayValue else {
-            throw TranscriptionError.invalidModelOutput
+        lengthInput.dataPointer.storeBytes(of: Int32(features.valid), as: Int32.self)
+        return try autoreleasepool {
+            let result = try model.prediction(from: encoderInput)
+            guard let output = result.featureValue(for: "encoder")?.multiArrayValue,
+                  let valid = result.featureValue(for: "encoder_length")?.multiArrayValue else {
+                throw TranscriptionError.invalidModelOutput
+            }
+            let frames = try EncoderFrames(output, validLength: valid[0].intValue)
+            let projection = FloatBuffer(count: frames.count * NativeWeights.hidden)
+            math.project(frames, length: frames.count, into: projection.pointer)
+            return Projection(buffer: projection, frames: frames.count,
+                              bytes: frames.count * NativeWeights.hidden * MemoryLayout<Float>.size)
         }
-        let frames = try EncoderFrames(output, validLength: valid[0].intValue)
-        let projection = FloatBuffer(count: frames.count * NativeWeights.hidden)
-        math.project(frames, length: frames.count, into: projection.pointer)
-        return Projection(buffer: projection, frames: frames.count,
-                          bytes: frames.count * NativeWeights.hidden * MemoryLayout<Float>.size)
     }
 
     func decode(_ projection: Projection, offset: Int, bias: BiasGraph?, check: () throws -> Void) throws -> [HeardWord] {

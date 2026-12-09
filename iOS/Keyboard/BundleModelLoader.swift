@@ -83,19 +83,31 @@ final class BundleModelLoader<Model: Sendable> {
         }
     }
 
+    /// Whether a background load is currently in flight.
+    var isLoading: Bool { slot.loading != nil }
+
+    /// Drops any cached model across every subscriber to free memory under pressure. An in-flight load is not
+    /// installed when it completes unless the same source is requested again before then (in which case that single
+    /// load is kept rather than starting a second concurrent load). Subsequent `request(for:_:load:install:)` calls
+    /// reload normally once no load is in flight.
+    func evict() {
+        let step = slot.request(nil)
+        dropAll(clearingCache: step.dropModel, callerOwner: nil, callerInstall: nil)
+    }
+
     /// Stops notifying `owner` (called on controller deallocation) while keeping any cached model warm for the next
     /// controller in this process.
     func unregister(_ owner: UUID) {
         subscribers.removeValue(forKey: owner)
     }
 
-    private func dropAll(clearingCache: Bool, callerOwner: UUID,
-                         callerInstall: @escaping @MainActor (Model?) -> Void) {
+    private func dropAll(clearingCache: Bool, callerOwner: UUID?,
+                         callerInstall: (@MainActor (Model?) -> Void)?) {
         let prior = subscribers
         subscribers = [:]
         if clearingCache { cached = nil }
         for (subOwner, subscriber) in prior where subscriber.installedGeneration != nil {
-            if subOwner == callerOwner {
+            if let callerOwner, subOwner == callerOwner, let callerInstall {
                 callerInstall(nil)
             } else {
                 subscriber.install(nil)

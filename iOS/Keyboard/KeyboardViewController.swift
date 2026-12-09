@@ -204,9 +204,11 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
         refreshSharedSettings()
         documentDidChange()
         input.reset()
-        // Soft key edges and autocorrect (ARCHITECTURE.md, "Soft key edges" and "Word autocorrect") are read when
-        // the keyboard appears, each on or off with the bundle's defaults; both stay off without Full Access.
+        // Typing models (ARCHITECTURE.md, "Swipe typing", "Soft key edges", "Word autocorrect") are shared
+        // process-wide and requested on each appearance so they reload cleanly after a memory warning (no-op while
+        // already cached). Soft key edges and autocorrect stay off without Full Access.
         let settings = fieldSettings
+        input.loadSwipeEngine()
         input.configureSoftKeyEdges(enabled: settings?.softKeyEdgesEnabled ?? false)
         input.configureAutocorrect(enabled: settings?.autocorrectEnabled ?? false)
         // Left-handed mirrors the dictation controls (ARCHITECTURE.md, "Top row"); like the others, read on appearing.
@@ -235,12 +237,18 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
         // Hiding ends an in-keyboard dictation at once (ARCHITECTURE.md, "In-keyboard dictation (experiment)").
         client.willHide()
     }
+    #endif
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
+        #if SORELLO_KEYBOARD_DICTATION
+        let dictationRunning = client.isLocalDictationRunning || KeyboardSpeech.hasRunningAttempt
+        input.memoryWarning(dictationRunning: dictationRunning)
         client.memoryWarning()
+        #else
+        input.memoryWarning(dictationRunning: false)
+        #endif
     }
-    #endif
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)

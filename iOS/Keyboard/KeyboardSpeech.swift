@@ -14,6 +14,11 @@ import SpeechEngine
 final class KeyboardSpeech {
     private static var sharedByPath: [String: KeyboardSpeech] = [:]
 
+    /// Whether any shared `KeyboardSpeech` in this extension process currently has a running dictation attempt.
+    static var hasRunningAttempt: Bool {
+        sharedByPath.values.contains { $0.isAttemptRunning }
+    }
+
     /// The process-wide `KeyboardSpeech` for `modelDirectory` (canonicalized by path so equivalent URLs with or
     /// without trailing slashes share one engine).
     static func shared(for modelDirectory: URL) -> KeyboardSpeech {
@@ -43,6 +48,9 @@ final class KeyboardSpeech {
 
     /// An engine is loaded and prepared, and not on its way out: an attempt now starts warm.
     var isWarm: Bool { coordinator.isWarm }
+
+    /// Whether any controller currently has an active dictation attempt on this speech instance.
+    var isAttemptRunning: Bool { coordinator.isAttemptRunning }
 
     /// `owner` started a dictation attempt.
     func beginAttempt(owner: UUID) {
@@ -112,6 +120,11 @@ final class KeyboardTranscription {
         case failed
     }
 
+    /// Stream options for in-keyboard dictation: progress marks `firstChunkDecoded` (text discarded unread),
+    /// `boundsLeadingSilence` prevents silent starts from growing the silence compactor's buffer without bound, and
+    /// nothing is retained for a correction.
+    private static let streamOptions = SpeechStreamOptions(reportsProgress: true, boundsLeadingSilence: true)
+
     private let speech: KeyboardSpeech
     private let owner: UUID
     private let pipeline: KeyboardAudioPipeline
@@ -152,9 +165,7 @@ final class KeyboardTranscription {
             self.report?(.modelReady(preparationMilliseconds: (ProcessInfo.processInfo.systemUptime - started) * 1_000))
             // The report may have ended the attempt (a deadline judged first): then no stream is opened.
             guard self.report != nil, !Task.isCancelled else { return }
-            // Nothing is retained for a correction. Progress is asked for only to learn when the first chunk is
-            // decoded; its text is never kept.
-            let stream = engine.openStream(SpeechStreamOptions(reportsProgress: true))
+            let stream = engine.openStream(Self.streamOptions)
             self.stream = stream
             if let progress = stream.progress {
                 self.tasks.append(Task { [weak self] in

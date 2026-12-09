@@ -72,6 +72,9 @@ final class KeyboardSpeechCoordinator<Engine: AnyObject> {
     /// An engine is loaded and prepared, and not on its way out: an attempt now starts warm.
     var isWarm: Bool { warmth.isWarm }
 
+    /// Whether any controller currently has an active dictation attempt on this coordinator.
+    var isAttemptRunning: Bool { !ownership.running.isEmpty }
+
     /// `owner` started a dictation attempt.
     func beginAttempt(owner: UUID) {
         ownership.beginAttempt(owner: owner)
