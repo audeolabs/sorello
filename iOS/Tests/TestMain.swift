@@ -17,6 +17,7 @@ struct SorelloIOSTests {
             ("KeyboardDictationAudio", KeyboardDictationAudioTests.tests),
             ("CapturePageMicrophone", CapturePageMicrophoneTests.tests),
             ("KeyboardMicrophoneHold", KeyboardMicrophoneHoldTests.tests),
+            ("KeyboardClientState", KeyboardClientStateTests.tests),
             ("KeyboardWorkLine", KeyboardWorkLineTests.tests),
             ("KeyboardEngineWarmth", KeyboardEngineWarmthTests.tests),
             ("KeyboardSpeechOwnership", KeyboardSpeechOwnershipTests.tests),

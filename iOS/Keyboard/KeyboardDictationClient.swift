@@ -111,7 +111,9 @@ final class KeyboardDictationClient: ObservableObject {
     private var ledger = KeyboardResultLedger()
     /// The result files as last read; most passes decide from it without touching the files.
     private var resultInbox = KeyboardResultInbox()
-    private var isVisible = false
+    private var visibility = KeyboardVisibility.hidden
+    /// From `viewWillAppear` until `viewDidDisappear`, hiding included.
+    private var isVisible: Bool { visibility.isVisible }
     private var hapticsEnabled = false
     private var keyHapticsEnabled = false
     private var generators: (impact: UIImpactFeedbackGenerator, notification: UINotificationFeedbackGenerator)?
@@ -130,14 +132,19 @@ final class KeyboardDictationClient: ObservableObject {
     /// The records behind `state`, so a tap acts on the request the user saw.
     private var shownIntent = StoreRead<KeyboardIntent>.absent
     private var shownStatus = StoreRead<HostStatus>.absent
-    private var manualInsertID: UUID?
+    /// What "Insert last dictation" offers, decided on every pass that delivers results.
+    private var offeredChip = OfferedChip.none
     private var launcherFailed = false
     /// The record request this instance last bounced to Sorello: until the host picks it up, Start stays Start
     /// (`KeyboardPresenter.shownMode`).
     private var bouncedRequestID: UUID?
-    private var notice: (text: String, until: Date)?
-    /// The notice up names a word sent to the dictionary: hiding forgets it with the word.
-    private var noticeNamesWord = false
+    /// A short-lived notice. `namesWord`: it names a word sent to the dictionary, so hiding forgets it with the word.
+    private struct Notice {
+        var text: String
+        var until: Date
+        var namesWord: Bool
+    }
+    private var notice: Notice?
     private var levels: [Float] = []
     private var levelSerial = 0
     private var lastInsertedRequestID: UUID?
@@ -162,12 +169,10 @@ final class KeyboardDictationClient: ObservableObject {
     private var headphones = KeyboardMicrophoneHold.HeadphonesWatch()
     /// The app's `Model/bundle.json` is readable from the keyboard, as of when the keyboard appeared.
     private var modelCarried = false
-    /// Set from `viewWillDisappear` until the keyboard appears again: no in-keyboard dictation starts meanwhile.
-    private var hiding = false
-    /// Set once `viewDidAppear` has run: standby web-view warming waits until then so `viewWillAppear` stays fast.
-    private var hasAppeared = false
-    /// The dictation the chip showed, by id: a host result's request, or an in-keyboard attempt.
-    private var chipLocalAttempt: UUID?
+    /// From `viewWillDisappear` until the keyboard appears again: no in-keyboard dictation starts meanwhile.
+    private var hiding: Bool { visibility.isHiding }
+    /// Once `viewDidAppear` has run: standby web-view warming waits until then so `viewWillAppear` stays fast.
+    private var hasAppeared: Bool { visibility.hasAppeared }
     /// The last in-keyboard attempt, and when it began, for Cancel's bud and Undo (`dictationRequestID`).
     private var lastLocalAttempt: (id: UUID, at: Date)?
     /// Unfinished records of another keyboard process this process has handled, by attempt id: each sends one tap to
@@ -204,8 +209,11 @@ final class KeyboardDictationClient: ObservableObject {
 
     /// Call from `viewWillAppear`. Polling, presence and observations run only while visible.
     func start() {
-        guard !isVisible else { return }
-        isVisible = true
+        // Appearing whatever the access, so nothing a hide set outlives this; a cancelled hide keeps what runs.
+        guard visibility.appear() else { return }
+        #if SORELLO_KEYBOARD_DICTATION
+        memoryWarned = false
+        #endif
         if store == nil, let configuration { store = SharedDictationStore(configuration: configuration) }
         if levelReader == nil, let store { levelReader = store.makeLevelReader() }
         if io == nil, let store { io = KeyboardStoreIO(store: store) }
@@ -221,9 +229,6 @@ final class KeyboardDictationClient: ObservableObject {
             microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
             useBuiltInMicrophone = settings?.useBuiltInMicrophone ?? true
             modelCarried = KeyboardSpeech.carriedModel() != nil
-            hiding = false
-            hasAppeared = false
-            memoryWarned = false
             if keyboardDictationEnabled, useBuiltInMicrophone { observeRoute() }
             #endif
             observations = [notifier.observe(.status) { [weak self] in self?.requestRead() },
@@ -245,19 +250,17 @@ final class KeyboardDictationClient: ObservableObject {
     #if SORELLO_KEYBOARD_DICTATION
     /// Call from `viewDidAppear`: allows warm standby to open after keyboard presentation has finished.
     func didAppear() {
-        guard isVisible, !hiding, !hasAppeared else { return }
-        hasAppeared = true
+        guard visibility.didAppear() else { return }
         pass()
     }
 
     /// Call from `viewWillDisappear`: hiding ends an in-keyboard dictation at once, and its waiting text goes.
     func willHide() {
-        hiding = true
-        hasAppeared = false
+        visibility.willHide()
         memoryWarned = false
         headphones.reset()
         local?.hide()
-        chipLocalAttempt = nil
+        offeredChip.withdrawLocal()
     }
 
     /// Whether this controller currently has an active in-keyboard dictation attempt.
@@ -277,7 +280,7 @@ final class KeyboardDictationClient: ObservableObject {
         #if SORELLO_KEYBOARD_DICTATION
         willHide()
         #endif
-        isVisible = false
+        visibility.hide()
         timers.forEach { $0.invalidate() }
         timers = []
         pollTimer?.invalidate()
@@ -303,11 +306,10 @@ final class KeyboardDictationClient: ObservableObject {
         levelSampledAt = nil
         lastLevelSequence = nil
         // Hiding forgets the word on its way, and every notice that names it; an outcome that arrives later shows
-        // nothing.
+        // nothing. A notice already cleared can still be on the bar (Undo publishes only itself): it goes too.
         pendingWord = nil
-        if noticeNamesWord {
+        if notice?.namesWord ?? true {
             notice = nil
-            noticeNamesWord = false
             state.notice = nil
         }
         addedWordPurge?.invalidate()
@@ -315,7 +317,7 @@ final class KeyboardDictationClient: ObservableObject {
         // No field identity outlives the keyboard being visible: a request bound to a field is never
         // auto-inserted after hiding (it stays available as "Insert last dictation").
         ledger.forgetFieldBindings()
-        manualInsertID = nil
+        offeredChip = .none
         // No transcript stays in memory while hidden; the next appearance reads the files again.
         resultInbox.reset()
     }
@@ -420,7 +422,7 @@ final class KeyboardDictationClient: ObservableObject {
         // The chip acts on the result it showed, by id, and does nothing if that one has expired or been taken.
         let shownChip = (shown ?? state).chipResultID
         guard local?.isRunning != true, let shownChip else { return refresh() }
-        if shownChip != manualInsertID {
+        if offeredChip != .host(shownChip) {
             if let local, let store, let target, !target.isEditingBusy {
                 // Checked again right before the text is delivered: the host owning the microphone drops it.
                 if KeyboardDictationRoute.hostOwnsMicrophone(access: access, status: store.readStatus(),
@@ -434,7 +436,7 @@ final class KeyboardDictationClient: ObservableObject {
             return refresh()
         }
         #endif
-        if let store, let target, !target.isEditingBusy, let requestID = manualInsertID {
+        if let store, let target, !target.isEditingBusy, let requestID = offeredChip.hostRequestID {
             let read = store.readResult(requestID: requestID)
             if let result = read.value,
                ledger.disposition(of: result, documentID: target.documentID, now: Date()) != .ignore {
@@ -1005,38 +1007,33 @@ final class KeyboardDictationClient: ObservableObject {
         autoInsertWaiting = !plan.autoInsert.isEmpty
         #if SORELLO_KEYBOARD_DICTATION
         if local?.nextBoundText != nil { autoInsertWaiting = true }
-        if let local {
-            // While one runs, host results are read but none is claimed or inserted, nor offered.
-            guard !local.isRunning else {
-                manualInsertID = nil
-                chipLocalAttempt = nil
-                return
-            }
-            // Then oldest first, one per pass, once the editing side is not busy: the local text chosen is the one taken.
-            if let target, !target.isEditingBusy, let next = local.nextBoundText,
-               plan.autoInsert.first.map({ next.createdAt <= $0.createdAt }) ?? true {
-                manualInsertID = plan.manualInsert?.requestID
-                // The host may own the microphone by now: checked again right before the text is delivered. Then it
-                // is dropped, and nothing else is inserted on this pass.
-                // Read afresh here, not at the pass's start: the host may have published since.
-                if KeyboardDictationRoute.hostOwnsMicrophone(access: access, status: store.readStatus(),
-                                                             intent: store.readIntent(), instanceID: instanceID,
-                                                             now: Date()) {
-                    local.dropText(next.requestID)
-                } else if let result = local.takeBoundText(next.requestID) {
-                    var context = target.contextBeforeInput
-                    insertLocal(result, context: &context)
-                }
-                // Expired between the choice and the take: the next pass chooses again.
-                return
-            }
-            // The chip offers the newest of either kind.
-            if let offered = local.offeredText, plan.manualInsert.map({ offered.createdAt >= $0.createdAt }) ?? true {
-                chipLocalAttempt = offered.requestID
-            } else {
-                chipLocalAttempt = nil
-            }
+        // While one runs, host results are read but none is claimed or inserted, nor offered.
+        if local?.isRunning == true {
+            offeredChip = .none
+            return
         }
+        // The chip offers the newest of either kind, decided on every pass whatever the pass then inserts. The ledger
+        // never offers a result that would insert nothing.
+        offeredChip = .newest(host: plan.manualInsert, local: local?.offeredText)
+        // Then oldest first, one per pass, once the editing side is not busy: the local text chosen is the one taken.
+        if let local, let target, !target.isEditingBusy, let next = local.nextBoundText,
+           plan.autoInsert.first.map({ next.createdAt <= $0.createdAt }) ?? true {
+            // The host may own the microphone by now: checked again right before the text is delivered. Then it is
+            // dropped, and nothing else is inserted on this pass.
+            // Read afresh here, not at the pass's start: the host may have published since.
+            if KeyboardDictationRoute.hostOwnsMicrophone(access: access, status: store.readStatus(),
+                                                         intent: store.readIntent(), instanceID: instanceID, now: Date()) {
+                local.dropText(next.requestID)
+            } else if let result = local.takeBoundText(next.requestID) {
+                var context = target.contextBeforeInput
+                insertLocal(result, context: &context)
+            }
+            // Expired between the choice and the take: the next pass chooses again.
+            return
+        }
+        #else
+        // The ledger never offers a result that would insert nothing.
+        offeredChip = .newest(host: plan.manualInsert, local: nil)
         #endif
         // At most one result per pass, oldest first: what it inserts (a Return) can move the host to
         // another field, so each one is bound again right before it is claimed, on a later pass. A result
@@ -1049,11 +1046,6 @@ final class KeyboardDictationClient: ObservableObject {
         }
         // A consumed request's file is gone, whoever removed it.
         resultInbox.discard(ledger.consumed)
-        // The ledger never offers a result that would insert nothing.
-        manualInsertID = plan.manualInsert?.requestID
-        #if SORELLO_KEYBOARD_DICTATION
-        if chipLocalAttempt != nil { manualInsertID = nil }
-        #endif
     }
 
     /// Claim before insert: the result is inserted only if this call deleted its file, so it lands
@@ -1148,15 +1140,12 @@ final class KeyboardDictationClient: ObservableObject {
         let dictationRequestID = lastLocalAttempt.flatMap { last in
             intent.value.map { $0.issuedAt <= last.at } ?? true ? last.id : nil
         } ?? intent.value?.requestID
-        let canInsertLast = manualInsertID != nil || chipLocalAttempt != nil
         let localAttemptID = local?.runningAttemptID
-        let chipResultID = chipLocalAttempt ?? manualInsertID
         #else
         let dictationRequestID = intent.value?.requestID
-        let canInsertLast = manualInsertID != nil
         let localAttemptID: UUID? = nil
-        let chipResultID = manualInsertID
         #endif
+        let chipResultID = offeredChip.resultID
         if case .recording = mode, KeyboardPresenter.isModelPreparing(status: status, now: now) {
             title = KeyboardMessages.listeningWhilePreparing
         }
@@ -1164,7 +1153,7 @@ final class KeyboardDictationClient: ObservableObject {
         if let current = notice, current.until <= now { notice = nil }
         let next = KeyboardViewState(mode: mode, title: title, hint: KeyboardMessages.hint(for: status.value, now: now),
                                      notice: notice?.text,
-                                     canInsertLast: canInsertLast,
+                                     canInsertLast: chipResultID != nil,
                                      canUndo: target?.canUndoLastDictation == true,
                                      sessionSummary: KeyboardMessages.sessionSummary(for: status.value, now: now),
                                      sessionReady: KeyboardMessages.isSessionReady(status.value, now: now),
@@ -1192,8 +1181,8 @@ final class KeyboardDictationClient: ObservableObject {
     }
 
     private func show(_ text: String, for duration: TimeInterval? = nil, namesWord: Bool = false) {
-        notice = (text, Date().addingTimeInterval(duration ?? Self.noticeDuration))
-        noticeNamesWord = namesWord
+        notice = Notice(text: text, until: Date().addingTimeInterval(duration ?? Self.noticeDuration),
+                        namesWord: namesWord)
     }
 
     // MARK: Haptics

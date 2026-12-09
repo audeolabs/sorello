@@ -2267,6 +2267,30 @@ Lock Screen.
   - **Stop note** (the island in `voiceNote`) writes `stopNote(R)` with a new
     ID, then posts `.intent`. It needs no authentication and binds nothing.
   - "Open Sorello" in the menu uses the same launcher without a request.
+  - **Appearance** (`KeyboardVisibility`, KeyboardCore; pure, tested). One
+    value, never separate flags: `hidden` → `appearing` (`viewWillAppear`)
+    → `visible` (`viewDidAppear`) → `hiding` (`viewWillDisappear`) →
+    `hidden` (`viewDidDisappear`). The client runs from `appearing` until
+    `hidden`. A `viewWillAppear` after a hide, finished or cancelled (no
+    `viewDidDisappear` between them), leaves it `appearing`, with or
+    without Full Access, so nothing a hide set outlives the next
+    appearance; after a cancelled hide the observation that still runs is
+    kept. A repeated `viewWillAppear` changes nothing. Only an `appearing`
+    keyboard becomes `visible`, and a `hidden` one stays `hidden` at
+    `viewWillDisappear`. Without the experiment compiled in, the controller
+    reports only `viewWillAppear` and `viewDidDisappear`, so a shown
+    keyboard stays `appearing`.
+  - **The chip** ("Insert last dictation", `OfferedChip`, KeyboardCore;
+    pure, tested) offers one result by id, a host request's or, in an
+    experiment build, an in-keyboard attempt's, never both. Every pass that
+    delivers results decides it afresh from what is offered then, including
+    a pass that inserts an in-keyboard text; nothing is offered while an
+    in-keyboard dictation runs, and hiding withdraws the in-keyboard one.
+  - **Notices** (a failed write, no speech, open Sorello, the dictionary's
+    outcomes) are one value: their text, when they end, and whether they
+    name a word sent to the dictionary. Clearing a notice clears all three.
+    Hiding takes off the bar a notice that names a word, and one already
+    cleared that the bar may still show.
 - **`HostAppLauncher`** walks the responder chain to the `UIApplication` object
   and calls `open(_:options:completionHandler:)` through the Objective-C
   runtime. It is experimental and an App Review gray area: validate it on
@@ -2664,7 +2688,8 @@ unchanged and always wins.
   - While one runs, the keyboard still reads host results as before but
     claims and inserts none until it ends; then, once the editing side is
     not busy, results are taken oldest first, and the chip offers the
-    newest of either kind. The chip acts on the result it showed, by id, and
+    newest of either kind (`OfferedChip.newest`; a tie goes to the
+    in-keyboard text). The chip acts on the result it showed, by id, and
     does nothing if that one has expired or been taken meanwhile.
   - One `KeyboardSpeech` (and so one `SpeechEngine` and `KeyboardWorkLine`)
     is shared process-wide across `KeyboardViewController` instances for the
