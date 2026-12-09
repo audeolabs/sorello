@@ -477,6 +477,79 @@ struct ModelDownloadTests {
         #expect(setup.server.addresses.count == 4, "Each file is asked for once")
     }
 
+    /// Download pressed again while a cancelled run is still stopping (here its request holds on until released)
+    /// starts a new run once the cancelled one has stopped. It never joins the cancelled run, whose ending is not shown.
+    @Test func startingWhileACancelledRunStopsDownloadsAgain() async throws {
+        let setup = Setup()
+        let weights = Build.address(Self.weights)
+        setup.server.answer(weights, .held)
+        defer { setup.server.release() }
+        let download = setup.download()
+        download.start()
+        #expect(await eventually { setup.server.addresses.contains(weights) })
+        download.cancel()
+        download.start()
+        download.start()
+        let seen = Mutex<[ModelDownloadState]>([])
+        let states = download.states()
+        let watcher = Task { for await state in states { seen.withLock { $0.append(state) } } }
+        defer { watcher.cancel() }
+        guard case .downloading = download.current else {
+            Issue.record("The new run is downloading")
+            return
+        }
+        setup.server.release()
+        #expect(await eventually { download.current == .installed }, "The new run downloads the model")
+        #expect(await eventually { seen.withLock { $0.last == .installed } })
+        #expect(!seen.withLock { $0.contains(.absent) }, "The cancelled run's ending is not shown")
+        #expect(setup.server.addresses.filter { $0 == weights }.count == 2, "The new run asks for the file again")
+        #expect(setup.server.closed == 2, "Each run lets go of its connection")
+    }
+
+    /// `download()` while a cancelled run is still stopping returns how the new run went, not the cancelled one.
+    @Test func downloadingWhileACancelledRunStopsReportsTheNewRun() async throws {
+        let setup = Setup()
+        let vocabulary = Build.address("vocabulary.json")
+        setup.server.answer(vocabulary, .held)
+        defer { setup.server.release() }
+        let download = setup.download()
+        download.start()
+        #expect(await eventually { setup.server.addresses.contains(vocabulary) })
+        download.cancel()
+        // A new run shows, as it starts, what the store holds: more than the cancelled run has shown.
+        let held = ModelDownloadState.downloading(
+            received: ModelStore(root: setup.store).downloadedBytes(setup.build.identity))
+        #expect(download.current != held)
+        let second = Task { await within { await download.download() } }
+        #expect(await eventually { download.current == held }, "download() starts a new run")
+        setup.server.release()
+        let report = try #require(await second.value)
+        #expect(report.state == .installed && !report.wasAlreadyThere)
+        #expect(download.current == .installed)
+    }
+
+    /// Cancel pressed again before the cancelled run has stopped stops the new run too, before it fetches anything.
+    @Test func cancellingTheRunWaitingBehindACancelledOneStopsBoth() async throws {
+        let setup = Setup()
+        let weights = Build.address(Self.weights)
+        setup.server.answer(weights, .held)
+        defer { setup.server.release() }
+        let download = setup.download()
+        download.start()
+        #expect(await eventually { setup.server.addresses.contains(weights) })
+        download.cancel()
+        download.start()
+        download.cancel()
+        let asked = setup.server.requests.count
+        setup.server.release()
+        #expect(await eventually { download.current == .absent })
+        #expect(setup.server.requests.count == asked, "The new run fetches nothing")
+        #expect(setup.server.closed == 1, "Only the first run opened a connection")
+        setup.expectNothingLoadable()
+        let report = try #require(await finish(download))
+        #expect(report.state == .installed)
+    }
+
     /// Two processes on one store (two downloads here): the second waits for the first, then finds the model.
     @Test func aSecondProcessWaitsAndFindsTheModel() async throws {
         let setup = Setup()

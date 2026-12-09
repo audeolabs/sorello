@@ -35,14 +35,39 @@ public struct ModelDownloadReport: Sendable, Equatable {
 /// The speech model's download (ARCHITECTURE.md, section 5, "Getting the model"): the one network connection Sorello
 /// makes. It starts only when `start` is called, which the app does only when the user presses Download, and never
 /// again by itself: not at launch, not on a timer, not after a failure or a quit. One run at a time; a second `start`
-/// joins the first. What the app shows is `state`: the bytes received, or one of four reasons.
+/// joins the first, unless the first was cancelled: then a new run starts once the cancelled one has stopped. What the
+/// app shows is `state`: the bytes received, or one of four reasons.
 public final class ModelDownload: Sendable {
     /// The whole build's size, from the pin; 0 when no build fits this Mac.
     public let size: Int64
 
+    /// One run: the task doing it, and which it is, so a run that has been replaced leaves the state alone.
+    private struct Run {
+        let id: UUID
+        let task: Task<ModelDownloadReport, Never>
+    }
+
+    /// Where the runs stand. A cancelled run can take a moment to stop (finishing a file's check, letting go of the
+    /// store), and is never joined meanwhile: a `start` then makes a new run that waits for it.
+    private enum Phase {
+        /// No run.
+        case idle
+        /// A run the user asked for and has not cancelled; a `start` joins it.
+        case running(Run)
+        /// A cancelled run, still stopping.
+        case cancelling(Run)
+
+        var run: Run? {
+            switch self {
+            case .idle: nil
+            case .running(let run), .cancelling(let run): run
+            }
+        }
+    }
+
     private struct State {
         var current: ModelDownloadState
-        var run: Task<ModelDownloadReport, Never>?
+        var phase = Phase.idle
         var pace = ProgressPace()
         var subscribers: [UUID: AsyncStream<ModelDownloadState>.Continuation] = [:]
     }
@@ -109,7 +134,11 @@ public final class ModelDownload: Sendable {
 
     /// Stops the run at once. What it fetched stays for the next.
     public func cancel() {
-        state.withLock { $0.run }?.cancel()
+        state.withLock { state -> Task<ModelDownloadReport, Never>? in
+            guard case .running(let run) = state.phase else { return nil }
+            state.phase = .cancelling(run)
+            return run.task
+        }?.cancel()
     }
 
     /// Looks again at whether the model is on this Mac, while no run is going: the engine may have found the stored
@@ -117,7 +146,7 @@ public final class ModelDownload: Sendable {
     public func refresh() {
         let resting = Self.resting(model)
         state.withLock { state in
-            guard state.run == nil else { return }
+            guard case .idle = state.phase else { return }
             switch (state.current, resting) {
             case (.installed, _), (_, .installed): publish(resting, in: &state)
             default: break
@@ -132,26 +161,47 @@ public final class ModelDownload: Sendable {
         return model.isOnThisMac ? .installed : .absent
     }
 
-    /// The run in progress, or a new one; nil when there is nothing to download.
+    /// The run in progress, or a new one; nil when there is nothing to download. A new run made while a cancelled one
+    /// is still stopping waits for it to stop, then goes on from what it left.
     private func begin() -> Task<ModelDownloadReport, Never>? {
         guard let build = model.build else { return nil }
-        if case .installed = current, model.isOnThisMac { return nil }
         let received = ModelStore(root: model.storeDirectory).downloadedBytes(build.manifestSHA256)
         return state.withLock { state -> Task<ModelDownloadReport, Never>? in
-            if let run = state.run { return run }
-            let run = Task { await self.perform(build) }
-            state.run = run
+            let stopping: Task<ModelDownloadReport, Never>?
+            switch state.phase {
+            case .running(let run): return run.task
+            case .cancelling(let run): stopping = run.task
+            case .idle:
+                if case .installed = state.current, model.isOnThisMac { return nil }
+                stopping = nil
+            }
+            let id = UUID()
+            let task = Task {
+                let stopped = await stopping?.value
+                return await self.perform(build, as: id, after: stopped)
+            }
+            state.phase = .running(Run(id: id, task: task))
             state.pace = ProgressPace()
             publish(.downloading(received: received), in: &state)
-            return run
+            return task
         }
     }
 
-    private func perform(_ build: ModelPin.Build) async -> ModelDownloadReport {
+    /// Runs the fetch as run `id`, after `stopped`, the cancelled run it waited for, if any.
+    private func perform(_ build: ModelPin.Build, as id: UUID, after stopped: ModelDownloadReport?) async
+        -> ModelDownloadReport {
+        if Task.isCancelled {
+            // Cancelled before it began, while it waited: it fetches nothing. The run it waited for may have installed
+            // the model before it saw its own cancel, and that is still what the app shows.
+            let ended: ModelDownloadState = stopped?.state == .installed ? .installed : .absent
+            end(id, ended)
+            return ModelDownloadReport(state: ended, fetched: 0, seconds: 0, continuedFrom: [], startedAgain: 0,
+                                       wasAlreadyThere: ended == .installed)
+        }
         let started = ContinuousClock.now
         let fetch = ModelFetch(pin: model.pin, build: build, store: ModelStore(root: model.storeDirectory),
                                transport: makeTransport(), clock: clock, version: version, freeSpace: freeSpace,
-                               progress: { [weak self] bytes in self?.progressed(bytes) })
+                               progress: { [weak self] bytes in self?.progressed(bytes, by: id) })
         let (ending, tally) = await fetch.run()
         let elapsed = ContinuousClock.now - started
         let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
@@ -168,19 +218,26 @@ public final class ModelDownload: Sendable {
             ended = .absent
             Diagnostics.record("model.downloadCancelled", ["bytes": Double(tally.fetched), "seconds": seconds])
         }
-        state.withLock { state in
-            state.run = nil
-            publish(ended, in: &state)
-        }
+        end(id, ended)
         return ModelDownloadReport(state: ended, fetched: tally.fetched, seconds: seconds,
                                    continuedFrom: tally.continuedFrom, startedAgain: tally.startedAgain,
                                    wasAlreadyThere: tally.wasAlreadyThere)
     }
 
-    private func progressed(_ bytes: Int64) {
+    /// Run `id` has ended so. A run replaced by a newer one, which waited for it, leaves the state to that one.
+    private func end(_ id: UUID, _ ended: ModelDownloadState) {
+        state.withLock { state in
+            guard state.phase.run?.id == id else { return }
+            state.phase = .idle
+            publish(ended, in: &state)
+        }
+    }
+
+    private func progressed(_ bytes: Int64, by id: UUID) {
         let now = clock.now
         state.withLock { state in
-            guard state.run != nil, case .downloading = state.current, state.pace.admits(at: now) else { return }
+            guard state.phase.run?.id == id, case .downloading = state.current, state.pace.admits(at: now)
+            else { return }
             publish(.downloading(received: bytes), in: &state)
         }
     }

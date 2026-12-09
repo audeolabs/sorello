@@ -29,6 +29,8 @@ final class FakeServer: DownloadTransport {
         case body(Data, declared: Bool)
         /// The file with a `Content-Length` larger than what is sent, and the body ends cleanly early.
         case shortBody
+        /// No answer until `release()`, even after the reader gives up, then no connection: a run slow to stop.
+        case held
     }
 
     private struct State {
@@ -36,6 +38,8 @@ final class FakeServer: DownloadTransport {
         var answers: [String: [Answer]] = [:]
         var requests: [DownloadRequest] = []
         var stalled: [AsyncThrowingStream<Data, any Error>.Continuation] = []
+        var held: [CheckedContinuation<Void, Never>] = []
+        var released = false
         var closed = 0
     }
 
@@ -70,6 +74,16 @@ final class FakeServer: DownloadTransport {
         state.withLock { $0.closed += 1 }
     }
 
+    /// Lets every `held` request go, and any later one at once.
+    func release() {
+        let held = state.withLock { state in
+            state.released = true
+            defer { state.held = [] }
+            return state.held
+        }
+        for continuation in held { continuation.resume() }
+    }
+
     func send(_ request: DownloadRequest) async throws -> DownloadResponse {
         let address = request.url.absoluteString
         let (answer, file) = state.withLock { state -> (Answer, Data?) in
@@ -84,6 +98,15 @@ final class FakeServer: DownloadTransport {
         switch answer {
         case .noConnection:
             throw URLError(.notConnectedToInternet)
+        case .held:
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let released = state.withLock { state in
+                    if !state.released { state.held.append(continuation) }
+                    return state.released
+                }
+                if released { continuation.resume() }
+            }
+            throw URLError(.networkConnectionLost)
         case .silentHead:
             try await Task.sleep(for: .seconds(3600))
             throw CancellationError()

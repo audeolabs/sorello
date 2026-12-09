@@ -560,11 +560,14 @@ The download:
   lock, as a copy from the app does, and the engine is asked to prepare.
   Nothing is loaded from a download that has not finished, and the engine
   checks every file again when it loads.
-- **Stopping and going on.** Cancel stops at once. A download that was
-  cancelled, failed, or cut off by quitting goes on from what it has when
-  the user starts it again: finished files are not fetched again, and a
-  part of a file is continued with a range request when the server
-  honours it, and fetched from its start when it does not.
+- **Stopping and going on.** Cancel stops the download at once; letting
+  go of its files can take a moment. Download pressed meanwhile starts a
+  new download once it has, and never joins the cancelled one.
+  A download that was cancelled, failed, or cut off by quitting goes on
+  from what it has when the user starts it again: finished files are not
+  fetched again, and a part of a file is continued with a range request
+  when the server honours it, and fetched from its start when it does
+  not.
 - **What the user sees.** The bytes received out of the build's size, and
   when it fails, why, in one of four plain sentences: there is no
   connection or it dropped; the server did not provide the model; what
