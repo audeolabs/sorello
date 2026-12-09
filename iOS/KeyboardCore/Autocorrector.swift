@@ -857,13 +857,13 @@ final class Autocorrector: WordCorrecting {
     // MARK: Pieces
 
     /// The typed key's candidate keys within its edit limit, its taps' touch table and the channel that scores
-    /// a candidate; nil (the word kept) for a negative limit, no candidate, or keys without a letters layout.
+    /// a candidate (none without a candidate: only keeping the word and a split read the touch table then).
     private struct Search {
         let candidates: [(node: Int, codes: [Int], distance: Int)]
         let table: [Double]
         /// Each typed letter's tap log likelihood at the space bar (−∞ without a tap or a space bar).
         let space: [Double]
-        let channel: Channel
+        let channel: Channel?
     }
 
     private func search(_ typed: Typed, points: [(x: Double, y: Double)?], keys: [PlacedKey], params p: AutocorrectParams,
@@ -881,6 +881,8 @@ final class Autocorrector: WordCorrecting {
                              constants: Constants) -> Search {
         let n = typed.codes.count
         let (table, space) = touchTable(typed: typed, points: points, layout: layout)
+        // No candidate to score (the usual run with a space left out): no insertion or spelling terms, no channel.
+        guard !candidates.isEmpty else { return Search(candidates: [], table: table, space: space, channel: nil) }
         let inserted = insertions(table: table, rows: n, layout: layout, constants: constants)
         var spelled: SpellingTerms?
         if let spelling, let logWeight = constants.logSpelling {
@@ -896,10 +898,11 @@ final class Autocorrector: WordCorrecting {
     /// channel + `lmWeight` × its model log probability given `words`; nil when there is none or the model fails.
     private func scoredForms(_ search: Search, words: [String], params p: AutocorrectParams,
                              bar: Double?) -> (ids: [Int], scores: [Double])? {
+        guard let channel = search.channel else { return nil }
         var ids: [Int] = []
         var scores: [Double] = []
         for candidate in search.candidates {
-            let score = search.channel.score(candidate.codes)
+            let score = channel.score(candidate.codes)
             guard score.isFinite else { continue }
             if let bar, !(score >= bar - 1e-9 * (1 + abs(bar))) { continue }
             for id in lexicon.formIDs(ofNode: candidate.node) where !archaicIDs.contains(id) {
@@ -920,10 +923,11 @@ final class Autocorrector: WordCorrecting {
     private func scoredFormsFromReadOut(_ search: Search, params p: AutocorrectParams,
                                         bar: Double?) -> (ids: [Int], scores: [Double])? {
         guard completionLogProbs.count == lexicon.formCount else { return nil }
+        guard let channel = search.channel else { return nil }
         var ids: [Int] = []
         var scores: [Double] = []
         for candidate in search.candidates {
-            let score = search.channel.score(candidate.codes)
+            let score = channel.score(candidate.codes)
             guard score.isFinite else { continue }
             if let bar, !(score >= bar - 1e-9 * (1 + abs(bar))) { continue }
             for id in lexicon.formIDs(ofNode: candidate.node) where !archaicIDs.contains(id) {

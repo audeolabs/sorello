@@ -4629,8 +4629,9 @@ or with the space bar aimed at and a bottom-row letter typed instead
   correct it.
 - **While typing:** the strip marks the split as the pending correction, the
   run quoted ("Suggestions while typing").
-- **Cost:** one lexicon lookup per part, the first word's probability from
-  the context's read-out, and a word-model call for the second only for a
+- **Cost:** for a run with no single-word candidate (the usual one), only
+  the taps' touch table is built, never the channel's buffers. One lexicon
+  lookup per part, the first word's probability from the context's read-out, and a word-model call for the second only for a
   first word likely enough to reach the margin; the commit reuses the
   keystroke's analysis. On bundle b33 (optimized build, M-series Mac), typing
   the evaluation's messages with every other space left out (1,716 keys), a
