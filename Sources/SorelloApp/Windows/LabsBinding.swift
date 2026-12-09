@@ -1,0 +1,29 @@
+import Persistence
+import SorelloUI
+
+/// One experiment in Labs: its row, and the setting its switch is (ARCHITECTURE.md, section 8, "Windows", Labs). The
+/// setting is an ordinary one, off by default, so an experiment needs no other storage.
+struct Lab {
+    let experiment: LabExperiment
+    let setting: ReferenceWritableKeyPath<SettingsStore, Bool>
+
+    /// Every experiment, in the order Labs lists them.
+    static var all: [Lab] { [] }
+}
+
+extension WindowModels {
+    /// Labs: each experiment's switch, read from its setting and written back when flipped.
+    func connectLabs() {
+        let labs = main.labs, app = self.app, all = Lab.all
+        labs.experiments = all.map(\.experiment)
+        follow(for: .main) {
+            labs.switches = Dictionary(uniqueKeysWithValues: all.map {
+                ($0.experiment.id, app.settings[keyPath: $0.setting])
+            })
+        }
+        labs.actions = LabsActions(setExperiment: { id, on in
+            guard let lab = all.first(where: { $0.experiment.id == id }) else { return }
+            app.settings[keyPath: lab.setting] = on
+        })
+    }
+}

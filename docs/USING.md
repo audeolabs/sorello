@@ -117,6 +117,11 @@ its audio, and makes Sorello forget the last dictation, so Paste Again and Copy 
 paste. Turning off "Keep a Run Log" on the General screen stops new dictations from being kept; it does not delete
 the ones already there, so use Clear All for that.
 
+### Labs
+
+Labs, in Settings, holds experiments: features that work but aren't ready for everyone, and may change or be removed
+in a later version. Each is off until you turn it on, and turning it off puts things back as they were.
+
 ### Other settings
 
 On the General screen: which microphone to use (the system default unless you choose one), and whether Sorello

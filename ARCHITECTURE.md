@@ -1091,7 +1091,7 @@ which `SorelloSnapshots` writes.
   transcribed file's text appears only on the Transcribe screen. So it is
   as wide as its own rows and their keys need, like any other menu.
 - **Main window**: a sidebar (General, Shortcuts, Dictionary, Macros,
-  Transcribe, Run Log, About, reached with ⌘1 to ⌘7) over the screen
+  Transcribe, Run Log, Labs, About, reached with ⌘1 to ⌘8) over the screen
   colour, content in cards. A screen's title
   has no line under it, and a row's title is not explained: switches,
   shortcuts and granted permissions show their title alone, and no
@@ -1100,9 +1100,20 @@ which `SorelloSnapshots` writes.
   download, a permission that is denied or missing, the microphone a
   dictation records from when it stands in for a Bluetooth default
   ("Recording from MacBook Pro Microphone", section 6, "Audio
-  capture"), the Run Log's details, and on About the privacy promise and
-  each notice's licence.
+  capture"), the Run Log's details, what a Labs experiment does, and on
+  About the privacy promise and each notice's licence.
   An empty list still says what goes in it.
+- **Labs**: the main window's section for experiments, features that work
+  but are not ready for everyone and may change or be withdrawn. Each
+  experiment is one switch, off until the user turns it on, with a line
+  under its title saying what it does, since an experiment's name cannot.
+  A footnote under the switches says that experiments may change or be
+  removed. Turning one off puts back exactly what Sorello did without it.
+  Each switch is a setting (section 7) stored under a name of its own that
+  never changes, so it survives an update; an experiment that leaves Labs,
+  to General or out of the app, takes its row with it. With no
+  experiments, the section says there are none. Labs is the Mac app's;
+  the iPhone app has none.
 - **Setup**: welcome, the speech model, microphone, Accessibility,
   shortcut, and a live test. The model's step is there only when the
   model is not on the Mac as setup opens, or when setup, already open,

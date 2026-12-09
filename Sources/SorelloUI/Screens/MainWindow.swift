@@ -8,6 +8,7 @@ public enum MainSection: CaseIterable, Hashable, Sendable {
     case macros
     case transcribe
     case runLog
+    case labs
     case about
 
     /// The section's name, in the sidebar.
@@ -19,6 +20,7 @@ public enum MainSection: CaseIterable, Hashable, Sendable {
         case .macros: String(localized: "Macros")
         case .transcribe: String(localized: "Transcribe")
         case .runLog: String(localized: "Run Log")
+        case .labs: LabsWords.title
         case .about: String(localized: "About")
         }
     }
@@ -31,11 +33,12 @@ public enum MainSection: CaseIterable, Hashable, Sendable {
         case .macros: "text.bubble"
         case .transcribe: "waveform"
         case .runLog: "clock.arrow.circlepath"
+        case .labs: "flask"
         case .about: "info.circle"
         }
     }
 
-    /// ⌘1 to ⌘7.
+    /// ⌘1 to ⌘8.
     var keyEquivalent: KeyEquivalent {
         KeyEquivalent(Character(String((MainSection.allCases.firstIndex(of: self) ?? 0) + 1)))
     }
@@ -58,13 +61,15 @@ public final class MainWindowModel {
     public let transcribe: TranscribeModel
     /// The Run Log's values.
     public let runLog: RunLogModel
+    /// Labs' values.
+    public let labs: LabsModel
     /// About's values.
     public let about: AboutModel
 
     /// The main window's values, opening at `section`.
     public init(section: MainSection = .general, general: GeneralModel, shortcuts: ShortcutsModel,
                 dictionary: DictionaryModel, macros: MacrosModel, transcribe: TranscribeModel, runLog: RunLogModel,
-                about: AboutModel) {
+                labs: LabsModel = LabsModel(), about: AboutModel) {
         self.section = section
         self.general = general
         self.shortcuts = shortcuts
@@ -72,6 +77,7 @@ public final class MainWindowModel {
         self.macros = macros
         self.transcribe = transcribe
         self.runLog = runLog
+        self.labs = labs
         self.about = about
     }
 }
@@ -116,12 +122,13 @@ public struct MainWindowView: View {
         case .macros: MacrosScreen(model: model.macros)
         case .transcribe: TranscribeScreen(model: model.transcribe, fileOver: transcribeFileOver)
         case .runLog: RunLogScreen(model: model.runLog)
+        case .labs: LabsScreen(model: model.labs)
         case .about: AboutScreen(model: model.about)
         }
     }
 }
 
-/// The sections as a list: arrow keys move through them, ⌘1 to ⌘7 jump to one, VoiceOver hears which is selected.
+/// The sections as a list: arrow keys move through them, ⌘1 to ⌘8 jump to one, VoiceOver hears which is selected.
 private struct Sidebar: View {
     @Bindable var model: MainWindowModel
     @FocusState private var focused: Bool
