@@ -289,7 +289,7 @@ final class KeyboardInput: KeyAreaViewDelegate {
                                         load: { Self.loadSoftKeyEdges(from: $0) }) { [weak self] loaded in
             guard let self else { return }
             softKeys = loaded?.manifest
-            tapPrior = loaded.map { TapPrior(model: $0.model, surpriseWindow: $0.manifest.rule.surpriseWindow) }
+            tapPrior = loaded.map { TapPrior(model: $0.model, surpriseWindow: $0.manifest.rule.surpriseWindow, reading: .rolling) }
             updateTouchModes()
         }
     }

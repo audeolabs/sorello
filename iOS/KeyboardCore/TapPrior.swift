@@ -159,6 +159,8 @@ final class TapModel: @unchecked Sendable {
 ///   are the same as from a cold cache.
 /// - Main thread only. The context, its normalized form, the cache and the predictions stay in memory;
 ///   `clear()` drops them. Nothing here logs, stores or sends them.
+/// - `Reading.rolling` (the keyboard's) reads a context at least `contextLength` long differently, so that typing
+///   on past that length stays about one GRU step a tap (`Reading`).
 struct TapPrior {
     /// The context alphabet: ids 1...31 in this order; BOS is 32.
     static let symbols = Array("abcdefghijklmnopqrstuvwxyz '0.#".unicodeScalars)
@@ -166,13 +168,26 @@ struct TapPrior {
     static let output = Array("abcdefghijklmnopqrstuvwxyz ".unicodeScalars)
     static let cacheLimit = 16
 
+    /// How a normalized context at least the model's `contextLength` (n) long is read. Shorter ones are always read
+    /// from BOS.
+    enum Reading: Equatable, Sendable {
+        /// Its last n symbols from a zero state (the reference's `keyboard_prior`): every new character is a new
+        /// window, n GRU steps from scratch.
+        case windowed
+        /// From a zero state at the last multiple of h = n / 2 (at least 1) that leaves at least h symbols, so its last
+        /// h to 2h − 1 symbols: a run each character continues, about one GRU step a tap, and h steps once every h
+        /// characters, when the run moves on. Within the length the model was trained on, as a window is.
+        case rolling
+    }
+
     let model: TapModel
     /// How many of the context's last letters and spaces the recent surprise averages.
     let surpriseWindow: Int
+    let reading: Reading
 
     private struct Entry {
         var logProbs: [Double]
-        /// The state after the prefix, for BOS runs (to continue from); nil for windows.
+        /// The state after the prefix, for BOS and rolling runs (to continue from); nil for windows.
         var state: [Float]?
         var used: Int
     }
@@ -180,11 +195,20 @@ struct TapPrior {
     private var cache: [String: Entry] = [:]
     private var clock = 0
     private var scratch: [Float]
+    /// GRU steps run since this prior was made: what a prediction cost (`Reading`).
+    private(set) var steps = 0
 
-    init(model: TapModel, surpriseWindow: Int = 8) {
+    init(model: TapModel, surpriseWindow: Int = 8, reading: Reading = .windowed) {
         self.model = model
         self.surpriseWindow = max(surpriseWindow, 0)
+        self.reading = reading
         scratch = [Float](repeating: 0, count: 3 * model.hidden)
+    }
+
+    /// One GRU step, counted.
+    private mutating func step(_ state: inout [Float], _ symbol: Int) {
+        model.step(&state, symbol: symbol, scratch: &scratch)
+        steps += 1
     }
 
     /// How many prefixes are cached (at most `cacheLimit`).
@@ -261,8 +285,11 @@ struct TapPrior {
     private mutating func logProbs(ids: [Int], prefixes: [Int]) -> [[Double]] {
         let n = model.contextLength
         var rows: [Int: [Double]] = [:]
+        if reading == .rolling {
+            rolling(ids: ids, lengths: Set(prefixes).filter { $0 >= n }, into: &rows)
+        }
         // Windows: each its own run from a zero state.
-        for length in Set(prefixes) where length >= n {
+        for length in Set(prefixes) where length >= n && reading == .windowed {
             let window = Array(ids[length - n ..< length])
             let key = Self.key(window)
             if let entry = lookUp(key) {
@@ -270,7 +297,7 @@ struct TapPrior {
                 continue
             }
             var state = model.initialState
-            for symbol in window { model.step(&state, symbol: symbol, scratch: &scratch) }
+            for symbol in window { step(&state, symbol) }
             let logProbs = model.logProbs(state)
             store(key, Entry(logProbs: logProbs, state: nil, used: 0))
             rows[length] = logProbs
@@ -286,7 +313,7 @@ struct TapPrior {
             }
             var (position, state) = current.map { ($0.length, $0.state) } ?? start(before: length, ids: ids)
             while position < length {
-                model.step(&state, symbol: ids[position], scratch: &scratch)
+                step(&state, ids[position])
                 position += 1
             }
             let logProbs = model.logProbs(state)
@@ -297,13 +324,62 @@ struct TapPrior {
         return prefixes.map { rows[$0] ?? [] }
     }
 
+    /// Where the rolling run that reads a context of `length` normalized symbols (at least `contextLength`) starts: the
+    /// last multiple of h = `contextLength` / 2 (at least 1) at least h symbols before the end (`Reading.rolling`).
+    static func rollingStart(length: Int, contextLength: Int) -> Int {
+        let half = max(contextLength / 2, 1)
+        return (length / half - 1) * half
+    }
+
+    /// `Reading.rolling`'s rows for `lengths` (each at least `contextLength`): each length's run from a zero state at its
+    /// `rollingStart`, continued from the longest cached state of the same run, every requested length's state cached.
+    private mutating func rolling(ids: [Int], lengths: Set<Int>, into rows: inout [Int: [Double]]) {
+        let n = model.contextLength
+        var current: (start: Int, length: Int, state: [Float])?
+        for length in lengths.sorted() {
+            let start = Self.rollingStart(length: length, contextLength: n)
+            let key = Self.rollingKey(ids[start ..< length])
+            if let entry = lookUp(key), let state = entry.state {
+                rows[length] = entry.logProbs
+                current = (start, length, state)
+                continue
+            }
+            var position: Int, state: [Float]
+            if let run = current, run.start == start {
+                (position, state) = (run.length, run.state)
+            } else {
+                (position, state) = (start, model.initialState)
+                for shorter in stride(from: length - 1, to: start, by: -1) {
+                    if let cached = lookUp(Self.rollingKey(ids[start ..< shorter]))?.state {
+                        (position, state) = (shorter, cached)
+                        break
+                    }
+                }
+            }
+            while position < length {
+                step(&state, ids[position])
+                position += 1
+            }
+            let logProbs = model.logProbs(state)
+            store(key, Entry(logProbs: logProbs, state: state, used: 0))
+            rows[length] = logProbs
+            current = (start, length, state)
+        }
+    }
+
+    /// A rolling run's key: a mark outside the alphabet, then its symbols, so it never collides with a BOS prefix or a
+    /// window.
+    private static func rollingKey(_ ids: ArraySlice<Int>) -> String {
+        "|" + key(ids)
+    }
+
     /// The longest cached message-start prefix shorter than `length`, or the state after BOS.
     private mutating func start(before length: Int, ids: [Int]) -> (Int, [Float]) {
         for shorter in stride(from: length - 1, through: 0, by: -1) {
             if let state = lookUp(Self.key(ids[0 ..< shorter]))?.state { return (shorter, state) }
         }
         var state = model.initialState
-        model.step(&state, symbol: TapModel.bos, scratch: &scratch)
+        step(&state, TapModel.bos)
         return (0, state)
     }
 
