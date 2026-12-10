@@ -1268,17 +1268,16 @@ final class Autocorrector: WordCorrecting {
     func retroactive(context: String, word: String, rivals: [RetroactiveCandidate], next: String,
                      params p: AutocorrectParams) -> RetroactiveCandidate? {
         guard !rivals.isEmpty, p.lmWeight > 0, p.lmWeight.isFinite, lexicon.contains(word), Typed(next) != nil,
-              !next.isEmpty else { return nil }
+              !next.isEmpty, lexicon.contains(next) else { return nil }
         let words = contextWords(context)
-        let token = lexicon.contains(next) ? next : Self.unknown
-        guard let kept = model.logProbs(context: words + [word], words: [token]).first, kept.isFinite else { return nil }
+        guard let kept = model.logProbs(context: words + [word], words: [next]).first, kept.isFinite else { return nil }
         // Each rival is held to its own margin first; of those over it, the likeliest wins (ties: the first).
         var best: (rival: RetroactiveCandidate, odds: Double)?
         for rival in rivals where rival.logOdds.isFinite && lexicon.contains(rival.form) {
             let needed = log(rival.isTwin ? Self.retroactiveTwinRatio : Self.retroactiveRatio)
             // log P(next | the words, rival) is at most 0: a rival that could not reach the margin even then costs no model call.
             guard rival.logOdds - p.lmWeight * kept >= needed else { continue }
-            guard let read = model.logProbs(context: words + [rival.form], words: [token]).first, read.isFinite else { continue }
+            guard let read = model.logProbs(context: words + [rival.form], words: [next]).first, read.isFinite else { continue }
             let odds = rival.logOdds + p.lmWeight * (read - kept)
             if odds >= needed, best.map({ odds > $0.odds }) ?? true { best = (rival, odds) }
         }

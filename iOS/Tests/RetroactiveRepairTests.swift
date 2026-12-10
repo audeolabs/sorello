@@ -118,8 +118,8 @@ enum RetroactiveRepairTests {
         TestSupport.expectEqual(repair([twin("we're", 1)], ""), nil)
         TestSupport.expectEqual(repair([twin("we're", 1)], "going", params: AutocorrectCoreTests.params { $0.lmWeight = 0 }), nil)
         TestSupport.expectEqual(repair([], "going"), nil)
-        // A next word outside the lexicon reads as "<unk>" after both.
-        TestSupport.expectEqual(repair([twin("we're", 7)], "zzq"), "we're")
+        // A next word outside the lexicon carries no evidence for a rival: never repairs on "<unk>".
+        TestSupport.expectEqual(repair([twin("we're", 7)], "zzq"), nil)
     }
 
     /// log P(next | the words, rival) is at most 0: a rival whose odds could not reach its margin even at 1 is not read.

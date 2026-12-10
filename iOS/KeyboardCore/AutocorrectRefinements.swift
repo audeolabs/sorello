@@ -189,11 +189,16 @@ enum BritishSpellings {
     /// of the lexicon ("tim" for "timme") does not count.
     static let commonFrequency = 64
 
+    /// The British `-ence` stems that correspond to American `-ense` ("defence", "offence", "licence", "pretence" and
+    /// their inflections): a general `ence` → `ense` rule would keep typos such as "nonsence", "expence" and "intence".
+    private static let britishEnceStems = ["defence", "offence", "licence", "pretence", "selfdefence", "unlicenced"]
+
     /// The American keys of `key` read as a British spelling, one rule at one place each: "our" for "or" after two letters
-    /// ("colour"), "is"/"ys" for "iz"/"yz" before e, i or a ("realise", "organisation", "analyse"), "ence" for "ense"
-    /// ("defence"), a final "tre" or "bre" (and "tres", "bres") for "ter" or "ber" ("centre", "fibre"), "ll" for "l" after a
-    /// vowel before a suffix "ed", "er" or "ing" ("cancelled", "traveller", "travelling"; not a bare "e": "whille" is a typo), a final "ogue" for "og" ("catalogue"), a final "mme" for "m"
-    /// ("programme"), "dgement" for "dgment" ("judgement").
+    /// ("colour"), "is"/"ys" for "iz"/"yz" before e, i or a ("realise", "organisation", "analyse"), "ence" for "ense" on
+    /// the British stems ("defence", "offence", "licence", "pretence"; not "nonsence" or "expence"), a final "tre" or "bre"
+    /// (and "tres", "bres") for "ter" or "ber" ("centre", "fibre"), "ll" for "l" after a vowel before a suffix "ed", "er" or
+    /// "ing" ("cancelled", "traveller", "travelling"; not a bare "e": "whille" is a typo), a final "ogue" for "og"
+    /// ("catalogue"), a final "mme" for "m" ("programme"), "dgement" for "dgment" ("judgement").
     static func americanKeys(of key: String) -> Set<String> {
         let b = Array(key.utf8)
         let n = b.count
@@ -206,12 +211,13 @@ enum BritishSpellings {
             return i >= 0 && i + t.count <= n && Array(b[i ..< i + t.count]) == t
         }
         let vowels = Set("aeiouy".utf8)
+        let britishEnce = britishEnceStems.contains { key.hasPrefix($0) }
         for i in 0 ..< n {
             if i >= 2, at(i, "our") { emit(i, 3, "or") }
             if i >= 2, at(i, "is") || at(i, "ys"), i + 2 < n, [UInt8(ascii: "e"), UInt8(ascii: "i"), UInt8(ascii: "a")].contains(b[i + 2]) {
                 emit(i, 2, b[i] == UInt8(ascii: "i") ? "iz" : "yz")
             }
-            if i >= 2, at(i, "ence") { emit(i, 4, "ense") }
+            if britishEnce, i >= 2, at(i, "ence") { emit(i, 4, "ense") }
             if i >= 2, b[i - 1] == UInt8(ascii: "t") || b[i - 1] == UInt8(ascii: "b"), (i + 2 == n && at(i, "re")) || (i + 3 == n && at(i, "res")) {
                 emit(i, 2, "er")
             }

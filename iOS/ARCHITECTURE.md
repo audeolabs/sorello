@@ -5047,7 +5047,7 @@ back, never further:
   (channel plus `lmWeight` × model). From the keystroke's analysis: no model
   call.
 - **The next word.** At the commit key after the next word, when that word is
-  kept as typed, the word before still has its rivals and the proxy shows
+  a lexicon word kept as typed, the word before still has its rivals and the proxy shows
   both words exactly as a merge needs (`finishedIsShown`, the same text after
   the caret), each rival scores its odds + `lmWeight` × (log P(next | the
   words, rival) − log P(next | the words, word)). The likeliest that beats
@@ -5253,9 +5253,10 @@ this section ("Spelling channel" included) is unchanged by them.
 - **British spellings** (`BritishSpellings`). A word outside the lexicon
   that one British spelling rule turns into a lexicon key with a common form
   (AOSP frequency at least 64, `BritishSpellings.commonFrequency`; "our" for
-  "or", "ise" for "ize", "ence" for "ense", a final "tre" or "bre" for "ter"
+  "or", "ise" for "ize", "ence" for "ense" on the British stems "defence",
+  "offence", "licence" and "pretence", a final "tre" or "bre" for "ter"
   or "ber", "ll" for "l" before a suffix "ed", "er" or "ing", "ogue", "mme",
-  "dgement"; "whille" is a typo, not a British "while") is kept as
+  "dgement"; "whille" and "expence" are typos, not British) is kept as
   typed: "colour", "realise", "centre" stay, with the American spelling
   offered (and not "cooler" put in for "colour"). The rules, not a word
   list.

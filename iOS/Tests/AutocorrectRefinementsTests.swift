@@ -424,9 +424,16 @@ enum AutocorrectRefinementsTests {
         TestSupport.expect(BritishSpellings.americanKeys(of: "modelling").contains("modeling"), "modelling")
         TestSupport.expect(!BritishSpellings.americanKeys(of: "whille").contains("while"), "whille")
         TestSupport.expect(!BritishSpellings.americanKeys(of: "smille").contains("smile"), "smille")
+        // "ence" → "ense" only on the British stems ("defence", "offence", "licence", "pretence"), not typos ("nonsence", "expence").
+        TestSupport.expect(BritishSpellings.americanKeys(of: "offence").contains("offense"), "offence")
+        TestSupport.expect(BritishSpellings.americanKeys(of: "licence").contains("license"), "licence")
+        TestSupport.expect(!BritishSpellings.americanKeys(of: "nonsence").contains("nonsense"), "nonsence")
+        TestSupport.expect(!BritishSpellings.americanKeys(of: "expence").contains("expense"), "expence")
+        TestSupport.expect(!BritishSpellings.americanKeys(of: "intence").contains("intense"), "intence")
         var guarded = spelling()
         guarded.keepsBritishSpellings = true
         TestSupport.expectEqual(review(corrector([("while", 220)], ["while": 0.05], guarded), "whille").correction, "while")
+        TestSupport.expectEqual(review(corrector([("expense", 220)], ["expense": 0.05], guarded), "expence").correction, "expense")
     }
 
     // MARK: Splits and consistency
