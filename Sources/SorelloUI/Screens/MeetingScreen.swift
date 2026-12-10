@@ -65,9 +65,9 @@ public struct MeetingScreen: View {
                 ProblemLine(problem: problem, perform: model.actions.perform)
                     .padding(.top, 4)
             }
-            button(.start)
+            ForEach(model.controls, id: \.self, content: button)
                 .overlay(alignment: .trailing) {
-                    // The small progress indicator, beside Start so Start does not move.
+                    // The small progress indicator, beside Cancel, so nothing moves.
                     if model.stage == .starting {
                         StatusIndicator(.preparing, size: 7).fixedSize().offset(x: 22)
                     }
@@ -136,6 +136,12 @@ public struct MeetingScreen: View {
             switch control {
             case .copy: Label(control.title, systemImage: "doc.on.doc")
             case .save: Label(control.title, systemImage: "square.and.arrow.down")
+            case .start, .resume, .cancel:
+                // As wide as the widest of the three, so Cancel takes Start's or Resume's place exactly.
+                ZStack {
+                    ForEach([MeetingControl.start, .resume, .cancel], id: \.self) { Text($0.title).hidden() }
+                    Text(control.title)
+                }
             default: Text(control.title)
             }
         }

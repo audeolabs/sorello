@@ -1258,11 +1258,13 @@ which `SorelloSnapshots` writes.
     and what your Mac plays, as two speakers. Nothing leaves this Mac, and
     no audio is kept.", Start, and under it the quiet line "Wear
     headphones, so the other side is not heard twice.";
-  - *starting*: the same, with Start unavailable and a small progress
-    indicator. On Resume, while there are lines, the transcript stays:
-    the status line says "Starting" with that indicator, and Resume,
-    Copy, Save… and Clear… stay where they were, unavailable, so nothing
-    moves when listening begins or the start is blocked;
+  - *starting*: the same, with a small progress indicator, and Start
+    become Cancel, in its place. On Resume, while there are lines, the
+    transcript stays: the status line says "Starting" with that
+    indicator, Resume becomes Cancel in its place, and Copy, Save… and
+    Clear… stay where they were, unavailable, so nothing moves when
+    listening begins or the start is blocked. Cancel stops the start, as
+    Stop does, and the screen is as it was before Start or Resume;
   - *listening*: a status line, the aurora dot and "Listening", with each
     speaker's name and a small dot that is lit while that speaker has a
     line without text; the transcript; and Stop;

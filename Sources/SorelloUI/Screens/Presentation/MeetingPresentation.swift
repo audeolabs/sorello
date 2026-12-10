@@ -111,7 +111,7 @@ nonisolated public enum MeetingRemedy: Equatable, Sendable {
 
 /// A button at the foot of the Meeting screen.
 nonisolated public enum MeetingControl: Hashable, Sendable, CaseIterable {
-    /// Start, in `empty` and `starting`.
+    /// Start, in `empty`.
     case start
     /// Stop, while listening.
     case stop
@@ -123,6 +123,9 @@ nonisolated public enum MeetingControl: Hashable, Sendable, CaseIterable {
     case save
     /// Clear…, once stopped. It asks first.
     case clear
+    /// Cancel, while starting, in the place of the Start or Resume that was pressed. It gives up the start as Stop
+    /// does.
+    case cancel
 
     /// The button's title.
     public var title: String {
@@ -133,6 +136,7 @@ nonisolated public enum MeetingControl: Hashable, Sendable, CaseIterable {
         case .copy: String(localized: "Copy", comment: "Meeting: puts the transcript on the clipboard")
         case .save: String(localized: "Save…", comment: "Meeting: saves the transcript as a text file")
         case .clear: String(localized: "Clear…", comment: "Meeting: forgets the transcript, after asking")
+        case .cancel: String(localized: "Cancel", comment: "Meeting: gives up starting to hear the meeting")
         }
     }
 
@@ -145,6 +149,7 @@ nonisolated public enum MeetingControl: Hashable, Sendable, CaseIterable {
         case .copy: String(localized: "Puts the transcript on the clipboard")
         case .save: String(localized: "Saves the transcript as a plain text file")
         case .clear: String(localized: "Forgets the transcript, after asking")
+        case .cancel: String(localized: "Stops the meeting from starting")
         }
     }
 }
@@ -283,11 +288,12 @@ public final class MeetingModel {
         }
     }
 
-    /// The buttons at the screen's foot, in order. On Resume the stopped stage's stay in place while it starts.
+    /// The buttons at the screen's foot, in order. While starting, Cancel takes the place of the Start or Resume that
+    /// was pressed, and on Resume the stopped stage's others stay in place.
     public var controls: [MeetingControl] {
         switch stage {
         case .empty: [.start]
-        case .starting: rows.isEmpty ? [.start] : [.resume, .copy, .save, .clear]
+        case .starting: rows.isEmpty ? [.cancel] : [.cancel, .copy, .save, .clear]
         case .listening: [.stop]
         case .stopped: [.resume, .copy, .save, .clear]
         }
@@ -298,10 +304,11 @@ public final class MeetingModel {
         stage == .stopped && !rows.isEmpty && rows.allSatisfy { $0.text != nil }
     }
 
-    /// Whether `control` can be pressed now. Nothing can while the meeting is starting.
+    /// Whether `control` can be pressed now. While the meeting is starting, only Cancel can.
     public func isEnabled(_ control: MeetingControl) -> Bool {
         switch control {
         case .copy, .save: canCopyAndSave
+        case .cancel: stage == .starting
         case .start, .stop, .resume, .clear: stage != .starting
         }
     }
@@ -315,7 +322,7 @@ public final class MeetingModel {
     public func perform(_ control: MeetingControl) {
         switch control {
         case .start: actions.start()
-        case .stop: actions.stop()
+        case .stop, .cancel: actions.stop()
         case .resume: actions.resume()
         case .copy: actions.copy()
         case .save: actions.save()

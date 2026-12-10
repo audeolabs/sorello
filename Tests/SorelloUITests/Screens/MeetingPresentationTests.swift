@@ -59,26 +59,30 @@ struct MeetingPresentationTests {
 
     @Test func eachStageOffersItsButtons() {
         #expect(Self.model(.empty).controls == [.start])
-        #expect(Self.model(.starting).controls == [.start])
+        #expect(Self.model(.starting).controls == [.cancel])
         #expect(Self.model(.listening, rows: Self.written).controls == [.stop])
         #expect(Self.model(.stopped, rows: Self.written).controls == [.resume, .copy, .save, .clear])
-        #expect(MeetingControl.allCases.map(\.title) == ["Start", "Stop", "Resume", "Copy", "Save…", "Clear…"])
+        #expect(MeetingControl.allCases.map(\.title) == ["Start", "Stop", "Resume", "Copy", "Save…", "Clear…",
+                                                            "Cancel"])
         #expect(MeetingControl.allCases.allSatisfy { !$0.hint.isEmpty })
     }
 
-    /// Start waits while the meeting is starting.
-    @Test func startCannotBePressedWhileStarting() {
+    /// While the meeting starts, Start becomes Cancel, which can always be pressed, so a start that hangs can be
+    /// given up.
+    @Test func startBecomesCancelWhileStarting() {
         #expect(Self.model(.empty).isEnabled(.start))
-        #expect(!Self.model(.starting).isEnabled(.start))
+        let starting = Self.model(.starting)
+        #expect(starting.controls == [.cancel] && starting.isEnabled(.cancel))
         #expect(Self.model(.listening, rows: Self.written).isEnabled(.stop))
     }
 
-    /// Resume keeps the transcript: while it starts, the stopped stage's buttons stay, none of them available, and
-    /// the status line says so. With no lines, starting is the centred message, with no status line.
+    /// Resume keeps the transcript: while it starts, Resume becomes Cancel in its place, Copy, Save… and Clear… stay
+    /// unavailable, and the status line says so. With no lines, starting is the centred message, with no status line.
     @Test func resumingKeepsTheTranscriptAndItsButtons() {
         let resuming = Self.model(.starting, rows: Self.written)
-        #expect(resuming.controls == [.resume, .copy, .save, .clear])
-        #expect(MeetingControl.allCases.allSatisfy { !resuming.isEnabled($0) })
+        #expect(resuming.controls == [.cancel, .copy, .save, .clear])
+        #expect(resuming.isEnabled(.cancel))
+        #expect([MeetingControl.copy, .save, .clear].allSatisfy { !resuming.isEnabled($0) })
         #expect(resuming.status == "Starting")
 
         #expect(Self.model(.empty).status == nil)
@@ -107,7 +111,8 @@ struct MeetingPresentationTests {
             start: { ran.append("start") }, stop: { ran.append("stop") }, resume: { ran.append("resume") },
             clear: { ran.append("clear") }, copy: { ran.append("copy") }, save: { ran.append("save") }))
         for control in MeetingControl.allCases { model.perform(control) }
-        #expect(ran == ["start", "stop", "resume", "copy", "save", "clear"])
+        // Cancel gives up the start as Stop does.
+        #expect(ran == ["start", "stop", "resume", "copy", "save", "clear", "stop"])
     }
 
     // MARK: Speakers
