@@ -1434,12 +1434,15 @@ the model the app has downloaded, whether the app is running or not.
   so a feed is never published that installed apps would refuse.
 - GitHub Actions runs the workflows in `.github/workflows` on GitHub's
   runners, on macOS with Xcode 27 for everything that builds. They use
-  only GitHub's own actions, each pinned to a commit. They build, test
-  and publish the Mac app only: nothing in them builds, tests, signs or
-  uploads the iPhone app (section 13).
+  only GitHub's own actions, each pinned to a commit. They check both
+  apps, and build and publish the Mac app only: nothing in them builds
+  for a device, signs or uploads the iPhone app (section 13).
 - **Check** runs `make check` on every pull request and on every push to
-  `main`. A push to `main` is checked to the end, whatever is pushed
-  after it.
+  `main`, and beside it, as a job of its own, `make -C iOS check`. Both
+  run for every change, since a change to the package can break the
+  iPhone app. A push to `main` is checked to the end, whatever is pushed
+  after it, and passes only when both jobs pass; so a commit that breaks
+  the iPhone app's checks is not packaged.
 - **Package** is what Nightly and Release share. It builds only a commit
   that is on `main` and whose push to `main` passed the check. It builds
   the channel's app signed with the Developer ID, notarizes it into its
@@ -1725,10 +1728,11 @@ and ship it. This section holds what concerns both apps.
 - **Versions.** The iPhone app has its own version and build number, in
   its `Info.plist` templates and its build. `Config/identity.conf` is the
   Mac app's alone.
-- **Checks.** `make check` and GitHub Actions cover the Mac app only
-  (section 10). The iPhone app's checks are `make -C iOS check`, run on a
-  Mac before a change to `iOS/`, or to a module the iPhone app links, is
-  merged. Signed builds, and uploads to App Store Connect, are made by
+- **Checks.** `make check` covers the Mac app only. The iPhone app's
+  checks are `make -C iOS check`, which GitHub Actions' Check runs
+  beside it on every pull request and push to `main` (section 10), and
+  which is run on a Mac before a change to `iOS/`, or to a module the
+  iPhone app links, is pushed. Signed builds, and uploads to App Store Connect, are made by
   hand on a Mac that has the certificates, as `iOS/README.md` describes.
   An upload is the owner's decision.
 

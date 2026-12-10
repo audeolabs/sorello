@@ -124,7 +124,7 @@ the update feed that lists that DMG, signed with the update key. It refuses a ke
 
 GitHub Actions runs four workflows, in `.github/workflows`:
 
-- **Check** runs `make check` on every pull request and every push to `main`.
+- **Check** runs `make check`, and beside it `make -C iOS check`, on every pull request and every push to `main`.
 - **Package** is what Nightly and Release share. It builds a commit of `main` whose check passed, signs and
   notarizes it, and proves the app from the DMG with `--snapshots` and `--self-test --download`, then its `sorello`
   command with `--version` and a `transcribe` that must find no model.
@@ -154,8 +154,8 @@ The workflows read six repository secrets. Their values are never in the reposit
 ## The iPhone app
 
 Sorello for iPhone, with its keyboard and its Live Activity, is in `iOS/` and has its own build:
-[iOS/README.md](../iOS/README.md). `make check` and GitHub Actions do not build or test it. `make -C iOS check`
-does, on a Mac.
+[iOS/README.md](../iOS/README.md). `make check` does not build or test it; `make -C iOS check` does, on a Mac,
+and GitHub Actions runs it on every pull request and every push to `main`.
 
 ## More
 

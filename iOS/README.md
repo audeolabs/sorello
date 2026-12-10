@@ -35,6 +35,9 @@ make -C iOS KEYBOARD_DICTATION=1 # the keyboard dictation experiment, for intern
 make -C iOS check                # simulator type-check, host tests, lint, the executables' check
 ```
 
+GitHub Actions runs `make -C iOS check` on every pull request and every push to `main`, beside the Mac app's
+`make check` (`.github/workflows/check.yml`). Nothing else in this file runs in CI.
+
 The app contains `PlugIns/SorelloKeyboard.appex` and
 `PlugIns/SorelloActivity.appex` (the session's Live Activity). The app links
 `SorelloSpeech` (`SpeechEngine`, `DictionaryKit`, `TextRules` and

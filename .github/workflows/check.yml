@@ -24,3 +24,17 @@ jobs:
       - run: defaults write -g AppleShowScrollBars -string Always
       # One test at a time: the runner has three cores.
       - run: make check TEST_FLAGS=--no-parallel
+  # The iPhone app's checks (ARCHITECTURE.md, section 13), beside the Mac app's. They run for every change, not only
+  # for one to iOS/: the iPhone app links the package's shared modules and is built with its manifest, so a change
+  # to the package can break it, and a run that skipped it would still count as passed.
+  ios-check:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The type-check and the executables' check build against the simulator SDK, which Xcode carries; no
+      # simulator runtime is needed. Naming the SDK first makes a runner without it fail here, saying so.
+      - run: xcrun --sdk iphonesimulator --show-sdk-version
+      - run: make -C iOS check
