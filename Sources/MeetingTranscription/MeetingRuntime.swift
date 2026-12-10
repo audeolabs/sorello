@@ -18,6 +18,8 @@ public final class MeetingRuntime {
     @ObservationIgnored private let ports: MeetingPorts
     @ObservationIgnored private let request: @MainActor () -> MeetingCaptureRequest
     @ObservationIgnored private let rules: @MainActor () -> TextRuleOptions
+    /// Each attempt's readiness check, until it answers.
+    @ObservationIgnored private var checks: [UInt64: Task<Void, Never>] = [:]
     /// One task per attempt whose capture was asked for: it starts the capture, reads it, and releases it.
     @ObservationIgnored private var captures: [UInt64: Task<Void, Never>] = [:]
     /// The captures that came back and are being read.
@@ -66,9 +68,10 @@ public final class MeetingRuntime {
     private func perform(_ effect: MeetingEffect) {
         switch effect {
         case .checkReadiness(let attempt):
-            Task {
+            checks[attempt] = Task {
                 let readiness = await ports.readiness()
-                send(.readiness(attempt: attempt, readiness))
+                checks[attempt] = nil
+                if !Task.isCancelled { send(.readiness(attempt: attempt, readiness)) }
             }
         case .startCapture(let attempt):
             let request = request(), rules = rules()
@@ -78,7 +81,9 @@ public final class MeetingRuntime {
             if let capture = running[attempt] {
                 if stops[attempt] == nil { stops[attempt] = Task { await capture.stop() } }
             } else {
-                captures[attempt]?.cancel()  // the start is abandoned: see `capture(_:request:rules:)`
+                // The attempt is abandoned: its check, or its start (see `capture(_:request:rules:)`), is cancelled.
+                checks.removeValue(forKey: attempt)?.cancel()
+                captures[attempt]?.cancel()
             }
         case .armLimit(let attempt):
             let clock = ports.clock

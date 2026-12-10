@@ -63,7 +63,8 @@ public protocol MeetingSpeech: Sendable {
 public struct MeetingPorts: Sendable {
     public var capture: any MeetingAudioCapturing
     public var speech: any MeetingSpeech
-    /// Asks for what is missing (the app's part) and says whether a meeting can start.
+    /// Asks for what is missing (the app's part) and says whether a meeting can start. Honours cancellation: once its
+    /// task is cancelled, it asks for nothing more and brings nothing forward.
     public var readiness: @MainActor @Sendable () async -> MeetingReadiness
     public var clock: any SessionClock
     /// The wall clock, for `Meeting.began`.

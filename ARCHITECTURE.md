@@ -2220,7 +2220,9 @@ written from this section; no code is taken from another app.
 
   Then the main window is brought back in front, since the system's
   prompt may have taken it. Both permissions are needed: there is no way
-  to hear only one side.
+  to hear only one side. Stop, or anything else that abandons the
+  attempt ("The meeting's states", rule 4), cancels the check: a
+  cancelled check asks for nothing more and brings nothing forward.
 - **The capture** starts once all of these are there. It hears from the
   microphone a dictation started now would record from (section 6, "Audio
   capture"). That microphone and the text rules are read when the capture
@@ -2425,6 +2427,9 @@ the stream held.
 
 - **Readiness.** It asks the app (`MeetingPorts.readiness`), which checks
   and asks as "Starting" says, and reports the answer for that attempt.
+  The check runs in a task of its own. `stopCapture` for an attempt
+  that has no capture yet cancels that task, as it cancels a start, and
+  a cancelled check's answer is reported to no one.
 - **Starting.** It reads the capture request and the text rules once,
   when the capture is started, and keeps them for that capture. A
   capture that comes back after its attempt was abandoned is stopped at

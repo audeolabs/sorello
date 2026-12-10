@@ -30,6 +30,18 @@ struct MeetingRuntimeTests {
         await eventually("the stop") { capture.isReleased }
     }
 
+    @Test func stopWhileReadinessIsCheckedCancelsTheCheck() async {
+        let rig = Rig()
+        rig.holdReadiness = true
+        rig.runtime.start()
+        await eventually("the readiness check") { rig.readinessChecks == 1 }
+        rig.runtime.stop()
+        rig.answerReadiness(.ready)
+        await eventually("the check, cancelled") { rig.cancelledChecks == 1 }
+        await settle()
+        #expect(rig.capturing.requests.isEmpty && rig.runtime.state.capture == .idle)
+    }
+
     @Test func aBlockedMeetingStartsNoCapture() async {
         let rig = Rig()
         rig.readiness = .blocked(.microphone)
@@ -277,6 +289,8 @@ final class Rig {
     var request = MeetingCaptureRequest(microphoneID: "mic-1")
     var rules = TextRuleOptions(pressEnterCommand: true, spokenNumbers: true, spokenDelimiters: true, promptTag: "")
     private(set) var readinessChecks = 0
+    /// Checks that found their task cancelled once they were answered.
+    private(set) var cancelledChecks = 0
     private(set) var requestReads = 0
     private(set) var rulesReads = 0
     private var waitingReadiness: CheckedContinuation<MeetingReadiness, Never>?
@@ -309,7 +323,9 @@ final class Rig {
     private func check() async -> MeetingReadiness {
         readinessChecks += 1
         guard holdReadiness else { return readiness }
-        return await withCheckedContinuation { waitingReadiness = $0 }
+        let answer = await withCheckedContinuation { waitingReadiness = $0 }
+        if Task.isCancelled { cancelledChecks += 1 }
+        return answer
     }
 
     /// Waits for capture `index` to be live, and returns it.
