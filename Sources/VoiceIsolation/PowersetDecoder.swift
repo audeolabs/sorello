@@ -37,8 +37,10 @@ enum PowersetDecoder {
                           ceilDivide(audio, frameShift)))
     }
 
-    /// Votes each frame across the windows covering it and joins each window's local speakers to the track they share
-    /// most frames with (intersection over union, at least 15 frames), so one person keeps one track.
+    /// Votes each frame across the windows covering it and joins each window's local speakers to existing tracks, so
+    /// one person keeps one track. A local speaker and a track are compared over the frames earlier windows covered,
+    /// by intersection over union, and need at least 15 shared frames; the best-matching pairs are joined first, each
+    /// speaker and track at most once, and a speaker left over starts a new track.
     static func decodeMultiWindow(windows: [(startSample: Int, validFrames: Int, logProbs: [Float])],
                                   totalSamples: Int) -> SegmentationResult {
         let total = totalFrames(totalSamples)
@@ -49,28 +51,39 @@ enum PowersetDecoder {
             let valid = min(windowFrames, total - first, window.validFrames, window.logProbs.count / classCount)
             guard first >= 0, valid > 0 else { continue }
             let classes = argmaxClasses(window.logProbs, frames: valid)
+            let covered = (0..<valid).filter { coverage[first + $0] > 0 }
             for (offset, label) in classes.enumerated() {
                 overlapVotes[first + offset] += label >= 4 ? 1 : 0
                 speechVotes[first + offset] += label >= 1 ? 1 : 0
                 coverage[first + offset] += 1
             }
-            var used = Set<Int>()
-            for speaker in 0..<3 {
-                let local = classes.map { activeSpeakers[$0][speaker] }
-                guard seconds(frames: local.count { $0 }) >= minimumSpeakerSeconds else { continue }
-                var best = (track: -1, iou: 0.0)
-                for (index, track) in tracks.enumerated() where !used.contains(index) {
-                    let shared = (0..<valid).count { track[first + $0] && local[$0] }
-                    let either = (0..<valid).count { track[first + $0] || local[$0] }
-                    let iou = Double(shared) / Double(max(1, either))
-                    if shared >= stitchMinSharedFrames && iou > best.iou { best = (index, iou) }
+            let locals = (0..<3).map { speaker in classes.map { activeSpeakers[$0][speaker] } }
+                .filter { local in seconds(frames: local.count { $0 }) >= minimumSpeakerSeconds }
+            var candidates: [(local: Int, track: Int, iou: Double)] = []
+            for (localIndex, local) in locals.enumerated() {
+                for (trackIndex, track) in tracks.enumerated() {
+                    let shared = covered.count { track[first + $0] && local[$0] }
+                    guard shared >= stitchMinSharedFrames else { continue }
+                    let either = covered.count { track[first + $0] || local[$0] }
+                    candidates.append((localIndex, trackIndex, Double(shared) / Double(either)))
                 }
-                if best.track < 0 {
+            }
+            candidates.sort { ($1.iou, $0.local, $0.track) < ($0.iou, $1.local, $1.track) }
+            var assigned = [Int?](repeating: nil, count: locals.count)
+            var usedTracks = Set<Int>()
+            for candidate in candidates where assigned[candidate.local] == nil && !usedTracks.contains(candidate.track) {
+                assigned[candidate.local] = candidate.track
+                usedTracks.insert(candidate.track)
+            }
+            for (localIndex, local) in locals.enumerated() {
+                let track: Int
+                if let existing = assigned[localIndex] {
+                    track = existing
+                } else {
                     tracks.append([Bool](repeating: false, count: total))
-                    best.track = tracks.count - 1
+                    track = tracks.count - 1
                 }
-                for offset in 0..<valid where local[offset] { tracks[best.track][first + offset] = true }
-                used.insert(best.track)
+                for offset in 0..<valid where local[offset] { tracks[track][first + offset] = true }
             }
         }
         let overlap = (0..<total).map { overlapVotes[$0] / max(coverage[$0], 1) >= voteThreshold }

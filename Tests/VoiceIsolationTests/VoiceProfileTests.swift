@@ -129,6 +129,32 @@ final class ClosureEmbedder: SpeakerEmbedding {
         #expect(profile.hasActiveEphemeral(at: now) && !profile.hasActiveEphemeral(at: now + 2 * hours))
     }
 
+    @Test func theBestNormalizedScoreWinsNotTheClosestCosine() {
+        // Sixteen cohort voices crowd the anchor (cosine 0.9) and none is near the microphone's prototype. The test
+        // voice is closer to the anchor (0.8) than to the prototype (0.6), yet scores far higher against the latter:
+        // against the anchor 0.5 × ((0.8 − 0.9) / 0.04 + (0.8 − 0.72) / 0.04) = −0.25, against the prototype
+        // 0.5 × ((0.6 − 0) / 0.04 + (0.6 − 0.72) / 0.04) = 6.
+        let cohort = [[Float]](repeating: [0.9, 0, (1 - 0.81 as Float).squareRoot()], count: 16)
+        let profile = VoiceProfile(cohort: cohort, data: VoiceProfileData(
+            anchor: [1, 0, 0], microphones: ["builtin": .init(embeddings: [], prototype: [0, 1, 0])]))
+        let score = profile.score(embedding: [0.8, 0.6, 0], micID: "builtin", at: now)
+        #expect(abs(score.z - 6) < 1e-3)
+        #expect(abs(score.cosine - 0.6) < 1e-5)
+        // On a microphone without a prototype only the anchor is left.
+        #expect(abs(profile.score(embedding: [0.8, 0.6, 0], micID: "usb", at: now).z + 0.25) < 1e-3)
+    }
+
+    @Test func enrollmentRefusesAnEmptyEmbedding() {
+        let profile = VoiceProfile(cohort: VoiceSpace.cohort)
+        let embedder = ClosureEmbedder { _ in [Float](repeating: 0, count: VoiceSpace.dimension) }
+        #expect(throws: VoiceIsolationError.self) {
+            try profile.enroll(samples: [Float](repeating: 0.1, count: 80_000), micID: "builtin",
+                               segmenter: FixedSegmenter(result: Self.segmentation(speech: 4)), embedder: embedder,
+                               at: now)
+        }
+        #expect(!profile.isEnrolled)
+    }
+
     @Test func theRejectFloorIsLowerForShortUtterances() {
         #expect(VoiceProfile().rejectFloor(shortUtterance: false) == 1.6)
         #expect(VoiceProfile().rejectFloor(shortUtterance: true) == 1.2)
@@ -273,6 +299,17 @@ final class ClosureEmbedder: SpeakerEmbedding {
         future.version = 2
         try JSONEncoder().encode(future).write(to: store.fileURL)
         #expect(store.load() == nil)
+    }
+
+    @Test func aProfileWithoutAnAnchorLoadsAsNoProfile() throws {
+        let folder = TemporaryDirectory()
+        let store = VoiceProfileStore(fileURL: folder.url.appendingPathComponent("voice-profile.json"))
+        for anchor in [[], [Float](repeating: 0, count: VoiceSpace.dimension)] {
+            var damaged = Self.profile
+            damaged.anchor = anchor
+            try store.save(damaged)
+            #expect(store.load() == nil)
+        }
     }
 
     @Test func deleteRemovesTheFileAndIsSafeWithoutOne() throws {

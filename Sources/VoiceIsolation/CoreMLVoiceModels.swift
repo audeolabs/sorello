@@ -45,8 +45,8 @@ struct VoiceModel {
 }
 
 /// `pyannote_segmentation.mlmodelc` on the CPU: audio `x` `[1, 1, 160000]` in, powerset log-probabilities `y`
-/// `[1, 589, 7]` out. Up to 10 s is one zero-padded window; longer audio is covered by 10 s windows every 5 s, the
-/// last reaching the end, and stitched by `PowersetDecoder`.
+/// `[1, 589, 7]` out. Up to 10 s is one zero-padded window; longer audio is covered by 10 s windows starting every
+/// 5 s until one reaches the end (that last one zero-padded too), and stitched by `PowersetDecoder`.
 final class CoreMLSegmenter: VoiceSegmenting {
     private let model: Mutex<VoiceModel>
 
@@ -84,9 +84,12 @@ final class CoreMLSegmenter: VoiceSegmenting {
 
 /// `speaker_encoder.mlmodelc` (CAM++) on the Neural Engine, which keeps it off the GPU while the separator runs:
 /// Kaldi filterbanks `feats` `[1, T, 80]` in, for T from 20 to 1500, and a 256-wide embedding `embs` out,
-/// L2-normalized. Fewer frames than the model takes are repeated; more are cut to the first that fit.
+/// L2-normalized. Fewer frames than the model takes are repeated; audio past the 1 500th frame (15 s) is left out
+/// before the filterbank, so it neither costs time nor shifts the mean normalization.
 final class CoreMLSpeakerEmbedder: SpeakerEmbedding {
     static let frames = 20...1_500
+    /// The samples the most frames the model takes cover.
+    static let maximumSamples = KaldiFBank.frameLength + (frames.upperBound - 1) * KaldiFBank.frameShift
     let embeddingDimension = 256
     private let fbank = KaldiFBank()
     private let model: Mutex<VoiceModel>
@@ -96,8 +99,11 @@ final class CoreMLSpeakerEmbedder: SpeakerEmbedding {
     }
 
     func embed(_ samples: [Float]) throws -> [Float] {
-        let padding = max(0, KaldiFBank.frameLength - samples.count)
-        let (count, features) = fbank.extract(samples + [Float](repeating: 0, count: padding))
+        var input = samples.count > Self.maximumSamples ? Array(samples.prefix(Self.maximumSamples)) : samples
+        if input.count < KaldiFBank.frameLength {
+            input += repeatElement(0, count: KaldiFBank.frameLength - input.count)
+        }
+        let (count, features) = fbank.extract(input)
         guard count > 0 else { throw VoiceIsolationError.inferenceFailed("No audio to embed.") }
         let bins = KaldiFBank.melBins
         let target = min(max(count, Self.frames.lowerBound), Self.frames.upperBound)
@@ -144,8 +150,10 @@ actor CoreMLOverlapSeparator: OverlapSeparating {
     }
 
     /// The two voices of `chunk32776`, each as long as the chunk and scaled so that together they have the input's
-    /// level: MossFormer2's own output gain is arbitrary.
+    /// level: MossFormer2's own output gain is arbitrary. Throws when the task is cancelled before the model would
+    /// load or run, and when a voice comes back with a sample that is not finite.
     func separateChunk(_ chunk32776: [Float]) async throws -> (stem0: [Float], stem1: [Float]) {
+        try Task.checkCancellation()
         let count = min(chunk32776.count, Self.chunkSamples)
         let input = Array(chunk32776.prefix(count)) + [Float](repeating: 0, count: Self.chunkSamples - count)
         let output = try predict(input)
@@ -154,6 +162,9 @@ actor CoreMLOverlapSeparator: OverlapSeparating {
             throw VoiceIsolationError.inferenceFailed("Unexpected separator output shape.")
         }
         let first = Array(output.values[0..<count]), second = Array(output.values[length..<(length + count)])
+        guard first.allSatisfy(\.isFinite), second.allSatisfy(\.isFinite) else {
+            throw VoiceIsolationError.inferenceFailed("The separator gave a non-finite sample.")
+        }
         let sumRMS = VoiceMath.activeRMS(vDSP.add(first, second))
         let scale = sumRMS > 1e-6 ? VoiceMath.activeRMS(input) / sumRMS : 1
         return (vDSP.multiply(scale, first), vDSP.multiply(scale, second))
@@ -214,12 +225,15 @@ func loadASNormCohort(from directory: URL) throws -> [[Float]] {
     let binaryURL = directory.appendingPathComponent("asnorm_cohort.f32bin")
     let manager = FileManager.default
     guard manager.fileExists(atPath: headerURL.path) || manager.fileExists(atPath: binaryURL.path) else { return [] }
+    let incomplete = VoiceIsolationError.inferenceFailed("The AS-Norm cohort beside the voice models is incomplete.")
     guard let header = try? JSONDecoder().decode(Header.self, from: Data(contentsOf: headerURL)),
-          header.count > 0, header.dimension > 0, let data = try? Data(contentsOf: binaryURL),
-          data.count == header.count * header.dimension * MemoryLayout<Float>.size else {
-        throw VoiceIsolationError.inferenceFailed("The AS-Norm cohort beside the voice models is incomplete.")
+          header.count > 0, header.dimension > 0 else { throw incomplete }
+    let (floats, floatsOverflow) = header.count.multipliedReportingOverflow(by: header.dimension)
+    let (bytes, bytesOverflow) = floats.multipliedReportingOverflow(by: MemoryLayout<Float>.size)
+    guard !floatsOverflow, !bytesOverflow, let data = try? Data(contentsOf: binaryURL), data.count == bytes else {
+        throw incomplete
     }
-    var flat = [Float](repeating: 0, count: header.count * header.dimension)
+    var flat = [Float](repeating: 0, count: floats)
     _ = flat.withUnsafeMutableBytes { data.copyBytes(to: $0) }
     return (0..<header.count).map {
         VoiceMath.l2Normalize(Array(flat[($0 * header.dimension)..<(($0 + 1) * header.dimension)]))

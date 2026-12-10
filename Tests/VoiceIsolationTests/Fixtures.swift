@@ -153,11 +153,19 @@ final class SourceSegmenter: VoiceSegmenting {
     }
 }
 
-/// Embeds a buffer as the mix of its sources' embeddings, weighted by how many samples each has.
+/// Embeds a buffer as the mix of its sources' embeddings, weighted by how many samples each has. It fails on a
+/// buffer whose sources are all in `failsOn`, as Core ML can.
 final class SourceEmbedder: SpeakerEmbedding {
     let embeddingDimension = VoiceSpace.dimension
+    private let failsOn: Set<Source>
+
+    init(failsOn: Set<Source> = []) { self.failsOn = failsOn }
 
     func embed(_ samples: [Float]) throws -> [Float] {
+        let present = Set(samples.compactMap { Source.of($0) })
+        if !present.isEmpty, present.isSubset(of: failsOn) {
+            throw VoiceIsolationError.inferenceFailed("embedder")
+        }
         var counts = [Source: Int]()
         for sample in samples { if let source = Source.of(sample) { counts[source, default: 0] += 1 } }
         var sum = [Float](repeating: 0, count: VoiceSpace.dimension)
@@ -168,12 +176,12 @@ final class SourceEmbedder: SpeakerEmbedding {
     }
 }
 
-/// Splits each sample by its source; can wait to be cancelled, or fail.
+/// Splits each sample by its source; can wait to be cancelled or released, or fail.
 final class SourceSeparator: OverlapSeparating {
-    enum Behaviour { case separate, waitForCancellation, fail }
+    enum Behaviour { case separate, waitForCancellation, waitForRelease, fail }
 
     private let behaviour: Behaviour
-    private let state = Mutex<(calls: Int, cancelled: Bool)>((0, false))
+    private let state = Mutex<(calls: Int, cancelled: Bool, released: Bool)>((0, false, false))
     let started: AsyncStream<Void>
     private let startedContinuation: AsyncStream<Void>.Continuation
 
@@ -184,6 +192,8 @@ final class SourceSeparator: OverlapSeparating {
 
     var calls: Int { state.withLock { $0.calls } }
     var wasCancelled: Bool { state.withLock { $0.cancelled } }
+    /// Lets every separation waiting for release, and every later one, go ahead.
+    func release() { state.withLock { $0.released = true } }
 
     func separateChunk(_ chunk32776: [Float]) async throws -> (stem0: [Float], stem1: [Float]) {
         state.withLock { $0.calls += 1 }
@@ -198,6 +208,8 @@ final class SourceSeparator: OverlapSeparating {
                 state.withLock { $0.cancelled = true }
                 throw error
             }
+        case .waitForRelease:
+            while !state.withLock({ $0.released }) { try await Task.sleep(for: .milliseconds(2)) }
         case .separate:
             break
         }

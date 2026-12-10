@@ -20,13 +20,17 @@ import Testing
     struct Harness {
         let segmenter = SourceSegmenter()
         let separator: SourceSeparator
+        let embedder: SourceEmbedder
         let profile = ProfileFixtures.enrolled()
 
-        init(separator: SourceSeparator = SourceSeparator()) { self.separator = separator }
+        init(separator: SourceSeparator = SourceSeparator(), embedder: SourceEmbedder = SourceEmbedder()) {
+            self.separator = separator
+            self.embedder = embedder
+        }
 
         func session(separateOverlaps: Bool = true, micID: String = "builtin") -> StreamingVoiceIsolator {
             StreamingVoiceIsolator(micID: micID, separateOverlaps: separateOverlaps, profile: profile,
-                                   segmenter: segmenter, embedder: SourceEmbedder(), separator: separator,
+                                   segmenter: segmenter, embedder: embedder, separator: separator,
                                    clock: { ProfileFixtures.start })
         }
 
@@ -151,6 +155,36 @@ import Testing
         #expect(await harness.run(samples).decision == .passRaw)
     }
 
+    @Test func aCommandTooShortForASpeakerPassesAndABlipIsSilence() async {
+        // 0.20 s of speech is speech, but under the decoder's quarter-second speaker: too short to judge, it passes.
+        let command = audio(nil, seconds: 0.3) + audio(.tv, seconds: 0.20)
+        let outcome = await Harness().run(command)
+        #expect(outcome.decision == .passRaw)
+        #expect(outcome.audio == command)
+        // 0.10 s is under the 0.12 s of speech a chunk needs to be more than silence.
+        let blip = await Harness().run(audio(nil, seconds: 0.3) + audio(.tv, seconds: 0.10))
+        #expect(Self.suppressedSpeech(blip.decision) != nil && blip.audio.isEmpty)
+    }
+
+    @Test func theReportJudgesTheSpeechNotTheSilenceAroundIt() async throws {
+        // Halving the whole recording would set 2.5 s of silence against the voice; its speech is one voice.
+        let samples = audio(nil, seconds: 2.5) + audio(.user, seconds: 2.5)
+        let outcome = await Harness().run(samples)
+        #expect(outcome.decision == .passRaw)
+        let report = try #require(outcome.report)
+        #expect(report.isPureForAdaptation && report.isPureForRecovery)
+        #expect(close(report.candidateEmbedding ?? [], VoiceSpace.user))
+    }
+
+    @Test func aSuppressedDictationIsNeverPureForAdaptation() async throws {
+        // Clean, long and one voice, but suppressed: it can be recovered with, never learned from.
+        let outcome = await Harness().run(audio(nil, seconds: 0.5) + audio(.mumble, seconds: 2.5))
+        #expect(Self.suppressedSpeech(outcome.decision) != nil)
+        let report = try #require(outcome.report)
+        #expect(report.isPureForRecovery && !report.isPureForAdaptation)
+        #expect(report.candidateEmbedding != nil)
+    }
+
     @Test func someoneElseAloneDrainsNothing() async {
         let outcome = await Harness().run(audio(.tv, seconds: 5))
         #expect(outcome.drainedDuringCapture == 0 && outcome.audio.isEmpty)
@@ -184,6 +218,19 @@ import Testing
         let harness = Harness()
         #expect(await harness.run(samples, separateOverlaps: false).decision == .passRaw)
         #expect(harness.separator.calls == 0)
+    }
+
+    @Test func withSeparationOffTheUsersOverlapIsKeptWhileTheTVsOwnTurnIsMasked() async {
+        // The user alone, then the user over the TV, then the TV alone: the user's speech is kept through the
+        // overlap, and only the TV's own turn is masked out.
+        let samples = audio(.user, samples: 9_600) + audio(.userOverTV, samples: 12_800) + audio(.tv, samples: 9_600)
+        let outcome = await Harness().run(samples, separateOverlaps: false)
+        #expect(Self.isFiltered(outcome.decision))
+        #expect(outcome.audio.count == samples.count)
+        for index in [1_000, 9_000, 12_000, 16_000, 21_000] {
+            #expect(abs(outcome.audio[index] - samples[index]) < 1e-6, "sample \(index)")
+        }
+        #expect(outcome.audio[28_000] == 0 && outcome.audio[31_000] == 0)
     }
 
     @Test func oneVoiceSplitInTwoPassesRaw() async {
@@ -227,6 +274,29 @@ import Testing
         let harness = Harness(separator: SourceSeparator(.fail))
         #expect(await harness.run(audio(.userOverTV, samples: Self.chunk)).decision == .passRaw)
         #expect(harness.separator.calls == 1)
+    }
+
+    @Test func anEmbedderFailureOnAStemFallsBackToJudgingTurns() async {
+        // The user's stem cannot be embedded. Scored as silence it would lose to the TV and suppress the dictation;
+        // instead the chunk is judged turn by turn, where the user's voice is heard.
+        let harness = Harness(embedder: SourceEmbedder(failsOn: [.user]))
+        let outcome = await harness.run(audio(.userOverTV, samples: Self.chunk))
+        #expect(harness.separator.calls == 1)
+        #expect(outcome.decision == .passRaw)
+        #expect(outcome.audio == audio(.userOverTV, samples: Self.chunk))
+    }
+
+    @Test func atMostThreeSeparationsWaitAndLaterOverlapIsJudgedByTurns() async {
+        let harness = Harness(separator: SourceSeparator(.waitForRelease))
+        let session = harness.session()
+        // Five overlapping chunks arrive at once, while the first separation is still running.
+        let samples = audio(.userOverTV, samples: Self.chunk + 4 * Self.hop)
+        _ = await session.appendAndDrain(samples)
+        harness.separator.release()
+        let finish = await session.finish()
+        #expect(harness.separator.calls == 3)
+        // The three separated chunks lose the TV; the two judged by turns keep the user over it.
+        #expect(Self.isFiltered(finish.decision))
     }
 
     @Test func aTinyTrailingOverlapIsNotSeparated() async {

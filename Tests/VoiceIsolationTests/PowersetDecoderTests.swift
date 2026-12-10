@@ -122,6 +122,28 @@ import Testing
         #expect(result.speakers.count == 2)
     }
 
+    @Test func aContestedTrackGoesToItsBestMatch() {
+        // Window 0 hears A over global frames 300..<500 (as s0) and B over 520..<589 (as s1). Window 1, at frame
+        // 296, calls A's speaker s1 (300..<500, plus 520..<540 under B) and hears someone new, s0, over 400..<500.
+        // s1 is A's best match (IoU 0.91) and s0 a worse one (0.5): A goes to s1, so s1 does not take B (0.07) and
+        // s0 starts a track of its own. Joining in speaker order would give A to s0 and A's own speaker to B.
+        var first = Self.frames(0, 589)
+        for frame in 300..<500 { first[frame] = 1 }
+        for frame in 520..<589 { first[frame] = 2 }
+        var second = Self.frames(0, 589)
+        for frame in (300 - 296)..<(400 - 296) { second[frame] = 2 }
+        for frame in (400 - 296)..<(500 - 296) { second[frame] = 4 }
+        for frame in (520 - 296)..<(540 - 296) { second[frame] = 2 }
+        let result = PowersetDecoder.decodeMultiWindow(
+            windows: [(0, 589, powersetLogProbs(first)), (80_000, 589, powersetLogProbs(second))],
+            totalSamples: 240_000)
+        #expect(result.speakers.map(\.allSpans) == [
+            [SpeechSpan(start: 300 * shift, end: 500 * shift), SpeechSpan(start: 520 * shift, end: 540 * shift)],
+            [SpeechSpan(start: 520 * shift, end: 589 * shift)],
+            [SpeechSpan(start: 400 * shift, end: 500 * shift)],
+        ])
+    }
+
     @Test func overlapIsVotedAcrossWindows() {
         // Window 0 hears overlap over 400..<440; window 1 hears one voice there. Half the votes reach 0.45.
         var first = Self.frames(0, 589)

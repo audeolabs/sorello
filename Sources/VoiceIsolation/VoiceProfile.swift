@@ -76,22 +76,26 @@ public final class VoiceProfile: Sendable {
                                                                  overlapSeconds: segmentation.overlapSeconds)
         }
         var speech: [Float] = []
-        for span in segmentation.speakers[0].soloSpans {
-            speech += samples[min(span.start, samples.count)..<min(span.end, samples.count)]
-        }
+        for span in segmentation.speakers[0].soloSpans { speech += samples.clamped(to: span) }
         // Too little solo speech to embed on its own (1.5 s): the whole clip is the better estimate.
         let anchor = VoiceMath.l2Normalize(try embedder.embed(speech.count >= 24_000 ? speech : samples))
+        guard anchor.contains(where: { $0 != 0 }) else {
+            throw VoiceIsolationError.inferenceFailed("The speaker embedding is empty.")
+        }
         let data = VoiceProfileData(anchor: anchor,
                                     microphones: [micID: .init(embeddings: [anchor], prototype: anchor)])
         state.withLock { $0 = State(cohort: $0.cohort, data: data) }
         return data
     }
 
-    /// The AS-Norm score against whichever of the anchor, `micID`'s prototype and an active ephemeral shift is
-    /// closest to `embedding`, and that cosine.
+    /// The best AS-Norm score of `embedding` against the anchor, `micID`'s prototype and an active ephemeral shift,
+    /// and that prototype's cosine. The arithmetic runs outside the lock, so a reader never waits on another's.
     public func score(embedding: [Float], micID: String, at now: Date) -> (z: Float, cosine: Float) {
         let test = VoiceMath.l2Normalize(embedding)
-        return state.withLock { Self.score(test, micID: micID, at: now, in: $0) }
+        let (prototypes, cohort) = state.withLock { state in
+            (Self.prototypes(for: test, micID: micID, at: now, in: state), state.cohort)
+        }
+        return Self.best(test, prototypes: prototypes, cohort: cohort)
     }
 
     /// Below this z a turn is someone else's.
@@ -105,8 +109,11 @@ public final class VoiceProfile: Sendable {
         guard isPureForAdaptation, test.contains(where: { $0 != 0 }) else { return false }
         return state.withLock { state in
             guard let data = state.data, data.anchor.count == test.count else { return false }
-            let best = Self.score(test, micID: micID, at: now, in: state)
-            let anchor = Self.asNorm(test, data.anchor, stats: state.prototypeStats[data.anchor], cohort: state.cohort)
+            let testSide = Self.cohortStats(test, cohort: state.cohort)
+            let best = Self.best(test, prototypes: Self.prototypes(for: test, micID: micID, at: now, in: state),
+                                 cohort: state.cohort, testSide: testSide)
+            let anchorSide = state.prototypeStats[data.anchor] ?? Self.cohortStats(data.anchor, cohort: state.cohort)
+            let anchor = Self.asNorm(test, data.anchor, prototypeSide: anchorSide, testSide: testSide)
             guard best.z >= Self.admitZ, best.cosine >= Self.admitCosine, anchor.z >= Self.admitZ else { return false }
             var sub = data.microphones[micID] ?? .init()
             sub.embeddings = Array((sub.embeddings + [test]).suffix(Self.ringCapacity))
@@ -148,23 +155,32 @@ public final class VoiceProfile: Sendable {
         }
     }
 
-    private static func score(_ test: [Float], micID: String, at now: Date,
-                              in state: State) -> (z: Float, cosine: Float) {
-        guard let data = state.data, data.anchor.count == test.count else { return unenrolledScore }
+    /// The prototypes `test` is scored against, with their cohort statistics; nil before enrollment or in another
+    /// embedding width.
+    private static func prototypes(for test: [Float], micID: String, at now: Date,
+                                   in state: State) -> [(vector: [Float], stats: Stats?)]? {
+        guard let data = state.data, data.anchor.count == test.count else { return nil }
         var prototypes = [data.anchor]
         if let prototype = data.microphones[micID]?.prototype { prototypes.append(prototype) }
         if let shift = data.ephemeralShift, shift.isActive(at: now) { prototypes.append(shift.embedding) }
-        let closest = prototypes.filter { $0.count == test.count }
-            .max { VoiceMath.dot(test, $0) < VoiceMath.dot(test, $1) } ?? data.anchor
-        return asNorm(test, closest, stats: state.prototypeStats[closest], cohort: state.cohort)
+        return prototypes.filter { $0.count == test.count }.map { ($0, state.prototypeStats[$0]) }
+    }
+
+    /// The highest AS-Norm score over `prototypes`, the test side's cohort statistics computed once.
+    private static func best(_ test: [Float], prototypes: [(vector: [Float], stats: Stats?)]?, cohort: [[Float]],
+                             testSide: Stats? = nil) -> (z: Float, cosine: Float) {
+        guard let prototypes, !prototypes.isEmpty else { return unenrolledScore }
+        let testSide = testSide ?? cohortStats(test, cohort: cohort)
+        return prototypes.map {
+            asNorm(test, $0.vector, prototypeSide: $0.stats ?? cohortStats($0.vector, cohort: cohort),
+                   testSide: testSide)
+        }.max { $0.z < $1.z } ?? unenrolledScore
     }
 
     /// The symmetric normalized score `0.5 × ((raw − μp)/σp + (raw − μt)/σt)` and the raw cosine.
-    static func asNorm(_ test: [Float], _ prototype: [Float], stats: Stats?,
-                       cohort: [[Float]]) -> (z: Float, cosine: Float) {
+    static func asNorm(_ test: [Float], _ prototype: [Float], prototypeSide: Stats,
+                       testSide: Stats) -> (z: Float, cosine: Float) {
         let raw = VoiceMath.dot(test, prototype)
-        let prototypeSide = stats ?? cohortStats(prototype, cohort: cohort)
-        let testSide = cohortStats(test, cohort: cohort)
         let z = 0.5 * ((raw - prototypeSide.mean) / prototypeSide.std + (raw - testSide.mean) / testSide.std)
         return (z.isFinite ? z : 0, raw)
     }
@@ -189,11 +205,12 @@ public struct VoiceProfileStore: Sendable {
 
     public init(fileURL: URL) { self.fileURL = fileURL }
 
-    /// The stored profile; nil when there is none or it is not this version's.
+    /// The stored profile; nil when there is none, it is not this version's, or its anchor is empty or all zeros.
     public func load() -> VoiceProfileData? {
         guard let bytes = try? Data(contentsOf: fileURL),
               let profile = try? JSONDecoder().decode(VoiceProfileData.self, from: bytes),
-              profile.version == VoiceProfileData.currentVersion else { return nil }
+              profile.version == VoiceProfileData.currentVersion,
+              profile.anchor.contains(where: { $0 != 0 }) else { return nil }
         return profile
     }
 
