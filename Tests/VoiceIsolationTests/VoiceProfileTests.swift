@@ -11,7 +11,6 @@ struct FixedSegmenter: VoiceSegmenting {
 
 /// Embeds with a closure and records the length of every buffer it was given.
 final class ClosureEmbedder: SpeakerEmbedding {
-    let embeddingDimension = VoiceSpace.dimension
     private let body: @Sendable ([Float]) -> [Float]
     private let lengths = Mutex<[Int]>([])
 

@@ -50,12 +50,7 @@ final class IsolatingStream: SpeechStreaming {
 
     private enum Phase { case recording, finishing, cancelled, done }
 
-    private struct State {
-        var phase = Phase.recording
-        var waiter: CheckedContinuation<SpeechResult, any Error>?
-    }
-
-    private let state = Mutex(State())
+    private let phase = Mutex(Phase.recording)
 
     init(inner: any SpeechStreaming, session: any VoiceIsolationChunkSession, dictationID: DictationID?,
          onReport: @escaping @Sendable (VoiceIsolationReport) -> Void) {
@@ -77,48 +72,37 @@ final class IsolatingStream: SpeechStreaming {
 
     deinit {
         // Dropped without `finish` or `cancel`: let nothing run on.
-        if state.withLock({ $0.phase == .recording }) { stop() }
+        if phase.withLock({ $0 == .recording }) { stop() }
     }
 
     func append(_ samples: [Float]) {
         guard !samples.isEmpty else { return }
         // Yielded under the lock, so the queue keeps the order of the calls and nothing follows the end.
-        state.withLock { if $0.phase == .recording { audio.yield(samples) } }
+        phase.withLock { if $0 == .recording { audio.yield(samples) } }
     }
 
     func finish() async throws -> SpeechResult {
-        let accepted = state.withLock { state in
-            guard state.phase == .recording else { return false }
-            state.phase = .finishing
+        let accepted = phase.withLock { phase in
+            guard phase == .recording else { return false }
+            phase = .finishing
             audio.finish()
             return true
         }
         guard accepted else { throw SpeechFailure.cancelled }
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let waiting = state.withLock { state in
-                    guard state.phase == .finishing else { return false }
-                    state.waiter = continuation
-                    return true
-                }
-                guard waiting else { return continuation.resume(throwing: SpeechFailure.cancelled) }
-                Task { await self.complete() }
-            }
+            try await complete()
         } onCancel: {
             cancel()
         }
     }
 
     func cancel() {
-        let (first, waiter) = state.withLock { state -> (Bool, CheckedContinuation<SpeechResult, any Error>?) in
-            guard state.phase == .recording || state.phase == .finishing else { return (false, nil) }
-            state.phase = .cancelled
-            defer { state.waiter = nil }
-            return (true, state.waiter)
+        let first = phase.withLock { phase in
+            guard phase == .recording || phase == .finishing else { return false }
+            phase = .cancelled
+            return true
         }
-        guard first else { return }
-        stop()
-        waiter?.resume(throwing: SpeechFailure.cancelled)
+        if first { stop() }
     }
 
     private func stop() {
@@ -129,43 +113,42 @@ final class IsolatingStream: SpeechStreaming {
         Task { await session.cancel() }
     }
 
-    /// Lets the session hear the last samples and hands the inner engine only what it has not heard yet. The
-    /// whole-recording report, when deferred, is built after the text is returned.
-    private func complete() async {
+    /// Lets the session hear the last samples and hands the inner engine only what it has not heard yet. A `cancel`
+    /// on the way makes it throw `cancelled`; a failure ends the stream as a result does, so a later `cancel` is a
+    /// no-op. The whole-recording report, when deferred, is built off this task.
+    private func complete() async throws -> SpeechResult {
+        defer { phase.withLock { if $0 == .finishing { $0 = .done } } }
         await pump.value
-        guard isFinishing else { return }
+        guard isFinishing else { throw SpeechFailure.cancelled }
         let finished = await session.finish()
-        guard isFinishing else { return }
-        let result: Result<SpeechResult, any Error>
+        guard isFinishing else { throw SpeechFailure.cancelled }
+        let result: SpeechResult
         if case .suppressed = finished.decision {
             inner.cancel()
-            result = .success(SpeechResult(text: ""))
+            result = SpeechResult(text: "")
         } else {
             if !finished.tailSamples.isEmpty { inner.append(finished.tailSamples) }
-            do { result = .success(try await inner.finish()) } catch { result = .failure(error) }
+            do { result = try await inner.finish() } catch { throw isFinishing ? error : SpeechFailure.cancelled }
         }
-        let waiter = state.withLock { state -> CheckedContinuation<SpeechResult, any Error>? in
-            guard state.phase == .finishing else { return nil }
-            state.phase = .done
-            defer { state.waiter = nil }
-            return state.waiter
+        let completed = phase.withLock { phase in
+            guard phase == .finishing else { return false }
+            phase = .done
+            return true
         }
-        guard let waiter else { return }
-        guard case .success = result else { return waiter.resume(with: result) }
+        guard completed else { throw SpeechFailure.cancelled }
         let dictationID = dictationID, onReport = onReport
-        if case .immediate(var report) = finished.report {
+        let deliver: @Sendable (VoiceIsolationReport) -> Void = { report in
+            var report = report
             report.dictationID = dictationID
             onReport(report)
         }
-        waiter.resume(with: result)
-        if case .deferred(let makeReport) = finished.report {
-            Task.detached(priority: .utility) {
-                var report = await makeReport()
-                report.dictationID = dictationID
-                onReport(report)
-            }
+        switch finished.report {
+        case .immediate(let report): deliver(report)
+        case .deferred(let makeReport): Task.detached(priority: .utility) { deliver(await makeReport()) }
+        case nil: break
         }
+        return result
     }
 
-    private var isFinishing: Bool { state.withLock { $0.phase == .finishing } }
+    private var isFinishing: Bool { phase.withLock { $0 == .finishing } }
 }

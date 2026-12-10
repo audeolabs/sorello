@@ -156,7 +156,6 @@ final class SourceSegmenter: VoiceSegmenting {
 /// Embeds a buffer as the mix of its sources' embeddings, weighted by how many samples each has. It fails on a
 /// buffer whose sources are all in `failsOn`, as Core ML can.
 final class SourceEmbedder: SpeakerEmbedding {
-    let embeddingDimension = VoiceSpace.dimension
     private let failsOn: Set<Source>
 
     init(failsOn: Set<Source> = []) { self.failsOn = failsOn }

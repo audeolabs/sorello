@@ -29,10 +29,10 @@ public final class CoreMLVoiceIsolationRuntime: VoiceIsolationRuntimeProviding, 
 
     private struct State {
         var directory: URL
-        var isPinned: Bool
         var status: VoiceIsolationBundleStatus
-        /// The pinned download claims to be complete but lacks a model: it is verified, to be discarded, on load.
-        var checkPinned = false
+        /// The pinned download, to be hashed in full on load before anything in it is read. One that claims to be
+        /// complete but lacks a model is verified too, so that it is discarded and reported.
+        var pendingPinnedVerification: URL?
         var cohort: [[Float]] = []
         var models: Models?
         var loading: Task<Void, Never>?
@@ -40,6 +40,8 @@ public final class CoreMLVoiceIsolationRuntime: VoiceIsolationRuntimeProviding, 
         var generation = 0
         var warming: (id: Int, task: Task<Void, Never>)?
         var warmings = 0
+
+        var isReady: Bool { if case .ready = status { true } else { false } }
     }
 
     private let appModelsDirectory: URL
@@ -66,8 +68,7 @@ public final class CoreMLVoiceIsolationRuntime: VoiceIsolationRuntimeProviding, 
         self.verifyPinnedDirectory = verifyPinnedDirectory
         self.onCohortReloaded = onCohortReloaded
         self.onPinnedBundleCorrupt = onPinnedBundleCorrupt
-        state = Mutex(State(directory: appModelsDirectory, isPinned: false,
-                            status: .modelsMissing(directory: appModelsDirectory)))
+        state = Mutex(State(directory: appModelsDirectory, status: .modelsMissing(directory: appModelsDirectory)))
         state.withLock { $0 = resolve() }
     }
 
@@ -87,8 +88,7 @@ public final class CoreMLVoiceIsolationRuntime: VoiceIsolationRuntimeProviding, 
             current.warming?.task.cancel()
             next.generation = current.generation + 1
             next.warmings = current.warmings
-            let isReady = if case .ready = next.status { true } else { false }
-            let cleared = !current.cohort.isEmpty && !isReady ? next.generation : nil
+            let cleared = !current.cohort.isEmpty && !next.isReady ? next.generation : nil
             defer { current = next }
             return (current.models?.separator, cleared)
         }
@@ -154,7 +154,7 @@ public final class CoreMLVoiceIsolationRuntime: VoiceIsolationRuntimeProviding, 
         var isDirectory: ObjCBool = false
         let pinned = quickPinnedDirectory?()
         let directory: URL
-        var checkPinned = false
+        var pendingPinnedVerification: URL?
         if let override = environment[Self.environmentKey], !override.isEmpty,
            manager.fileExists(atPath: override, isDirectory: &isDirectory), isDirectory.boolValue {
             directory = URL(fileURLWithPath: override, isDirectory: true)
@@ -162,15 +162,15 @@ public final class CoreMLVoiceIsolationRuntime: VoiceIsolationRuntimeProviding, 
             let bundled = bundleResourcesDirectory?.appendingPathComponent("VoiceIsolationModels", isDirectory: true)
             directory = [pinned, appModelsDirectory, bundled].compactMap { $0 }.first(where: holdsModels)
                 ?? appModelsDirectory
-            checkPinned = verifyPinnedDirectory != nil && pinned.map { !holdsModels($0) } ?? false
+            pendingPinnedVerification = verifyPinnedDirectory == nil ? nil : pinned
         }
         guard holdsModels(directory) else {
-            return State(directory: directory, isPinned: false, status: .modelsMissing(directory: directory),
-                         checkPinned: checkPinned)
+            return State(directory: directory, status: .modelsMissing(directory: directory),
+                         pendingPinnedVerification: pendingPinnedVerification)
         }
         let overlap = manager.fileExists(atPath: directory.appendingPathComponent(Self.separatorFile).path)
-        return State(directory: directory, isPinned: pinned?.standardizedFileURL == directory.standardizedFileURL,
-                     status: .ready(overlapAvailable: overlap), checkPinned: checkPinned)
+        return State(directory: directory, status: .ready(overlapAvailable: overlap),
+                     pendingPinnedVerification: pendingPinnedVerification)
     }
 
     /// The background load in progress, started if there is something to load or a pinned download to check;
@@ -178,8 +178,7 @@ public final class CoreMLVoiceIsolationRuntime: VoiceIsolationRuntimeProviding, 
     private func startLoading() -> Task<Void, Never>? {
         state.withLock { current in
             if let loading = current.loading { return loading }
-            let isReady = if case .ready = current.status { true } else { false }
-            guard current.models == nil, isReady || current.checkPinned else { return nil }
+            guard current.models == nil, current.isReady || current.pendingPinnedVerification != nil else { return nil }
             let generation = current.generation
             let task = Task.detached(priority: .userInitiated) { [self] in
                 await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
@@ -196,32 +195,26 @@ public final class CoreMLVoiceIsolationRuntime: VoiceIsolationRuntimeProviding, 
 
     /// Blocks on hashing and Core ML: runs on `loadQueue` only.
     private func load(generation: Int) {
-        let job = state.withLock { current in
-            current.generation == generation
-                ? (directory: current.directory, isPinned: current.isPinned, status: current.status,
-                   checkPinned: current.checkPinned) : nil
-        }
-        guard let job else { return }
-        if job.checkPinned {
-            let verified = verifyPinnedDirectory?()
-            guard commit(generation, finished: false, { $0.checkPinned = false }) else { return }
-            if verified == nil { reportCorrupt() }
+        guard let job = state.withLock({ $0.generation == generation ? $0 : nil }) else { return }
+        // A pinned download is used only once every file in it matches its manifest.
+        if let pinned = job.pendingPinnedVerification?.standardizedFileURL {
+            let intact = verifyPinnedDirectory?()?.standardizedFileURL == pinned
+            if !intact, job.directory.standardizedFileURL == pinned {
+                // Nothing of this folder was read, so no cohort from it was reported.
+                let applied = commit(generation) {
+                    $0.directory = self.appModelsDirectory
+                    $0.pendingPinnedVerification = nil
+                    $0.cohort = []
+                    $0.status = .modelsMissing(directory: self.appModelsDirectory)
+                }
+                if applied { reportCorrupt() }
+                return
+            }
+            guard commit(generation, finished: false, { $0.pendingPinnedVerification = nil }) else { return }
+            if !intact { reportCorrupt() }
         }
         guard case .ready(let overlap) = job.status else {
             _ = commit(generation) { _ in }
-            return
-        }
-        // A pinned download is used only once every file in it matches its manifest.
-        if job.isPinned, let verify = verifyPinnedDirectory,
-           verify()?.standardizedFileURL != job.directory.standardizedFileURL {
-            // Nothing of this folder was read, so no cohort from it was reported.
-            let applied = commit(generation) {
-                $0.directory = self.appModelsDirectory
-                $0.isPinned = false
-                $0.cohort = []
-                $0.status = .modelsMissing(directory: self.appModelsDirectory)
-            }
-            if applied { reportCorrupt() }
             return
         }
         do {

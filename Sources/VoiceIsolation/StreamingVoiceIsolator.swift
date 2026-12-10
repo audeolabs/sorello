@@ -38,18 +38,13 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
     /// A buffer whose active level is at or below this is silent.
     static let silentRMS: Float = 0.003
 
-    private enum Pending {
-        case ready(ChunkOutcome)
-        case separating(Task<ChunkOutcome, Never>)
-    }
-
+    /// A chunk of `raw`: its outcome once settled, or the separation that will settle it.
     private struct Chunk {
-        var start: Int
-        var length: Int
-        var pending: Pending
+        var range: Range<Int>
+        var outcome: ChunkOutcome?
+        var task: Task<ChunkOutcome, Never>?
     }
 
-    private let micID: String
     private let separator: (any OverlapSeparating)?
     private let judge: Judge
     /// The overlap-add window. A kept chunk weighs at least `minimumKeptWeight`, so a sample only it covers is
@@ -75,13 +70,12 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
     public init(micID: String, separateOverlaps: Bool, profile: VoiceProfile, segmenter: any VoiceSegmenting,
                 embedder: any SpeakerEmbedding, separator: (any OverlapSeparating)?,
                 clock: @escaping @Sendable () -> Date = { Date() }) {
-        self.micID = micID
         self.separator = separateOverlaps ? separator : nil
         judge = Judge(profile: profile, segmenter: segmenter, embedder: embedder, micID: micID, clock: clock)
     }
 
     deinit {
-        for chunk in chunks { if case .separating(let task) = chunk.pending { task.cancel() } }
+        for chunk in chunks { chunk.task?.cancel() }
     }
 
     /// Takes captured samples, judges every chunk they complete, and returns the isolated audio no later chunk can
@@ -99,24 +93,24 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
     public func finish() async -> VoiceIsolationFinish {
         guard !cancelled, !finished else { return VoiceIsolationFinish(decision: .passRaw, tailSamples: []) }
         finished = true
-        if raw.count > (chunks.last.map { $0.start + $0.length } ?? 0) { judgeChunk(end: raw.count, isLast: true) }
+        if raw.count > (chunks.last?.range.upperBound ?? 0) { judgeChunk(end: raw.count, isLast: true) }
         for index in chunks.indices {
-            if case .separating(let task) = chunks[index].pending { chunks[index].pending = .ready(await task.value) }
+            if let task = chunks[index].task { settle(index, await task.value) }
         }
         lastSeparation = nil
         guard !cancelled else { return VoiceIsolationFinish(decision: .passRaw, tailSamples: []) }
         accumulate(upTo: chunks.count)
         let tail = finalize(drained..<raw.count)
-        let raw = raw, micID = micID, judge = judge
+        let raw = raw, judge = judge
         guard keptAny, drained > 0 || VoiceMath.activeRMS(tail) >= Self.silentRMS else {
             // Speech recognition is skipped, so the report is ready at once for "That Was Me".
-            let report = judge.report(raw: raw, micID: micID, decision: nil)
+            let report = judge.report(raw: raw, decision: nil)
             return VoiceIsolationFinish(decision: report.decision, tailSamples: [], report: .immediate(report))
         }
         drained = raw.count
         let decision: VoiceIsolationDecision = changed ? .filtered : .passRaw
         return VoiceIsolationFinish(decision: decision, tailSamples: tail, report: .deferred {
-            judge.report(raw: raw, micID: micID, decision: decision)
+            judge.report(raw: raw, decision: decision)
         })
     }
 
@@ -125,10 +119,7 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
     public func cancel() async {
         guard !cancelled else { return }
         cancelled = true
-        let tasks = chunks.compactMap { chunk -> Task<ChunkOutcome, Never>? in
-            if case .separating(let task) = chunk.pending { return task }
-            return nil
-        }
+        let tasks = chunks.compactMap(\.task)
         for task in tasks { task.cancel() }
         for task in tasks { _ = await task.value }
         lastSeparation = nil
@@ -137,14 +128,14 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
     private func judgeChunk(end: Int, isLast: Bool) {
         let start = nextStart, index = chunks.count
         let samples = Array(raw[start..<end])
-        let newSamples = end - (chunks.last.map { $0.start + $0.length } ?? start)
-        let pending: Pending
+        let newSamples = end - (chunks.last?.range.upperBound ?? start)
+        var chunk = Chunk(range: start..<end)
         if let segmentation = try? judge.segmenter.segment(samples) {
             if segmentation.speechSeconds < Self.minimumSpeechSeconds {
-                pending = .ready(.silent)
+                chunk.outcome = .silent
             } else if segmentation.speakers.isEmpty {
                 // Speech, but no speaker held it for a quarter second: too short to judge, so it passes.
-                pending = .ready(.raw)
+                chunk.outcome = .raw
             } else if let separator, segmentation.overlapSeconds >= Self.overlapTriggerSeconds,
                       !isLast || newSamples >= Self.minimumOverlapTailSamples,
                       pendingSeparations < Self.maximumPendingSeparations {
@@ -158,31 +149,30 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
                     return outcome
                 }
                 lastSeparation = task
-                pending = .separating(task)
+                chunk.task = task
             } else {
-                pending = .ready(judge.gate(samples, segmentation: segmentation, isOnlyChunk: chunks.isEmpty && isLast))
+                chunk.outcome = judge.gate(samples, segmentation: segmentation, isOnlyChunk: chunks.isEmpty && isLast)
             }
         } else {
-            pending = .ready(.raw)
+            chunk.outcome = .raw
         }
-        chunks.append(Chunk(start: start, length: samples.count, pending: pending))
+        chunks.append(chunk)
     }
 
-    private var pendingSeparations: Int {
-        chunks.count { if case .separating = $0.pending { true } else { false } }
-    }
+    private var pendingSeparations: Int { chunks.count { $0.task != nil } }
 
     private func settle(_ index: Int, _ outcome: ChunkOutcome) {
         guard !cancelled, index < chunks.count else { return }
-        chunks[index].pending = .ready(outcome)
+        chunks[index].outcome = outcome
+        chunks[index].task = nil
     }
 
     /// The overlap-added samples before the last settled chunk, which its successors cannot change.
     private func drain() -> [Float] {
-        let settled = chunks.firstIndex { if case .separating = $0.pending { true } else { false } } ?? chunks.count
+        let settled = chunks.firstIndex { $0.task != nil } ?? chunks.count
         guard settled >= 2 else { return [] }
         accumulate(upTo: settled - 1)
-        let frontier = chunks[settled - 1].start
+        let frontier = chunks[settled - 1].range.lowerBound
         guard keptAny, frontier > drained else { return [] }
         defer { drained = frontier }
         return finalize(drained..<frontier)
@@ -194,23 +184,24 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
         while accumulated < limit {
             let chunk = chunks[accumulated]
             accumulated += 1
-            guard case .ready(let outcome) = chunk.pending else { continue }
+            guard let outcome = chunk.outcome else { continue }
+            let start = chunk.range.lowerBound, length = chunk.range.count
             let kept: [Float]?
             switch outcome {
             case .silent: continue
             case .rejected:
                 changed = true
                 kept = nil
-            case .raw: kept = Array(raw[chunk.start..<(chunk.start + chunk.length)])
+            case .raw: kept = Array(raw[chunk.range])
             case .modified(let samples):
                 changed = true
-                kept = Array(samples.prefix(chunk.length))
+                kept = Array(samples.prefix(length))
             }
             if let samples = kept {
                 guard VoiceMath.activeRMS(samples) > Self.silentRMS else { continue }
                 keptAny = true
             }
-            let end = chunk.start + (kept?.count ?? chunk.length)
+            let end = start + (kept?.count ?? length)
             if olaSum.count < end {
                 olaSum += repeatElement(0, count: end - olaSum.count)
                 olaWeight += repeatElement(0, count: end - olaWeight.count)
@@ -218,11 +209,11 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
             if let kept {
                 for offset in kept.indices {
                     let weight = max(Self.hann[offset], Self.minimumKeptWeight)
-                    olaSum[chunk.start + offset] += kept[offset] * weight
-                    olaWeight[chunk.start + offset] += weight
+                    olaSum[start + offset] += kept[offset] * weight
+                    olaWeight[start + offset] += weight
                 }
             } else {
-                for offset in 0..<chunk.length { olaWeight[chunk.start + offset] += Self.hann[offset] }
+                for offset in 0..<length { olaWeight[start + offset] += Self.hann[offset] }
             }
         }
     }
@@ -272,14 +263,18 @@ private struct Judge: Sendable {
         profile.rejectFloor(shortUtterance: Double(sampleCount) / AudioFormat.sampleRate < Self.shortUtteranceSeconds)
     }
 
+    /// Whether `samples` sound like the user: they clear the floor for their length, or cannot be embedded.
+    func matchesUser(_ samples: some Collection<Float>) -> Bool {
+        (z(samples) ?? .infinity) >= floor(samples.count)
+    }
+
     /// Judges a chunk without separation: one turn of one voice as a whole, anything else turn by turn.
     func gate(_ samples: [Float], segmentation: SegmentationResult, isOnlyChunk: Bool) -> ChunkOutcome {
         guard segmentation.speakers.count == 1, segmentation.speakers[0].allSpans.count <= 1 else {
             return gateTurns(samples, segmentation: segmentation)
         }
         if isOnlyChunk && Double(samples.count) / AudioFormat.sampleRate < Self.shortCommandSeconds { return .raw }
-        guard let z = z(samples) else { return .raw }
-        return z >= floor(samples.count) ? .raw : .rejected
+        return matchesUser(samples) ? .raw : .rejected
     }
 
     /// Keeps the voices that sound like the user. Each voice is judged on its turns, on its solo speech when it has a
@@ -293,16 +288,13 @@ private struct Judge: Sendable {
             let spans = (speaker.soloSeconds >= Self.minimumSoloSeconds ? speaker.soloSpans : speaker.allSpans)
                 .filter { $0.durationSeconds >= Self.minimumTurnSeconds }
             judged = judged || !spans.isEmpty
-            let isUser = spans.isEmpty || spans.contains { span in
-                guard let z = z(samples.clamped(to: span)) else { return true }
-                return z >= floor(span.sampleCount)
+            if spans.isEmpty || spans.contains(where: { matchesUser(samples.clamped(to: $0)) }) {
+                kept += speaker.allSpans
+            } else {
+                dropped = true
             }
-            if isUser { kept += speaker.allSpans } else { dropped = true }
         }
-        if !judged {
-            guard let z = z(samples) else { return .raw }
-            return z >= floor(samples.count) ? .raw : .rejected
-        }
+        if !judged { return matchesUser(samples) ? .raw : .rejected }
         if kept.isEmpty { return .rejected }
         if !dropped { return .raw }
         return .modified(vDSP.multiply(samples, VoiceMath.mask(sampleCount: samples.count, spans: kept,
@@ -350,8 +342,7 @@ private struct Judge: Sendable {
         var rejectedSolo = false
         for speaker in segmentation.speakers {
             for span in speaker.soloSpans {
-                if span.durationSeconds >= Self.minimumSoloSeconds, let spanZ = z(samples.clamped(to: span)),
-                   spanZ < floor(span.sampleCount) {
+                if span.durationSeconds >= Self.minimumSoloSeconds, !matchesUser(samples.clamped(to: span)) {
                     rejectedSolo = true
                 } else {
                     keep.append(span)
@@ -367,19 +358,17 @@ private struct Judge: Sendable {
     /// The whole recording's report: the embedding of its speaker's solo speech, and whether the recording is clean
     /// enough to learn from or to recover with. A `nil` decision is a suppression, measured by the recording's speech;
     /// nothing is learned from one, so its voice is not checked for being one throughout.
-    func report(raw: [Float], micID: String, decision: VoiceIsolationDecision?) -> VoiceIsolationReport {
+    func report(raw: [Float], decision: VoiceIsolationDecision?) -> VoiceIsolationReport {
         let segmentation = raw.isEmpty ? nil : try? segmenter.segment(raw)
         let speech = segmentation?.speechSeconds ?? 0
         let reported = decision ?? .suppressed(rawSpeechSeconds: speech)
+        let base = VoiceIsolationReport(rawSamples: raw, micID: micID, decision: reported)
         guard let segmentation, segmentation.speakers.count == 1, segmentation.overlapSeconds <= 0.08, speech >= 1.2
-        else { return VoiceIsolationReport(rawSamples: raw, micID: micID, decision: reported) }
-        var solo: [Float] = []
-        for span in segmentation.speakers[0].soloSpans { solo += raw.clamped(to: span) }
+        else { return base }
+        let solo = segmentation.speakers[0].soloSpans.flatMap { raw.clamped(to: $0) }
         // Too little solo speech to embed on its own (1.5 s): the whole recording is the better estimate.
         let voice = solo.count >= 24_000 ? solo : raw
-        guard let embedding = try? embedder.embed(voice) else {
-            return VoiceIsolationReport(rawSamples: raw, micID: micID, decision: reported)
-        }
+        guard let embedding = try? embedder.embed(voice) else { return base }
         let snr = VoiceMath.snrDecibels(raw)
         var isPureForAdaptation = false
         if decision != nil, segmentation.overlapSeconds <= 0.05, speech >= 2.0, snr >= 10 {
@@ -393,9 +382,11 @@ private struct Judge: Sendable {
             }
             isPureForAdaptation = homogeneity >= 0.55
         }
-        return VoiceIsolationReport(
-            rawSamples: raw, micID: micID, decision: reported, candidateEmbedding: VoiceMath.l2Normalize(embedding),
-            isPureForAdaptation: isPureForAdaptation, isPureForRecovery: snr >= 8)
+        var report = base
+        report.candidateEmbedding = VoiceMath.l2Normalize(embedding)
+        report.isPureForAdaptation = isPureForAdaptation
+        report.isPureForRecovery = snr >= 8
+        return report
     }
 }
 

@@ -17,7 +17,6 @@ public final class VoiceProfile: Sendable {
     static let admitZ: Float = 2.2
     static let admitCosine: Float = 0.48
     static let blendMinimumCosine: Float = 0.45
-    static let ephemeralLifetime: TimeInterval = 72 * 3600
     /// What anything scores before enrollment, or in another embedding width: a pass, so nothing is filtered.
     static let unenrolledScore: (z: Float, cosine: Float) = (10, 1)
 
@@ -27,23 +26,8 @@ public final class VoiceProfile: Sendable {
     }
 
     private struct State {
-        var cohort: [[Float]]
+        var cohort: [[Float]] = []
         var data: VoiceProfileData?
-        /// The cohort statistics of every prototype in `data`, kept as `data` and `cohort` change.
-        var prototypeStats: [[Float]: Stats] = [:]
-
-        init(cohort: [[Float]], data: VoiceProfileData?) {
-            self.cohort = cohort
-            self.data = data
-            refreshStats()
-        }
-
-        mutating func refreshStats() {
-            let prototypes = (data.map { [$0.anchor] + $0.microphones.values.map(\.prototype) } ?? [])
-                + (data?.ephemeralShift.map { [$0.embedding] } ?? [])
-            prototypeStats = Dictionary(prototypes.map { ($0, VoiceProfile.cohortStats($0, cohort: cohort)) },
-                                        uniquingKeysWith: { first, _ in first })
-        }
     }
 
     private let state: Mutex<State>
@@ -55,7 +39,7 @@ public final class VoiceProfile: Sendable {
     /// Replaces the AS-Norm cohort, for example once the model folder has loaded.
     public func updateCohort(_ cohort: [[Float]]) {
         let normalized = cohort.map(VoiceMath.l2Normalize)
-        state.withLock { $0 = State(cohort: normalized, data: $0.data) }
+        state.withLock { $0.cohort = normalized }
     }
 
     public var snapshot: VoiceProfileData? { state.withLock { $0.data } }
@@ -84,12 +68,13 @@ public final class VoiceProfile: Sendable {
         }
         let data = VoiceProfileData(anchor: anchor,
                                     microphones: [micID: .init(embeddings: [anchor], prototype: anchor)])
-        state.withLock { $0 = State(cohort: $0.cohort, data: data) }
+        state.withLock { $0.data = data }
         return data
     }
 
     /// The best AS-Norm score of `embedding` against the anchor, `micID`'s prototype and an active ephemeral shift,
-    /// and that prototype's cosine. The arithmetic runs outside the lock, so a reader never waits on another's.
+    /// and that prototype's cosine. The arithmetic, at most three prototypes' worth, runs outside the lock, so a
+    /// reader never waits on another's.
     public func score(embedding: [Float], micID: String, at now: Date) -> (z: Float, cosine: Float) {
         let test = VoiceMath.l2Normalize(embedding)
         let (prototypes, cohort) = state.withLock { state in
@@ -112,14 +97,14 @@ public final class VoiceProfile: Sendable {
             let testSide = Self.cohortStats(test, cohort: state.cohort)
             let best = Self.best(test, prototypes: Self.prototypes(for: test, micID: micID, at: now, in: state),
                                  cohort: state.cohort, testSide: testSide)
-            let anchorSide = state.prototypeStats[data.anchor] ?? Self.cohortStats(data.anchor, cohort: state.cohort)
-            let anchor = Self.asNorm(test, data.anchor, prototypeSide: anchorSide, testSide: testSide)
+            let anchor = Self.asNorm(test, data.anchor,
+                                     prototypeSide: Self.cohortStats(data.anchor, cohort: state.cohort),
+                                     testSide: testSide)
             guard best.z >= Self.admitZ, best.cosine >= Self.admitCosine, anchor.z >= Self.admitZ else { return false }
             var sub = data.microphones[micID] ?? .init()
             sub.embeddings = Array((sub.embeddings + [test]).suffix(Self.ringCapacity))
             sub.prototype = VoiceMath.l2Normalize(VoiceMath.mean(sub.embeddings))
             state.data?.microphones[micID] = sub
-            state.refreshStats()
             return true
         }
     }
@@ -137,43 +122,32 @@ public final class VoiceProfile: Sendable {
                VoiceMath.dot(test, current.embedding) >= Self.blendMinimumCosine {
                 shift = VoiceMath.l2Normalize(zip(test, current.embedding).map { 0.6 * $0 + 0.4 * $1 })
             }
-            state.data?.ephemeralShift = .init(embedding: shift,
-                                               expiresAt: now.addingTimeInterval(Self.ephemeralLifetime))
-            state.refreshStats()
+            state.data?.ephemeralShift = .init(
+                embedding: shift, expiresAt: now.addingTimeInterval(VoiceProfileData.EphemeralShift.lifetime))
             return true
         }
     }
 
-    public func clearEphemeral() { mutate { $0?.ephemeralShift = nil } }
-    public func forgetAll() { mutate { $0 = nil } }
-    public func replace(with next: VoiceProfileData?) { mutate { $0 = next } }
+    public func clearEphemeral() { state.withLock { $0.data?.ephemeralShift = nil } }
+    public func forgetAll() { replace(with: nil) }
+    public func replace(with next: VoiceProfileData?) { state.withLock { $0.data = next } }
 
-    private func mutate(_ change: (inout VoiceProfileData?) -> Void) {
-        state.withLock { state in
-            change(&state.data)
-            state.refreshStats()
-        }
-    }
-
-    /// The prototypes `test` is scored against, with their cohort statistics; nil before enrollment or in another
-    /// embedding width.
-    private static func prototypes(for test: [Float], micID: String, at now: Date,
-                                   in state: State) -> [(vector: [Float], stats: Stats?)]? {
+    /// The prototypes `test` is scored against; nil before enrollment or in another embedding width.
+    private static func prototypes(for test: [Float], micID: String, at now: Date, in state: State) -> [[Float]]? {
         guard let data = state.data, data.anchor.count == test.count else { return nil }
         var prototypes = [data.anchor]
         if let prototype = data.microphones[micID]?.prototype { prototypes.append(prototype) }
         if let shift = data.ephemeralShift, shift.isActive(at: now) { prototypes.append(shift.embedding) }
-        return prototypes.filter { $0.count == test.count }.map { ($0, state.prototypeStats[$0]) }
+        return prototypes.filter { $0.count == test.count }
     }
 
     /// The highest AS-Norm score over `prototypes`, the test side's cohort statistics computed once.
-    private static func best(_ test: [Float], prototypes: [(vector: [Float], stats: Stats?)]?, cohort: [[Float]],
+    private static func best(_ test: [Float], prototypes: [[Float]]?, cohort: [[Float]],
                              testSide: Stats? = nil) -> (z: Float, cosine: Float) {
         guard let prototypes, !prototypes.isEmpty else { return unenrolledScore }
         let testSide = testSide ?? cohortStats(test, cohort: cohort)
         return prototypes.map {
-            asNorm(test, $0.vector, prototypeSide: $0.stats ?? cohortStats($0.vector, cohort: cohort),
-                   testSide: testSide)
+            asNorm(test, $0, prototypeSide: cohortStats($0, cohort: cohort), testSide: testSide)
         }.max { $0.z < $1.z } ?? unenrolledScore
     }
 
