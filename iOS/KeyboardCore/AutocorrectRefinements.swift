@@ -156,12 +156,15 @@ enum GraphemeRewrites {
     }
 
     /// Every key one rewrite away from `key` (each pair both ways, at each place its chunk occurs), in a fixed order
-    /// (pair, direction, place), without repeats or `key` itself.
-    static func variants(of key: String) -> [String] {
+    /// (pair, direction, place), without repeats or `key` itself, of at most `maxLength` letters, that `accept` takes: the
+    /// first `limit` of them, generated only until they are found.
+    static func variants(of key: String, maxLength: Int = .max, limit: Int = .max,
+                         where accept: (String) -> Bool = { _ in true }) -> [String] {
         let bytes = Array(key.utf8)
         var seen = Set<String>([key])
         var out: [String] = []
-        for (from, to) in directions where from.count <= bytes.count {
+        guard limit > 0 else { return out }
+        for (from, to) in directions where from.count <= bytes.count && bytes.count - from.count + to.count <= maxLength {
             for start in 0 ... bytes.count - from.count {
                 var matches = true
                 for offset in from.indices where bytes[start + offset] != from[offset] {
@@ -170,7 +173,9 @@ enum GraphemeRewrites {
                 }
                 guard matches else { continue }
                 let variant = String(decoding: bytes[..<start] + to + bytes[(start + from.count)...], as: UTF8.self)
-                if seen.insert(variant).inserted { out.append(variant) }
+                guard seen.insert(variant).inserted, accept(variant) else { continue }
+                out.append(variant)
+                if out.count == limit { return out }
             }
         }
         return out
@@ -187,7 +192,7 @@ enum BritishSpellings {
     /// The American keys of `key` read as a British spelling, one rule at one place each: "our" for "or" after two letters
     /// ("colour"), "is"/"ys" for "iz"/"yz" before e, i or a ("realise", "organisation", "analyse"), "ence" for "ense"
     /// ("defence"), a final "tre" or "bre" (and "tres", "bres") for "ter" or "ber" ("centre", "fibre"), "ll" for "l" after a
-    /// vowel before e or i ("cancelled", "travelling"), a final "ogue" for "og" ("catalogue"), a final "mme" for "m"
+    /// vowel before a suffix "ed", "er" or "ing" ("cancelled", "traveller", "travelling"; not a bare "e": "whille" is a typo), a final "ogue" for "og" ("catalogue"), a final "mme" for "m"
     /// ("programme"), "dgement" for "dgment" ("judgement").
     static func americanKeys(of key: String) -> Set<String> {
         let b = Array(key.utf8)
@@ -210,7 +215,7 @@ enum BritishSpellings {
             if i >= 2, b[i - 1] == UInt8(ascii: "t") || b[i - 1] == UInt8(ascii: "b"), (i + 2 == n && at(i, "re")) || (i + 3 == n && at(i, "res")) {
                 emit(i, 2, "er")
             }
-            if i >= 1, vowels.contains(b[i - 1]), at(i, "ll"), i + 2 < n, [UInt8(ascii: "e"), UInt8(ascii: "i")].contains(b[i + 2]) {
+            if i >= 1, vowels.contains(b[i - 1]), at(i, "ll"), at(i + 2, "ed") || at(i + 2, "er") || at(i + 2, "ing") {
                 emit(i, 2, "l")
             }
             if i >= 1, i + 4 == n, at(i, "ogue") { emit(i, 4, "og") }

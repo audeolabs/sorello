@@ -2,9 +2,10 @@ import Foundation
 
 /// Builds the word corrector from the swipe bundle (ARCHITECTURE.md, "Word autocorrect", Bundle): the
 /// lexicon and the chosen word model, mapped from their files, the spelling tables when the manifest names
-/// them (the corrector is motor-only without), the touch model the bundle names (else the standard one), and Sorello's
-/// guards and refinements (`AutocorrectGuards.standard` and `AutocorrectRefinements.standard` unless told otherwise; "Word
-/// autocorrect", False-positive guards and Refinements). The keyboard depends only on `WordCorrecting`; this is the one
+/// them (without them the refinements' built-in spelling channel scores long words outside the lexicon, and with
+/// `AutocorrectRefinements.none` the corrector is motor-only), the touch model the bundle names (else the standard one),
+/// and Sorello's guards and refinements (`AutocorrectGuards.standard` and `AutocorrectRefinements.standard` unless told
+/// otherwise; "Word autocorrect", False-positive guards and Refinements). The keyboard depends only on `WordCorrecting`; this is the one
 /// place that knows the concrete types. Each file is checked as `validation` says: `.trustedBundle` only for the keyboard extension's own
 /// bundle (`SwipeBundle.validation`). Slow: call it off the main thread.
 enum AutocorrectLoader {

@@ -15,11 +15,14 @@ enum CorrectionGuardsTests {
             ("guardsHoldWhileTypingAsAtTheCommit", testGuardsHoldWhileTypingAsAtTheCommit),
             ("reviewDoesNotDependOnWhatIsCached", testReviewDoesNotDependOnWhatIsCached),
             ("decimalsAndAbbreviationsDoNotEndASentence", testDecimalsAndAbbreviationsDoNotEndASentence),
+            ("theReferenceGuardsEndASentenceAtEveryPeriod", testTheReferenceGuardsEndASentenceAtEveryPeriod),
+            ("correctIsTheReviewsCorrectionWithTheGuards", testCorrectIsTheReviewsCorrectionWithTheGuards),
             ("anAcronymIsKeptWithTheCorrectionOffered", testAnAcronymIsKeptWithTheCorrectionOffered),
             ("innerCapitalsAreKept", testInnerCapitalsAreKept),
             ("aCapitalTypedWithinASentenceIsKept", testACapitalTypedWithinASentenceIsKept),
             ("aStretchedWordIsKept", testAStretchedWordIsKept),
             ("profanityIsNeverPutInForAnotherWord", testProfanityIsNeverPutInForAnotherWord),
+            ("profanityIsNeverASpellingMatchOrVowelRival", testProfanityIsNeverASpellingMatchOrVowelRival),
             ("aWordAlreadyInTheFieldIsKept", testAWordAlreadyInTheFieldIsKept),
             ("anApostropheIsPutBackWhateverTheHold", testAnApostropheIsPutBackWhateverTheHold),
             ("theTypingStripHoldsAsTheCommitDoes", testTheTypingStripHoldsAsTheCommitDoes),
@@ -249,6 +252,82 @@ enum CorrectionGuardsTests {
         }
     }
 
+    /// With the reference's guards the word model's sentence ends at every ".", as the reference's does (bit for bit); with
+    /// the keyboard's, not at a decimal point or an abbreviation's period.
+    private static func testTheReferenceGuardsEndASentenceAtEveryPeriod() {
+        let reference = corrector([("ask", 100)], ["ask": 0.1], guards: .reference)
+        let standard = corrector([("ask", 100)], ["ask": 0.1], guards: .standard)
+        TestSupport.expectEqual(reference.contextWords("ask dr. "), [])
+        TestSupport.expectEqual(standard.contextWords("ask dr. "), ["ask", "dr"])
+        TestSupport.expectEqual(reference.contextWords("it costs 3.5 more"), ["more"])
+        TestSupport.expectEqual(standard.contextWords("it costs 3.5 more"), ["it", "costs", "more"])
+        TestSupport.expectEqual(reference.contextWords("so far. we"), ["we"])
+        TestSupport.expectEqual(standard.contextWords("so far. we"), ["we"])
+        TestSupport.expect(!AutocorrectGuards.reference.abbreviationPeriods && AutocorrectGuards.standard.abbreviationPeriods,
+                           "only the keyboard's guards read abbreviations")
+    }
+
+    /// With the guards on and no refinements, `correct` is the review's correction for every word of a random sweep: the
+    /// runner-up gate sees every form in both.
+    private static func testCorrectIsTheReviewsCorrectionWithTheGuards() {
+        var random = SplitMix64(seed: 23)
+        let alphabet = Array("aeiostnr")
+        var entries: [(String, Int)] = []
+        var probs: [String: Double] = [:]
+        for _ in 0 ..< 400 {
+            let word = Core.randomWord(alphabet, 2 ... 6, &random)
+            if probs[word] == nil {
+                entries.append((word, Int.random(in: 0 ... 255, using: &random)))
+                probs[word] = exp(Double.random(in: log(1e-5) ... 0, using: &random))
+            }
+        }
+        let guarded = corrector(entries, probs, guards: .standard)
+        var changed = 0, kept = 0
+        for trial in 0 ..< 3000 {
+            // Typed words in and outside the lexicon, taps up to most of a key away.
+            let word = trial % 2 == 0 ? entries[Int.random(in: 0 ..< entries.count, using: &random)].0
+                : Core.randomWord(alphabet, 2 ... 6, &random)
+            let spread = Double.random(in: 0 ... 20, using: &random)
+            let points = Core.centreTaps(word).map { $0.map { (x: $0.x + Double.random(in: -spread ... spread, using: &random),
+                                                             y: $0.y + Double.random(in: -spread ... spread, using: &random)) } }
+            let params = trial % 3 == 0 ? AutocorrectParams.standard : knownTen
+            guarded.forgetContext()
+            let corrected = guarded.correct(context: "so ", word: word, points: points, keys: keys, params: params)
+            guarded.forgetContext()
+            let reviewed = guarded.review(context: "so ", word: word, points: points, keys: keys, params: params, limit: 3)
+            TestSupport.expect(corrected == reviewed.correction, "\(word): correct \(corrected), review \(reviewed.correction)")
+            if corrected != word { changed += 1 } else { kept += 1 }
+        }
+        TestSupport.expect(changed > 0 && kept > 0, "the sweep corrects some words and keeps others: \(changed) \(kept)")
+        // A runner-up whose channel alone falls short of what the best needs against keeping the word still keeps it:
+        // "stor" typed without points, "store" one letter left out, "stores" two but far likelier, as keeping the word
+        // grows less likely.
+        let closeEntries = [("store", 100), ("stores", 100)], closeProbs = ["store": 0.1, "stores": 1.0]
+        let close = corrector(closeEntries, closeProbs, unknown: 0.01, guards: .standard)
+        let ungated = corrector(closeEntries, closeProbs, unknown: 0.01, guards: .reference)
+        let none: [(x: Double, y: Double)?] = [nil, nil, nil, nil]
+        var gateKept = false
+        for step in 0 ... 80 {
+            let params = Core.params {
+                $0.lmWeight = 1
+                $0.pOmit = 0.05
+                $0.maxEdits = 2
+                $0.maxEditsShort = 2
+                $0.marginOOV = 2
+                $0.logOOV = -4 + 0.05 * Double(step)
+            }
+            close.forgetContext()
+            let corrected = close.correct(context: "", word: "stor", points: none, keys: keys, params: params)
+            close.forgetContext()
+            let reviewed = close.review(context: "", word: "stor", points: none, keys: keys, params: params, limit: 3).correction
+            TestSupport.expect(corrected == reviewed, "logOOV \(params.logOOV): correct \(corrected), review \(reviewed)")
+            ungated.forgetContext()
+            let reference = ungated.review(context: "", word: "stor", points: none, keys: keys, params: params, limit: 3).correction
+            if reviewed == "stor", reference == "store" { gateKept = true }
+        }
+        TestSupport.expect(gateKept, "the runner-up gate kept the word somewhere in the sweep")
+    }
+
     /// The word model's sentence goes on past a decimal point and an abbreviation's period.
     private static func testDecimalsAndAbbreviationsDoNotEndASentence() {
         TestSupport.expectEqual(Autocorrector.sentenceWords("it costs 0.0 more"), ["it", "costs", "more"])
@@ -342,6 +421,33 @@ enum CorrectionGuardsTests {
         TestSupport.expect(!WordAutocorrect.introducesProfanity("shit", typed: "shit"), "the word itself")
     }
 
+    /// Nor is profanity offered for another word as a spelling match or a vowel rival, at the commit or while typing; a
+    /// profane vowel rival is no rival, so the clean correction is made (and pending) as if there were none.
+    private static func testProfanityIsNeverASpellingMatchOrVowelRival() {
+        let corrector = FakeCorrector(["shiet": "sheet"])
+        corrector.spelled = ["shiet": ["shit", "shirt"], "shiat": ["shit", "shirt"]]
+        corrector.rivals = ["shiet": "shit"]
+        corrector.predicted = ["shiet": WordPredictions(correction: "sheet", words: [], isWord: false),
+                               "shiat": WordPredictions(words: [], isWord: false)]
+        let committed = commit(corrector, "a ", "shiet")
+        TestSupport.expectEqual(committed?.correction?.replacement, "sheet")
+        TestSupport.expect(committed?.choices.contains("shit") == false, "offered: \(String(describing: committed?.choices))")
+        TestSupport.expect(committed?.choices.contains("shirt") == true, "\(String(describing: committed?.choices))")
+        let spelled = commit(corrector, "a ", "shiat")
+        TestSupport.expect(spelled?.choices.contains("shit") == false, "offered: \(String(describing: spelled?.choices))")
+        func strip(_ word: String) -> SwipeStrip? {
+            WordAutocorrect.typingStrip(before: "a " + word, record: record(word), reverted: [], setup: setup(corrector))?.strip
+        }
+        TestSupport.expectEqual(strip("shiet")?.live, SwipeStrip.Live(quoted: 0, marked: 1))
+        TestSupport.expect(strip("shiet")?.candidates.contains("shit") == false, "\(String(describing: strip("shiet")))")
+        TestSupport.expect(strip("shiat")?.candidates.contains("shit") == false, "\(String(describing: strip("shiat")))")
+        TestSupport.expect(strip("shiat")?.candidates.contains("shirt") == true, "\(String(describing: strip("shiat")))")
+        // A clean vowel rival still keeps the word, both offered.
+        corrector.rivals = ["shiet": "shoet"]
+        TestSupport.expectEqual(commit(corrector, "a ", "shiet")?.correction, nil)
+        TestSupport.expectEqual(strip("shiet")?.live, SwipeStrip.Live(quoted: nil, marked: nil))
+    }
+
     /// A word of four letters or more already in the field, as a word of its own and whatever its case, stays: a name or
     /// term used in this message. A short typo is typed the same way again, and corrected again.
     private static func testAWordAlreadyInTheFieldIsKept() {
@@ -384,7 +490,7 @@ enum CorrectionGuardsTests {
     /// profanity.
     private static func testAMergeNeedsBothWordsTypedAsLetters() {
         let corrector = FakeCorrector([:])
-        corrector.merges = ["deli ate": "delicate", "fu king": "fucking"]
+        corrector.merges = ["deli ate": "delicate", "fu king": "fucking", "di ck": "dick", "as s": "ass"]
         func merged(_ before: String, _ previous: String, _ word: String) -> String? {
             WordAutocorrect.review(before: before + previous + " " + word, record: record(word, after: previous), reverted: [],
                                    merges: true, setup: setup(corrector))?.correction?.replacement
@@ -393,5 +499,8 @@ enum CorrectionGuardsTests {
         TestSupport.expectEqual(merged("x ", "Deli", "ate"), nil)
         TestSupport.expectEqual(merged("", "Deli", "ate"), "Delicate")
         TestSupport.expectEqual(merged("x ", "fu", "king"), nil)
+        // Judged against the words as typed, never their letters run together, which are the profanity itself.
+        TestSupport.expectEqual(merged("x ", "di", "ck"), nil)
+        TestSupport.expectEqual(merged("x ", "as", "s"), nil)
     }
 }

@@ -316,9 +316,11 @@ enum WordAutocorrect {
                                                                   autocapitalization: autocapitalization,
                                                                   isWord: setup.corrector.isWord),
                                                 typed: lowered, modelled)
-        // A vowel rival about as likely as the corrector's choice: the word stays as typed, and both are offered.
+        // A vowel rival about as likely as the corrector's choice: the word stays as typed, and both are offered. A profane
+        // rival for another word is none: neither offered nor keeping the word.
         let rival = changes && !profane && !held && split == nil
-            ? setup.corrector.vowelRival(context: context, word: lowered, correction: modelled, keys: setup.keys) : nil
+            ? setup.corrector.vowelRival(context: context, word: lowered, correction: modelled, keys: setup.keys)
+                .flatMap { introducesProfanity($0, typed: lowered) ? nil : $0 } : nil
         // An apostrophe twin too little likelier than the word: the word stays as typed, and the twin is offered.
         let twin = changes && !profane && !held && rival == nil && split == nil
             && setup.corrector.keepsWordOverTwin(context: context, word: lowered, correction: modelled)
@@ -356,7 +358,7 @@ enum WordAutocorrect {
             choices.append(choice)
         }
         let protected = correction != nil ? 2 : 1 + offeredFirst.count
-        let spelled = reviewed.spellingMatches
+        let spelled = reviewed.spellingMatches.filter { !introducesProfanity($0, typed: lowered) }
         choices = adding(spelling: spelled.map { cased($0, like: word) + tail }, to: choices, protected: protected)
         // The accented and apostrophe forms, beside the word as typed: choices, never a correction.
         for form in offered(lowered, typed: word, tail: tail) {
@@ -458,7 +460,7 @@ enum WordAutocorrect {
                                                  wordPoints: record.entries.map { $0.point.map { (x: $0.x, y: $0.y) } },
                                                  correction: corrected,
                                                  keys: setup.keys, params: setup.params),
-              !introducesProfanity(merged, typed: head + lowered) else { return nil }
+              !introducesProfanity(merged, typed: head + " " + lowered) else { return nil }
         let replacement = cased(merged, like: previous + word)
         guard replacement != typed else { return nil }
         let correction = Correction(word: head + " " + lowered, typed: typed, replacement: replacement, record: record,
@@ -523,7 +525,9 @@ enum WordAutocorrect {
         // A vowel rival as likely as the correction: no correction pending; the word as typed, the correction and the rival.
         var held: [String] = []
         if !kept, !contraction {
+            // As `review`: a fixed correction, or a profane word soft key edges made of one that is not.
             let certain = fixedCorrection(lowered, context: context)
+                ?? softKeyRestoration(entries[found.word], typed: lowered, setup: setup)
             let fixed = certain ?? allowedSplit(predicted.split, typed: word)
             if let corrected = fixed ?? predicted.correction, corrected.lowercased() != lowered, cased(corrected, like: word) != word {
                 // As `review`: no profanity for another word, and a word with a hold kept with the correction offered.
@@ -535,7 +539,8 @@ enum WordAutocorrect {
                                                 typed: lowered, corrected) {
                     held = [shown(corrected)]
                 } else if fixed == nil, let rival = setup.corrector.vowelRival(context: context, word: lowered, correction: corrected,
-                                                                                keys: setup.keys) {
+                                                                                keys: setup.keys),
+                          !introducesProfanity(rival, typed: lowered) {
                     held = [shown(corrected), shown(rival)]
                 } else if fixed == nil, setup.corrector.keepsWordOverTwin(context: context, word: lowered, correction: corrected) {
                     held = [shown(corrected)]
@@ -552,6 +557,7 @@ enum WordAutocorrect {
         var spelled: [String] = []
         if !predicted.isWord, !kept, !contraction, !predicted.words.contains(where: { $0.hasPrefix(prefix) }) {
             spelled = setup.corrector.spellingMatches(context: context, word: lowered, params: setup.params, limit: SwipeStrip.limit)
+                .filter { !introducesProfanity($0, typed: lowered) }
                 .map { (capitals ? $0.uppercased() : cased($0, like: word)) + tail }
         }
         var candidates: [String] = []

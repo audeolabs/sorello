@@ -4785,13 +4785,17 @@ and no hold stops an apostrophe being put back ("DONT" → "DON'T").
 - **Profanity** (`WordAutocorrect.profanity`): a commit never puts a profane
   word in for a word that is not one ("i was ducking" stays), as a
   correction, a split, a merge or a retroactive repair, and the strip never
-  offers one for it. A profane word typed is corrected as any other ("fuckin"
+  offers one for it (a suggestion, a spelling match or a vowel rival; a
+  profane vowel rival is no rival, so it does not keep the word either). A
+  merge is judged against the words as typed ("di ck" never merges). A
+  profane word typed is corrected as any other ("fuckin"
   → "fucking"). A profane word that soft key edges made
   (`WordAutocorrect.softKeyRestoration`): when a tap of it was re-decided
   (its point's nearest letter key is not the letter typed) and the nearest
   keys' letters spell a lexicon word that is not profane ("duck" aimed, the
   u's edge typed "i"), the commit puts that word in, cased as typed, as a
-  fixed correction (revertible; no hold, merge or repair applies to it).
+  fixed correction (revertible; no hold, merge or repair applies to it), and
+  the strip while typing shows it pending as any fixed correction.
 - **Merges** need both words free of a hold other than "primed", and never
   merge into profanity.
 
@@ -5120,12 +5124,13 @@ merged 8 more spaces inside words and no pair, 100 is kept for room.
 All give log P(word | the sentence's previous words) over the lexicon's forms
 plus "<unk>" and "</s>", and cache by sentence context. The sentence's words
 (`Autocorrector.sentenceWords`) are the word tokens of the normalized context
-after its last "." that ends a sentence. Unlike the reference's, a "." between
+after its last "." that ends a sentence. Unlike the reference's, with
+`AutocorrectGuards.standard` (`abbreviationPeriods`) a "." between
 two digits ("3.5", "v2.0") or right after an abbreviation
 (`Autocorrector.abbreviations`: "dr.", "mr.", "mrs.", "ms.", "st.", "vs.",
 "etc.", "e.g.", "i.e.", "jr.", "sr.", "prof.") does not end one, so the word
-after "Dr." is no sentence's first word. The generated fixtures hold no such
-context.
+after "Dr." is no sentence's first word. `AutocorrectGuards.reference` ends
+one at every ".", as the reference does, bit for bit.
 
 - `unigram` (W0): the lexicon's AOSP frequencies; no file.
 - `ngram` (W1): an interpolated Kneser-Ney word trigram, pruned to a size
@@ -5238,14 +5243,19 @@ this section ("Spelling channel" included) is unchanged by them.
   spelling of one sound for another away (`GraphemeRewrites`, both ways: ph
   and f, ck and k or c, gh and f or nothing, tion and sion, ance and ence,
   able and ible, ough and uff, ow or o, wh and w, ...; the first
-  `graphemeVariants`, 8, found), scored keeping's channel plus log
+  `graphemeVariants`, 8, found, generated only until then and none longer
+  than the lexicon's longest key), scored keeping's channel plus log
   `graphemeCost` (0.05) and the word model: beyond the edit limit an extra
-  candidate, within it the higher of the two scores.
+  candidate, within it the higher of the two scores (an extra candidate too
+  when the taps did not reach it, a letter typed without a point). A split's
+  single-word rival ("Missed spaces") counts them by the taps alone: a
+  rewrite reached only by the rewrite is no rival.
 - **British spellings** (`BritishSpellings`). A word outside the lexicon
   that one British spelling rule turns into a lexicon key with a common form
   (AOSP frequency at least 64, `BritishSpellings.commonFrequency`; "our" for
   "or", "ise" for "ize", "ence" for "ense", a final "tre" or "bre" for "ter"
-  or "ber", "ll" for "l" before e or i, "ogue", "mme", "dgement") is kept as
+  or "ber", "ll" for "l" before a suffix "ed", "er" or "ing", "ogue", "mme",
+  "dgement"; "whille" is a typo, not a British "while") is kept as
   typed: "colour", "realise", "centre" stay, with the American spelling
   offered (and not "cooler" put in for "colour"). The rules, not a word
   list.

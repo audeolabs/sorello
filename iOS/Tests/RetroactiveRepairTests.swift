@@ -11,6 +11,8 @@ enum RetroactiveRepairTests {
             ("aKeptWordsRivalsAreItsTwinThenTheLikeliest", testAKeptWordsRivalsAreItsTwinThenTheLikeliest),
             ("theNextWordDecidesARivalByTheMargins", testTheNextWordDecidesARivalByTheMargins),
             ("aRivalThatCannotWinCostsNoModelCall", testARivalThatCannotWinCostsNoModelCall),
+            ("theLikeliestRivalOverItsOwnMarginWins", testTheLikeliestRivalOverItsOwnMarginWins),
+            ("rivalsAreOnlyFormsACommitMayPutIn", testRivalsAreOnlyFormsACommitMayPutIn),
             ("aKeptWordCarriesItsRivalsToTheNextCommit", testAKeptWordCarriesItsRivalsToTheNextCommit),
             ("aRepairFollowsTheCommitsRules", testARepairFollowsTheCommitsRules),
             ("theEditorRepairsTheWordBeforeAndRevertsIt", testTheEditorRepairsTheWordBeforeAndRevertsIt),
@@ -131,6 +133,46 @@ enum RetroactiveRepairTests {
         TestSupport.expectEqual(model.contexts, [["so", "were"]])
         _ = corrector.retroactive(context: "so ", word: "were", rivals: [twin("we're", 10)], next: "going", params: .standard)
         TestSupport.expectEqual(model.contexts.suffix(2), [["so", "were"], ["so", "we're"]])
+    }
+
+    /// Each rival is held to its own margin (6 for the twin, 15 for another form), and of those over it the likeliest wins,
+    /// not the one furthest over its margin: "where" at 20 to 1 beats "we're" at 10 to 1.
+    private static func testTheLikeliestRivalOverItsOwnMarginWins() {
+        let corrector = wereGoing()
+        let w = AutocorrectParams.standard.lmWeight
+        // "going" is 30 times likelier after "we're" than after "were", and as likely after "where".
+        func repair(_ rivals: [RetroactiveCandidate]) -> String? {
+            corrector.retroactive(context: "", word: "were", rivals: rivals, next: "going", params: .standard)?.form
+        }
+        TestSupport.expectEqual(repair([twin("we're", 10 / pow(30, w)), other("where", 20)]), "where")
+        TestSupport.expectEqual(repair([other("where", 20), twin("we're", 10 / pow(30, w))]), "where")
+        TestSupport.expectEqual(repair([twin("we're", 30 / pow(30, w)), other("where", 20)]), "we're")
+        // A likelier rival under its own margin does not win over one over its own.
+        TestSupport.expectEqual(repair([twin("we're", 7 / pow(30, w)), other("where", 14)]), "we're")
+    }
+
+    /// A rival is a form a commit may put in (`AutocorrectRefinements.targetFloor`): a rarer form is neither repaired to
+    /// nor takes the place of one that may be.
+    private static func testRivalsAreOnlyFormsACommitMayPutIn() {
+        let entries = [("were", 200), ("wete", 150), ("wefe", 20), ("wede", 20), ("weee", 20)]
+        let probs = ["were": 0.1, "wete": 0.02, "wefe": 0.3, "wede": 0.3, "weee": 0.3]
+        // The r tapped between its neighbours: each one's form is about as likely as the word.
+        let r = AutocorrectCoreTests.centre("r"), t = AutocorrectCoreTests.centre("t")
+        var points = taps("were")
+        points[2] = (x: (r.x + t.x) / 2, y: r.y + 4)
+        func rivals(_ refinements: AutocorrectRefinements) -> [String] {
+            let corrector = Autocorrector(lexicon: AutocorrectCoreTests.lexicon(entries),
+                                          model: AutocorrectCoreTests.FakeModel(probs), touch: AutocorrectCoreTests.touch,
+                                          refinements: refinements)
+            return corrector.retroactiveRivals(context: "", word: "were", points: points, keys: keys, params: .standard)
+                .map(\.form)
+        }
+        let rare: Set<String> = ["wefe", "wede", "weee"]
+        let all = rivals(.none)
+        TestSupport.expect(all.contains { rare.contains($0) }, "rare forms are rivals without a floor: \(all)")
+        let floored = rivals(AutocorrectRefinementsTests.only { $0.targetFloor = 100 })
+        TestSupport.expect(!floored.contains { rare.contains($0) }, "only forms a commit may put in: \(floored)")
+        TestSupport.expect(floored.contains("wete"), "a form over the floor stays a rival: \(floored)")
     }
 
     // MARK: The commit's rules
@@ -542,6 +584,15 @@ enum RetroactiveRepairTests {
         TestSupport.expectEqual(review("dick", aimed: "dixk")?.correction, nil)
         TestSupport.expectEqual(review("dick", aimed: "duck", reverted: ["dick"]), nil)
         TestSupport.expectEqual(review("dick", aimed: "duck", never: ["dick"]), nil)
+        // The strip while typing shows it pending, as the space will make it.
+        var typing = WordTapRecord()
+        typing.startOwned(after: " ")
+        for (letter, target) in zip("dick", "duck") {
+            typing.edited(deleted: 0, inserted: String(letter), point: centre(target))
+        }
+        let strip = WordAutocorrect.typingStrip(before: "the dick", record: typing, reverted: [], setup: setup(corrector, keys: keys))
+        TestSupport.expectEqual(strip?.strip.candidates.prefix(2), ["dick", "duck"])
+        TestSupport.expectEqual(strip?.strip.live, SwipeStrip.Live(quoted: 0, marked: 1))
         TestSupport.expectEqual(WordAutocorrect.softKeyRestoration(
             [WordTapRecord.Entry(character: "d", point: centre("d")), WordTapRecord.Entry(character: "o", point: centre("o")),
              WordTapRecord.Entry(character: "c", point: centre("c")), WordTapRecord.Entry(character: "k", point: centre("k"))][...],

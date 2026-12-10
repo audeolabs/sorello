@@ -30,6 +30,10 @@ struct AutocorrectGuards: Equatable, Sendable {
     /// The extra odds a correction of a word outside the lexicon needs when the sentence's previous word is outside it
     /// too (not a chat word): a run of foreign words, names or terms. 1 turns it off.
     var oovRunMargin: Double
+    /// A "." between two digits ("3.5") or after an abbreviation ("dr.", "e.g.") ends no sentence for the word model
+    /// (`Autocorrector.sentenceWords`), so the word after it is read in its sentence. Off, every "." ends one, as in the
+    /// reference.
+    var abbreviationPeriods = false
 
     /// Off: the reference's choice.
     static let reference = AutocorrectGuards(monotoneKeep: false, crispReach: 0, crispMargin: 1, rivalMargin: 1,
@@ -38,7 +42,8 @@ struct AutocorrectGuards: Equatable, Sendable {
     /// The keyboard's, chosen on the development half of the autocorrect benchmarks (ARCHITECTURE.md, "Word autocorrect",
     /// False-positive guards).
     static let standard = AutocorrectGuards(monotoneKeep: true, crispReach: 0.25, crispMargin: 3, rivalMargin: 4,
-                                            unknownRivalMargin: 6, rivalModelLead: 300, oovRunMargin: 3)
+                                            unknownRivalMargin: 6, rivalModelLead: 300, oovRunMargin: 3,
+                                            abbreviationPeriods: true)
 }
 
 /// Why a commit leaves a word as typed that the corrector would change, offering the change instead
@@ -128,8 +133,9 @@ enum CorrectionHold: Equatable {
 }
 
 extension WordAutocorrect {
-    /// Profanity that a commit never puts in for another word ("ducking" stays "ducking"): offered, as any word may be,
-    /// and kept when typed (ARCHITECTURE.md, "Word autocorrect", Intent guards).
+    /// Profanity that a commit never puts in for a word that is not one ("ducking" stays "ducking"), as a correction, a
+    /// split, a merge or a retroactive repair, and that the strip never offers for it (a suggestion, a spelling match or a
+    /// vowel rival); kept, and corrected as any word, when typed (ARCHITECTURE.md, "Word autocorrect", Intent guards).
     static let profanity: Set<String> = [
         "fuck", "fucks", "fucked", "fucker", "fuckers", "fucking", "fuckin", "motherfucker", "shit", "shits", "shitty",
         "shitting", "bullshit", "bitch", "bitches", "bitchy", "cunt", "cunts", "dick", "dicks", "dickhead", "cock", "cocks",

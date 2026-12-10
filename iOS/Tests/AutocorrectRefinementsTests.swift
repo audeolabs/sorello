@@ -23,9 +23,11 @@ enum AutocorrectRefinementsTests {
             ("twoNeighbourSlipsOfAShortWordAreRecovered", testTwoNeighbourSlipsOfAShortWordAreRecovered),
             ("graphemeRewritesReachBeyondTheEditLimit", testGraphemeRewritesReachBeyondTheEditLimit),
             ("graphemeVariantsAreOneRewriteAway", testGraphemeVariantsAreOneRewriteAway),
+            ("graphemeRewritesReachAWordTypedWithoutPoints", testGraphemeRewritesReachAWordTypedWithoutPoints),
             ("britishSpellingsAreKept", testBritishSpellingsAreKept),
             ("americanKeysFollowTheRules", testAmericanKeysFollowTheRules),
             ("missedSpaceBeatsASpellingOnlySingleWord", testMissedSpaceBeatsASpellingOnlySingleWord),
+            ("aGraphemeRewriteIsNoSplitsRival", testAGraphemeRewriteIsNoSplitsRival),
             ("correctReviewAndPredictionsAgree", testCorrectReviewAndPredictionsAgree),
         ]
     }
@@ -356,6 +358,29 @@ enum AutocorrectRefinementsTests {
         TestSupport.expect(GraphemeRewrites.variants(of: "night").contains("nit"), "a silent gh")
         TestSupport.expect(GraphemeRewrites.variants(of: "station").contains("stasion"), "tion and sion")
         TestSupport.expect(!GraphemeRewrites.variants(of: "nit").contains("night"), "a silent gh is never put in")
+        // Bounded: the first `limit` that `accept` takes, generated only until then, none longer than `maxLength`.
+        var asked: [String] = []
+        let first = GraphemeRewrites.variants(of: "fone", limit: 1) { asked.append($0); return true }
+        TestSupport.expectEqual(first, Array(variants.prefix(1)))
+        TestSupport.expectEqual(asked, first)
+        TestSupport.expectEqual(GraphemeRewrites.variants(of: "fone", limit: 2) { $0 != variants[0] }, Array(variants.dropFirst().prefix(2)))
+        TestSupport.expect(GraphemeRewrites.variants(of: "fone", maxLength: 4).allSatisfy { $0.utf8.count <= 4 }, "too long")
+        TestSupport.expect(!GraphemeRewrites.variants(of: "fone", maxLength: 4).contains("phone"), "longer than the lexicon's keys")
+        TestSupport.expectEqual(GraphemeRewrites.variants(of: "fone", limit: 0), [])
+    }
+
+    /// A rewrite within the edit limit that the taps cannot reach (letters typed without a point, which read only as
+    /// themselves) is still a candidate, as one beyond the limit is.
+    private static func testGraphemeRewritesReachAWordTypedWithoutPoints() {
+        let rewrites = only {
+            $0.graphemeLength = 4
+            $0.graphemeCost = 0.05
+        }
+        let entries = [("phone", 150)]
+        let probs = ["phone": 0.01]
+        let none: [(x: Double, y: Double)?] = [nil, nil, nil, nil]
+        TestSupport.expectEqual(review(corrector(entries, probs, rewrites), "fone", points: none).correction, "phone")
+        TestSupport.expectEqual(review(corrector(entries, probs, .none), "fone", points: none).correction, "fone")
     }
 
     // MARK: British spellings
@@ -394,6 +419,14 @@ enum AutocorrectRefinementsTests {
         TestSupport.expect(!BritishSpellings.americanKeys(of: "tall").contains("tal"), "tall")
         TestSupport.expect(!BritishSpellings.americanKeys(of: "addres").contains("adders"), "a final re only after t or b")
         TestSupport.expect(BritishSpellings.americanKeys(of: "xyz").isEmpty, "nothing to rewrite")
+        // "ll" only before a suffix: a doubled l before a bare e is a typo ("whille", "smille"), not British.
+        TestSupport.expect(BritishSpellings.americanKeys(of: "traveller").contains("traveler"), "traveller")
+        TestSupport.expect(BritishSpellings.americanKeys(of: "modelling").contains("modeling"), "modelling")
+        TestSupport.expect(!BritishSpellings.americanKeys(of: "whille").contains("while"), "whille")
+        TestSupport.expect(!BritishSpellings.americanKeys(of: "smille").contains("smile"), "smille")
+        var guarded = spelling()
+        guarded.keepsBritishSpellings = true
+        TestSupport.expectEqual(review(corrector([("while", 220)], ["while": 0.05], guarded), "whille").correction, "while")
     }
 
     // MARK: Splits and consistency
@@ -405,6 +438,29 @@ enum AutocorrectRefinementsTests {
         let probs = ["than": 0.05, "i": 0.05]
         let reviewed = review(corrector(entries, probs, spelling()), "thani")
         TestSupport.expectEqual(reviewed.split, "than i")
+    }
+
+    /// A split weighs the single word by what the taps say of it: a grapheme rewrite, beyond the edit limit or raising a
+    /// candidate within it, is no evidence against a missed space, for a word too short for the spelling channel too. The
+    /// split is the same with rewrites on as off, however likely the rewritten word.
+    private static func testAGraphemeRewriteIsNoSplitsRival() {
+        let rewrites = only {
+            $0.graphemeLength = 4
+            $0.graphemeCost = 0.05
+        }
+        var splits = 0
+        for (typed, single) in [("isok", "isock"), ("isox", "isocks")] {
+            let parts = typed == "isok" ? "ok" : "ox"
+            for step in 0 ... 20 {
+                let entries = [(single, 150), ("is", 220), (parts, 200)]
+                let probs = [single: exp(-0.5 * Double(step)), "is": 0.05, parts: 0.05]
+                let on = review(corrector(entries, probs, rewrites), typed).split
+                let off = review(corrector(entries, probs, .none), typed).split
+                TestSupport.expect(on == off, "\(typed), P(\(single)) = \(probs[single]!): \(String(describing: on)) against \(String(describing: off))")
+                if off != nil { splits += 1 }
+            }
+        }
+        TestSupport.expect(splits > 0, "the sweep splits")
     }
 
     private static func testCorrectReviewAndPredictionsAgree() {

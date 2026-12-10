@@ -1,7 +1,8 @@
 import Foundation
 
-/// The key a soft tap types, as the keyboard decides it (ARCHITECTURE.md, "Soft key edges"): `TapDecoder` under its
-/// `Predictive` rule, with the tap prior read on the editor's context and, where autocorrect's word model is loaded, mixed
+/// The key a soft tap types, as the keyboard decides it (ARCHITECTURE.md, "Soft key edges"): `TapDecoder` under the
+/// bundle's rule (the opt-in `Predictive` rule only for a decoder made with one, which the keyboard's is not), with the
+/// tap prior read on the editor's context and, where autocorrect's word model is loaded, mixed
 /// with the next letters of the lexicon forms that continue the word being typed (Word-aware prior). Pure but for the
 /// prior's cache; main thread only. `KeyboardInput.softTapKey` calls it.
 enum SoftTap {

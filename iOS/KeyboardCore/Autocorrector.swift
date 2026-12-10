@@ -139,11 +139,13 @@ final class Autocorrector: WordCorrecting {
         let lowest = lowestThreshold(typed, word: word, own: own, constants: constants)
         guard lowest != .infinity else { return word }
         guard let search = search(typed, points: points, keys: keys, params: p, known: known, constants: constants) else { return word }
-        let words = Self.sentenceWords(context)
+        let words = contextWords(context)
         let keep = keepScore(typed, word: word, known: known, search: search, words: words, params: p, constants: constants)
 
-        // A model log probability is at most 0, so a channel below keep + the lowest threshold cannot win.
-        guard scoreForms(search, words: words, params: p, bar: p.lmWeight >= 0 ? keep + lowest : nil) else { return word }
+        // A model log probability is at most 0, so a channel below keep + the lowest threshold cannot win; but with the
+        // runner-up gate on, it may still be the rival that keeps the word, so every form is scored, as `review` does.
+        let gated = guards.rivalMargin > 1 || guards.unknownRivalMargin > 1
+        guard scoreForms(search, words: words, params: p, bar: p.lmWeight >= 0 && !gated ? keep + lowest : nil) else { return word }
         return choice(keep: keep, own: own, typed: typed, known: known, constants: constants, search: search, words: words) ?? word
     }
 
@@ -188,7 +190,7 @@ final class Autocorrector: WordCorrecting {
         let candidates = candidateKeys(within: edits, of: typed.codes)
         let search = buildSearch(typed, candidates: candidates, points: points, layout: layout, edits: edits, known: known,
                                  constants: constants)
-        let words = Self.sentenceWords(context)
+        let words = contextWords(context)
         // One numeric path whatever is cached: the context's read-out (as `predictions` reads it), so a commit right after
         // a keystroke and one without it score every form the same, bit for bit.
         readOut(words)
@@ -347,7 +349,7 @@ final class Autocorrector: WordCorrecting {
         func isCandidate(_ node: Int) -> Bool { search.candidates.matches.contains { $0.node == node } }
         // The keys found beyond the candidates, and those of them added with their channel and floor.
         var taken: [Int] = []
-        var extras: [(node: Int, channel: Double, floor: Double)] = []
+        var extras: [(node: Int, channel: Double, floor: Double, motor: Double)] = []
         if refinements.shortSlipLength > 0, n == refinements.shortSlipLength, limit(n, p) < 2 {
             var found: [(node: Int, codes: [Int])] = []
             var codes = typed.codes
@@ -376,7 +378,7 @@ final class Autocorrector: WordCorrecting {
                 let floor = Constants.log0(refinements.shortSlipMargin)
                 for item in found {
                     let score = item.codes.withUnsafeBufferPointer { spareChannel.score($0) }
-                    if score.isFinite { extras.append((item.node, score, floor)) }
+                    if score.isFinite { extras.append((item.node, score, floor, score)) }
                 }
             }
         }
@@ -386,23 +388,36 @@ final class Autocorrector: WordCorrecting {
            refinements.graphemeCost.isFinite {
             let rewritten = keepChannel(typed, search: search, constants: constants) + log(refinements.graphemeCost)
             if rewritten.isFinite {
-                var found = 0
-                for variant in GraphemeRewrites.variants(of: typed.key) where found < refinements.graphemeVariants {
-                    guard let node = formNode(variant) else { continue }
-                    found += 1
+                // The first `graphemeVariants` rewrites that are lexicon keys, generated only until they are found.
+                var nodes: [Int] = []
+                _ = GraphemeRewrites.variants(of: typed.key, maxLength: lexicon.longestKey, limit: refinements.graphemeVariants) {
+                    guard let node = formNode($0) else { return false }
+                    nodes.append(node)
+                    return true
+                }
+                for node in nodes {
                     if isCandidate(node) {
                         raised.append((node, rewritten))
                     } else if !taken.contains(node) {
                         taken.append(node)
-                        extras.append((node, rewritten, -.infinity))
+                        extras.append((node, rewritten, -.infinity, -.infinity))
                     }
                 }
             }
         }
         for item in raised {
-            for index in scored.ids.indices where scored.nodes[index] == item.node && item.channel > scored.channels[index] {
+            var present = false
+            for index in scored.ids.indices where scored.nodes[index] == item.node {
+                present = true
+                guard item.channel > scored.channels[index] else { continue }
                 scored.scores[index] += item.channel - scored.channels[index]
                 scored.channels[index] = item.channel
+            }
+            // A candidate the taps did not reach (its channel −∞: a letter typed without a point) is not scored: the rewrite
+            // adds it as it adds a key beyond the edit limit.
+            if !present, !taken.contains(item.node) {
+                taken.append(item.node)
+                extras.append((item.node, item.channel, -.infinity, -.infinity))
             }
         }
         guard !extras.isEmpty else { return !scored.isEmpty }
@@ -423,7 +438,7 @@ final class Autocorrector: WordCorrecting {
                 for index in ids.indices {
                     let extra = extras[items[index]]
                     scored.append(ids[index], extra.channel + p.lmWeight * logProbs[index], node: extra.node, channel: extra.channel,
-                                  floor: extra.floor)
+                                  floor: extra.floor, motor: extra.motor)
                 }
             }
         }
@@ -521,7 +536,7 @@ final class Autocorrector: WordCorrecting {
     func predictions(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
                      params p: AutocorrectParams, limit: Int) -> WordPredictions {
         guard limit > 0, let typed = Typed(word), !typed.codes.isEmpty else { return WordPredictions(words: [], isWord: false) }
-        let words = Self.sentenceWords(context)
+        let words = contextWords(context)
         readOut(words)
         let own = lexicon.formID(of: word)
         let known = own != nil
@@ -574,7 +589,7 @@ final class Autocorrector: WordCorrecting {
                 let key = WordCacheKey(context: context, word: word, points: points, keys: keys, params: p)
                 lastRivals = (key, hasScored ? retroactiveRivals(keep: keep, own: own, typedKey: typed.key) : [])
                 lastWordAnalysis = CachedWordAnalysis(
-                    key: WordCacheKey(context: context, word: word, points: points, keys: keys, params: p),
+                    key: key,
                     words: words, known: known, correction: correction ?? word,
                     suggestions: suggestions, suggestionLimit: limit,
                     spellingCandidates: spellingCandidates, spellingMatches: nil, spellingLimit: 0, split: split
@@ -619,7 +634,7 @@ final class Autocorrector: WordCorrecting {
     /// for its source, "cant" as "can't"; the last word is compared by its letters). Best first, ties as `ranks`.
     func nextWords(context: String, limit: Int) -> [String] {
         guard limit > 0 else { return [] }
-        let words = Self.sentenceWords(context)
+        let words = contextWords(context)
         readOut(words)
         let floor = log(words.isEmpty ? Self.sentenceStartFloor : Self.nextWordFloor)
         var likely: [(id: Int, logOdds: Double)] = []
@@ -958,36 +973,34 @@ final class Autocorrector: WordCorrecting {
         return best
     }
 
-    /// The best single-word score a split must beat (`bestSplit`): the scored forms' (`scored`) best but the word's own;
-    /// when the built-in spelling channel scored them, by the motor channel alone (a run-together "thani" is not a misspelt
-    /// "than"; the refinements' extra candidates as scored). −∞ for none.
+    /// The best single-word score a split must beat (`bestSplit`): the scored forms' (`scored`) best but the word's own, by
+    /// what the taps say of it (a run-together "thani" is not a misspelt "than"): with the refinements, the built-in spelling
+    /// channel's candidates by the motor channel, a candidate a grapheme rewrite raised by its channel before, and a grapheme
+    /// rewrite's extra candidate not at all, whatever the word's length; two-slip candidates as scored. −∞ for none.
     private func splitRival(search: Search, typed: Typed, own: Int?, constants: Constants) -> Double {
         let ids = scored.ids, scores = scored.scores
-        guard refined, search.builtIn, !search.candidates.isEmpty else {
+        guard refined else {
             var top = -Double.infinity
             for index in scores.indices where ids[index] != own && scores[index] > top { top = scores[index] }
             return top
         }
         // The candidates' motor channel, in the spare channel (`typoChoices` prepares its own after this).
-        spareChannel.prepare(typed: typed.codes, edits: search.edits, longest: search.candidates.longest, table: search.table,
-                             inserted: search.inserted, spelled: nil, constants: constants)
         var motor: [Int: Double] = [:]
-        motor.reserveCapacity(search.candidates.matches.count)
-        search.candidates.codes.withUnsafeBufferPointer { codes in
-            for match in search.candidates.matches {
-                motor[match.node] = spareChannel.score(UnsafeBufferPointer(rebasing: codes[match.start ..< match.start + match.count]))
+        if search.builtIn, !search.candidates.isEmpty {
+            spareChannel.prepare(typed: typed.codes, edits: search.edits, longest: search.candidates.longest, table: search.table,
+                                 inserted: search.inserted, spelled: nil, constants: constants)
+            motor.reserveCapacity(search.candidates.matches.count)
+            search.candidates.codes.withUnsafeBufferPointer { codes in
+                for match in search.candidates.matches {
+                    motor[match.node] = spareChannel.score(UnsafeBufferPointer(rebasing: codes[match.start ..< match.start + match.count]))
+                }
             }
         }
         var top = -Double.infinity
         for index in ids.indices where ids[index] != own {
-            let value: Double
-            if let channel = motor[scored.nodes[index]] {
-                value = channel + (scores[index] - scored.channels[index])
-            } else if scored.floors[index].isFinite {
-                value = scores[index]
-            } else {
-                continue
-            }
+            let channel = motor[scored.nodes[index]] ?? scored.motors[index]
+            guard channel.isFinite else { continue }
+            let value = channel == scored.channels[index] ? scores[index] : channel + (scores[index] - scored.channels[index])
             if value > top { top = value }
         }
         return top
@@ -1111,7 +1124,7 @@ final class Autocorrector: WordCorrecting {
             }
         }
         guard !candidates.isEmpty else { return nil }
-        let words = Self.sentenceWords(context)
+        let words = contextWords(context)
         // Each candidate's first word, in one model call.
         let firstIDs = Array(Set(candidates.map { $0.ids[0] })).sorted()
         let firstLogProbs = model.logProbs(context: words, words: firstIDs.map(lexicon.form(at:)))
@@ -1211,21 +1224,21 @@ final class Autocorrector: WordCorrecting {
     static let retroactiveLimit = 3
     /// The odds over keeping the word, the next word's evidence included, that a retroactive repair needs: 15 for another
     /// word, and for the word's apostrophe twin (its letters and taps are the word's own) 6, what a commit asks of a twin
-    /// (`twinRatio`). Chosen on the benchmark's dev split, where every word meant as typed scored under 1 to 2.5 and the
+    /// (`twinRatio`). Chosen on the benchmark's dev split, where every word meant as typed scored at most 1 to 2.6 and the
     /// repairs 1.8 to 20 (ARCHITECTURE.md, "Word autocorrect", Retroactive repair).
     static let retroactiveRatio = 15.0
     static let retroactiveTwinRatio = 6.0
 
-    /// A lexicon word's rivals among the scored forms (`scored`: channel plus weighted model, against `keep`): its
-    /// apostrophe twin, the likelier if several, then the best others at least `retroactiveFloor`, at most
-    /// `retroactiveLimit`. None for a word outside the lexicon or a keep without a score.
+    /// A lexicon word's rivals among the scored forms (`scored`: channel plus weighted model, against `keep`) that a commit
+    /// may put in (`isTarget`): its apostrophe twin, the likelier if several, then the best others at least
+    /// `retroactiveFloor`, at most `retroactiveLimit`. None for a word outside the lexicon or a keep without a score.
     private func retroactiveRivals(keep: Double, own: Int?, typedKey: String) -> [RetroactiveCandidate] {
         guard own != nil, keep.isFinite else { return [] }
         let ids = scored.ids, scores = scored.scores
         let twins = Set(lexicon.node(ofKey: typedKey).map(lexicon.formIDs(ofNode:)) ?? [])
         var twin: (id: Int, score: Double, frequency: Int)?
         var others: [(id: Int, score: Double, frequency: Int)] = []
-        for index in ids.indices where ids[index] != own && scores[index].isFinite {
+        for index in ids.indices where ids[index] != own && scores[index].isFinite && isTarget(ids[index]) {
             let item = (id: ids[index], score: scores[index], frequency: lexicon.frequency(ofFormAt: ids[index]))
             if twins.contains(item.id) {
                 if twin.map({ Self.precedes(item.score, item.frequency, item.id, $0.score, $0.frequency, $0.id) }) ?? true { twin = item }
@@ -1256,18 +1269,18 @@ final class Autocorrector: WordCorrecting {
                      params p: AutocorrectParams) -> RetroactiveCandidate? {
         guard !rivals.isEmpty, p.lmWeight > 0, p.lmWeight.isFinite, lexicon.contains(word), Typed(next) != nil,
               !next.isEmpty else { return nil }
-        let words = Self.sentenceWords(context)
+        let words = contextWords(context)
         let token = lexicon.contains(next) ? next : Self.unknown
         guard let kept = model.logProbs(context: words + [word], words: [token]).first, kept.isFinite else { return nil }
-        var best: (rival: RetroactiveCandidate, excess: Double)?
+        // Each rival is held to its own margin first; of those over it, the likeliest wins (ties: the first).
+        var best: (rival: RetroactiveCandidate, odds: Double)?
         for rival in rivals where rival.logOdds.isFinite && lexicon.contains(rival.form) {
             let needed = log(rival.isTwin ? Self.retroactiveTwinRatio : Self.retroactiveRatio)
             // log P(next | the words, rival) is at most 0: a rival that could not reach the margin even then costs no model call.
             guard rival.logOdds - p.lmWeight * kept >= needed else { continue }
             guard let read = model.logProbs(context: words + [rival.form], words: [token]).first, read.isFinite else { continue }
             let odds = rival.logOdds + p.lmWeight * (read - kept)
-            let excess = odds - needed
-            if excess >= 0, best.map({ excess > $0.excess }) ?? true { best = (rival, excess) }
+            if odds >= needed, best.map({ odds > $0.odds }) ?? true { best = (rival, odds) }
         }
         return best?.rival
     }
@@ -1285,7 +1298,7 @@ final class Autocorrector: WordCorrecting {
         guard prefix.utf8.allSatisfy({ (UInt8(ascii: "a") ... UInt8(ascii: "z")).contains($0) || $0 == Self.apostrophe }) else {
             return nil
         }
-        let words = Self.sentenceWords(context)
+        let words = contextWords(context)
         if let cached = nextLetters, cached.words == words, cached.prefix == prefix { return cached.logProbs }
         readOut(words)
         var result: [Double]?
@@ -1370,7 +1383,7 @@ final class Autocorrector: WordCorrecting {
             codes[index] = typedCode
         }
         guard !ids.isEmpty else { return nil }
-        let words = Self.sentenceWords(context)
+        let words = contextWords(context)
         let logProbs = model.logProbs(context: words, words: [correction] + ids.map(lexicon.form(at:)))
         guard logProbs.count == ids.count + 1, logProbs[0].isFinite else { return nil }
         var best: (id: Int, logOdds: Double)?
@@ -1401,7 +1414,7 @@ final class Autocorrector: WordCorrecting {
     /// lexicon, another correction, or a model without both.
     func keepsWordOverTwin(context: String, word: String, correction: String) -> Bool {
         guard correction != word, lexicon.contains(word), Self.key(of: correction) == Self.key(of: word) else { return false }
-        let logProbs = model.logProbs(context: Self.sentenceWords(context), words: [word, correction])
+        let logProbs = model.logProbs(context: contextWords(context), words: [word, correction])
         guard logProbs.count == 2, logProbs[0].isFinite, logProbs[1].isFinite else { return false }
         return logProbs[1] - logProbs[0] < log(Self.twinRatio)
     }
@@ -1437,7 +1450,7 @@ final class Autocorrector: WordCorrecting {
         guard edits >= 0 else { return [] }
         let candidates = candidateKeys(within: edits, of: typed.codes).matches.map { ($0.node, $0.distance) }
         guard !candidates.isEmpty else { return [] }
-        return spellingMatches(from: candidates, words: Self.sentenceWords(context), limit: limit)
+        return spellingMatches(from: candidates, words: contextWords(context), limit: limit)
     }
 
     /// Ranks spelling-match forms from pre-walked `(node, distance)` candidates without allocating 2D DP tables.
@@ -1512,7 +1525,7 @@ final class Autocorrector: WordCorrecting {
                       params: AutocorrectParams, floor: Double) -> [(form: String, logOdds: Double)] {
         guard let typed = Typed(word), points.count == typed.bytes.count else { return [] }
         let n = typed.codes.count
-        let words = Self.sentenceWords(context)
+        let words = contextWords(context)
         let own = lexicon.formID(of: word)
         guard n >= params.minLength, n > 0, let constants = Constants(params),
               let search = search(typed, points: points, keys: keys, params: params, known: own != nil, constants: constants)
@@ -1592,11 +1605,11 @@ final class Autocorrector: WordCorrecting {
 
     /// The words a word model sees (`tap.words.sentence_words`): the word tokens (maximal runs of a–z and
     /// apostrophes, without leading or trailing apostrophes, holding a letter) of the text after its last "." that
-    /// ends a sentence. A "." between two digits ("3.5", "v2.0") or after an abbreviation (`abbreviations`: "dr.",
-    /// "e.g.") does not (the reference's ends at every ".").
-    static func sentenceWords(_ text: String) -> [String] {
+    /// ends a sentence. With `abbreviations`, a "." between two digits ("3.5", "v2.0") or after an abbreviation
+    /// (`abbreviations`: "dr.", "e.g.") does not; without, every "." does, as in the reference.
+    static func sentenceWords(_ text: String, abbreviations: Bool = true) -> [String] {
         let bytes = Array(text.utf8)
-        let start = sentenceStart(bytes)
+        let start = abbreviations ? sentenceStart(bytes) : bytes.lastIndex(of: UInt8(ascii: ".")).map { $0 + 1 } ?? 0
         var words: [String] = []
         var index = start
         while index < bytes.count {
@@ -1613,6 +1626,12 @@ final class Autocorrector: WordCorrecting {
             index = end
         }
         return words
+    }
+
+    /// The words this corrector's word model sees of `context` (`sentenceWords`): with the guards' `abbreviationPeriods`,
+    /// a decimal's or an abbreviation's "." ends no sentence; with the reference's guards, every "." does, bit for bit.
+    func contextWords(_ context: String) -> [String] {
+        Self.sentenceWords(context, abbreviations: guards.abbreviationPeriods)
     }
 
     /// Abbreviations whose "." does not end a sentence, as the normalized context writes them (lowercase, without
@@ -1739,6 +1758,9 @@ final class Autocorrector: WordCorrecting {
         private(set) var nodes: [Int] = []
         var channels: [Double] = []
         private(set) var floors: [Double] = []
+        /// The form's channel from the taps alone: its channel as scored, before a grapheme rewrite raised it; −∞ for a
+        /// grapheme rewrite's extra candidate, which the taps never reached (`splitRival`).
+        private(set) var motors: [Double] = []
 
         var isEmpty: Bool { ids.isEmpty }
 
@@ -1748,14 +1770,17 @@ final class Autocorrector: WordCorrecting {
             nodes.removeAll(keepingCapacity: true)
             channels.removeAll(keepingCapacity: true)
             floors.removeAll(keepingCapacity: true)
+            motors.removeAll(keepingCapacity: true)
         }
 
-        mutating func append(_ id: Int, _ score: Double, node: Int, channel: Double, floor: Double = -.infinity) {
+        mutating func append(_ id: Int, _ score: Double, node: Int, channel: Double, floor: Double = -.infinity,
+                             motor: Double? = nil) {
             ids.append(id)
             scores.append(score)
             nodes.append(node)
             channels.append(channel)
             floors.append(floor)
+            motors.append(motor ?? channel)
         }
     }
 
@@ -2291,8 +2316,9 @@ private final class Channel {
 }
 
 /// A buffer of a trivial type (`Double`, `Int`) that only grows: allocated by the first `reserve` that needs more, and
-/// freed by `deallocate` (its owner's).
-private struct Scratch<Element> {
+/// freed by `deallocate` (its owner's). A trivial type's memory may be written by assignment uninitialized; the fills
+/// initialize it.
+private struct Scratch<Element: BitwiseCopyable> {
     private(set) var pointer: UnsafeMutablePointer<Element>?
     private(set) var capacity = 0
 
@@ -2313,12 +2339,12 @@ private struct Scratch<Element> {
     mutating func fill(from values: [Element]) {
         let base = reserve(values.count)
         values.withUnsafeBufferPointer { values in
-            if let source = values.baseAddress { base.update(from: source, count: values.count) }
+            if let source = values.baseAddress { base.initialize(from: source, count: values.count) }
         }
     }
 
     mutating func fill(repeating value: Element, count: Int) {
-        reserve(count).update(repeating: value, count: count)
+        reserve(count).initialize(repeating: value, count: count)
     }
 
     func deallocate() { pointer?.deallocate() }
