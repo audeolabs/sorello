@@ -70,6 +70,11 @@ two apps share and what keeps them apart.
   screen, the narration and marks drawn over it, and makes a folder an AI
   agent can read: keyframes, a contact sheet, a time-aligned transcript
   and a manifest (section 14). Off by default.
+- **Transcribe a meeting.** A Labs experiment, off by default. While it is
+  on, the main window has a Meeting section: Sorello hears the microphone
+  and what the Mac plays, and writes a live transcript of a call, one line
+  per turn with its time, as Me and Them. Nothing leaves the Mac and no
+  audio is kept (section 15).
 - **Stay current.** Once a day Sorello checks whether a newer version is
   out, and Check for Updates… in the menu checks at once. A newer version
   is installed only when the user chooses Install (section 6, "Updates").
@@ -91,7 +96,7 @@ Sendable` without a comment that says which lock or queue makes it safe.
 | `SpeechEngine` | neutral | `DictationCore`, `DictionaryKit` | The model's pin, download and store, feature front end, Core ML encoder, decoder, chunked streaming |
 | `Persistence` | neutral | `DictationCore`, `TextRules` | Settings, macros, Run Log |
 | `SorelloUI` | macOS UI | `DesignCore` | The pill, its overlay window, every screen and control |
-| `MacPlatform` | macOS | `DictationCore`, `DictionaryKit`, `DesignCore`, `ScreenNotes` | Shortcuts, audio capture, text insertion, Accessibility reads, permissions, screen notes' recorder and renderer |
+| `MacPlatform` | macOS | `DictationCore`, `DictionaryKit`, `DesignCore`, `ScreenNotes`, `MeetingTranscription` | Shortcuts, audio capture, text insertion, Accessibility reads, permissions, screen notes' recorder and renderer, the meeting capture |
 | `SorelloApp` | macOS | all of the above, and Sparkle | Composition: builds the objects, connects them, owns windows and the menu bar item, and updates the app |
 | `Sorello` | executable | `SorelloApp` | `@main` only |
 | `SorelloSnapshots` | executable | `SorelloUI` | Renders every pill state and screen to PNG files |
@@ -100,13 +105,14 @@ Sendable` without a comment that says which lock or queue makes it safe.
 | `sorello-command` | executable | `SorelloCommand` | `main` only. Shipped in the app as `Contents/Helpers/sorello` (section 10, "The command") |
 | `ScreenNotes` | pure, Mac only | nothing | Screen notes' rules: marks, keyframes, the summary and the manifest (section 14) |
 | `VoiceIsolation` | macOS | `DictationCore` | Experimental Labs "Only my voice" pipeline: speaker segmentation, voice profile and AS-Norm scoring, streaming overlap separation, speech-engine wrapper, and Core ML runtime (not linked by the iPhone app) |
+| `MeetingTranscription` | pure, Mac only | `DictationCore`, `TextRules` | Meeting transcripts: speakers and lines, the meeting's state machine and its runtime, the turn detector, the ports, the transcript's text (section 15) |
 | `sorello-transcribe` | executable | `SpeechEngine` | For verification only, never shipped: transcribes files with a model bundle given directly, and downloads the model as the app does |
 
 Rules the compiler enforces through the package graph:
 
 - Pure modules import only Foundation (and CoreGraphics types where
-  geometry needs them). They never import AppKit, SwiftUI, AVFoundation or
-  CoreML.
+  geometry needs them). They never import AppKit, SwiftUI, AVFoundation,
+  CoreML or ScreenCaptureKit.
 - `SorelloUI` knows nothing about speech, storage or the session. It draws
   values it is given and reports actions through closures. `SorelloApp`
   maps session state to those values.
@@ -1104,6 +1110,10 @@ which `SorelloSnapshots` writes.
   - Transcribe File…, which is always available. It brings the main
     window forward at its Transcribe screen, opening it if it is closed,
     and shows the file picker unless a file is being transcribed there;
+  - Meeting Transcript…, only while meeting transcripts are on (section
+    15). It brings the main window forward at its Meeting screen, opening
+    it if it is closed. While a meeting is being heard its trailing text
+    is "Listening";
   - Dictionary, Run Log and Settings (⌘,);
   - Check for Updates…, or Update Available… when a check Sorello made
     on its own has found one (section 6, "Updates"). A build with no
@@ -1119,7 +1129,9 @@ which `SorelloSnapshots` writes.
   as wide as its own rows and their keys need, like any other menu.
 - **Main window**: a sidebar (General, Shortcuts, Dictionary, Macros,
   Transcribe, Run Log, Labs, About, reached with ⌘1 to ⌘8) over the screen
-  colour, content in cards. A screen's title
+  colour, content in cards. While meeting transcripts are on, Meeting
+  follows Transcribe, and the nine sections are reached with ⌘1 to ⌘9 in
+  their order; the arrow keys go through the same list. A screen's title
   has no line under it, and a row's title is not explained: switches,
   shortcuts and granted permissions show their title alone, and no
   footnote says how a control works. A line under a row's title says
@@ -1157,7 +1169,8 @@ which `SorelloSnapshots` writes.
   - *Only my voice* (`onlyMyVoice`, with sub-setting
     `separateOverlappingVoices`, default on): Mac-only speaker isolation
     wrapping only live dictation's `SessionPorts.speech` (never file
-    transcription, screen notes, Run Log retries, or crash recovery).
+    transcription, screen notes, Run Log retries, or crash recovery), and
+    a meeting's Me turns, which learn and offer nothing (section 15).
     Models download from `voice-isolation.lock.json` only on explicit user
     action and verify per-file SHA-256 and regular-file bounds under the
     store lock before loading (same same-user TOCTOU threat model as the
@@ -1178,6 +1191,9 @@ which `SorelloSnapshots` writes.
     exception to the single-state-machine rule so live dictation state
     stays untouched). Profile adaptation learns from a correlated
     dictation only when that dictation is pasted, never when discarded.
+  - *Meeting transcripts* (`meetingTranscripts`): section 15. Under its
+    title, "Writes down a call live, as you and the other side. Nothing
+    leaves this Mac, and no audio is kept." It is listed after the others.
 - **Setup**: welcome, the speech model, microphone, Accessibility,
   shortcut, and a live test. The model's step is there only when the
   model is not on the Mac as setup opens, or when setup, already open,
@@ -1233,6 +1249,36 @@ which `SorelloSnapshots` writes.
   that offers it in the Finder's Open With and lets a file be dropped on
   its Dock icon, but never makes it the default app for any file. A file
   opened that way opens the main window at Transcribe with that file.
+- **Meeting**: the main window's screen for a meeting transcript (section
+  15), there only while meeting transcripts are on. Its title is
+  "Meeting" and its glyph `person.2.wave.2`. It has these stages, each
+  drawn by `SorelloUI` from a value:
+  - *empty*: a centred message, as Transcribe's drop area is: the glyph,
+    "Transcribe a meeting", the sentence "Sorello writes down what you say
+    and what your Mac plays, as two speakers. Nothing leaves this Mac, and
+    no audio is kept.", Start, and under it the quiet line "Wear
+    headphones, so the other side is not heard twice.";
+  - *starting*: the same, with Start unavailable and a small progress
+    indicator;
+  - *listening*: a status line, the aurora dot and "Listening", with each
+    speaker's name and a small dot that is lit while that speaker has a
+    line without text; the transcript; and Stop;
+  - *stopped*: "Stopped"; the transcript; Resume, Copy, Save… and Clear….
+    Copy and Save… are unavailable while a line has no text yet.
+
+  A problem (section 15, "Notices") shows as one line with the ember
+  symbol, above Start in *empty* and under "Stopped" in *stopped*, with a
+  button where one mends it: Open Settings for a permission, which opens
+  that pane of System Settings; Download… for a model not downloaded,
+  which goes to the General screen; Retry for a model that failed to
+  load. The transcript is a field like Transcribe's: each line is its
+  time in monospaced digits in secondary ink, its speaker's name, and its
+  text, which can be selected but not edited; a line without text shows a
+  quiet ellipsis. It scrolls inside its field and follows the newest line
+  while listening. Clear… asks first, as the Run Log's Clear All… does.
+  VoiceOver reads each line as its speaker, its time and its text. Going
+  to another section, or closing the main window, leaves a meeting as it
+  is: it is still heard, and the transcript is there on coming back.
 - **The model's state** is said the same way wherever it shows. Ready,
   preparing and failed to load are as they were. When the model is not on
   the Mac, the menu's state line says "Speech model not downloaded" and
@@ -1314,7 +1360,11 @@ A reviewer checks every change against these.
    Log and in screen notes (section 14), which the user turns on and makes
    one at a time. A file transcribed on the Transcribe screen or by the
    command is read where it is, and its text is held in memory only
-   (section 5, "Transcribing a file"). Clearing the Run Log deletes its own and makes the app forget the last
+   (section 5, "Transcribing a file"). A meeting's transcript is held in
+   memory only, until Clear, quitting or turning the experiment off, and
+   is written to a file only by Save…, where the user chooses. A meeting's
+   audio is never kept: never on disk, and in memory only the turns being
+   heard and transcribed (section 15). Clearing the Run Log deletes its own and makes the app forget the last
    dictation and any audio kept for a correction suggestion. Labs'
    "Only my voice" stores only speaker embeddings (never raw audio) in
    `Application Support/<bundle id>/voice-profile.json` (`0600`, excluded
@@ -1331,11 +1381,16 @@ A reviewer checks every change against these.
    text.
 7. The screen is recorded only while a screen note records, which only
    the user starts, and only when screen notes are on. Sorello never asks
-   for Screen Recording but when the user turns screen notes on. A note
+   for Screen Recording but when the user turns screen notes on, or
+   presses Start on a meeting while meeting transcripts are on. A note
    is kept on the Mac; Sorello sends it nowhere. The window list, other
    apps' titles and the clipboard's contents are never kept or used for it:
    ScreenCaptureKit's list of what is on screen is read only to find the
-   display and leave Sorello's own windows out of the recording.
+   display and leave Sorello's own windows out of the recording. A
+   meeting's stream carries sound only for Sorello: no frame of the
+   screen is read, kept or written, and the list of what is on screen is
+   read only to find a display, which ScreenCaptureKit needs even for
+   sound (section 15).
 
 `scripts/check-rules.sh` is a lint for the first two and for module
 purity. It catches the obvious mistakes; it does not prove the invariants.
@@ -1655,6 +1710,32 @@ the model the app has downloaded, whether the app is running or not.
   run by hand. With `--movie <file>` it makes the note from that movie in
   place of a recording, which needs no permission. That a note's keyframes show what was on screen, with the
   marks in place, is checked by looking at them.
+- Meeting transcripts: `MeetingTranscription` is tested against section
+  15: the reducer event by event; `TurnDetector` with synthetic signals,
+  tones and seeded noise, every rule of "Turns" among them and the same
+  events however the audio is split; `MeetingText`; and `MeetingRuntime`
+  through fakes of the capture, the speech and the readiness, with a
+  manual clock. The capture adapter's conversion is tested with sound
+  buffers made in the test; no test starts ScreenCaptureKit. The screen
+  is tested through its values: each problem's words and remedy, the
+  buttons of each stage, the sections and their keys with and without
+  the experiment, and the menu's rows. `SorelloSnapshots` renders every
+  stage, a problem with a remedy and one without, a line waiting for its
+  text, a long transcript, the section at the window's minimum size,
+  Labs with the switch, and the menu with the row in both states; `Sorello
+  --snapshots` renders the section as the app wires it and checks that
+  the main window keeps its size in every stage. `Sorello --self-test
+  --meeting [--model <dir>] [--cpu] <me.wav> <them.wav>` runs the real
+  runtime, engine and turn detector with the two files played at the
+  pace they were spoken in place of the stream, prints each line as it
+  is written and the transcript at the end, and exits 0 when each speaker
+  has at least one line. It needs no permission. The real capture needs
+  both permissions, so it is checked by hand: Start with each permission
+  not yet asked, denied and granted; a call in a browser with headphones,
+  and with loudspeakers with "Only my voice" on and off; a dictation made
+  during a meeting; lock and sleep during one; the main window closed
+  during one; Copy, Save… and Clear…; the experiment turned off during
+  one; and quitting during one.
 - What tests cannot show is checked by hand on a Mac, on the installed
   build: grant, deny and revoke each permission; rebuild and relaunch;
   hold, double tap, toggle, cancel and Paste Again into a native text
@@ -1833,9 +1914,9 @@ part in a module the iPhone app links is `SpeechEngine`'s
   the switch is off or the permission is not granted, and not otherwise.
   Turning the switch on while the permission is not granted asks for it
   (`CGRequestScreenCaptureAccess`, which shows the system's prompt or
-  System Settings); turning it on is the user's request. Nothing else
-  asks for it: setup never mentions it, and no launch, shortcut or
-  window asks by itself. Whether it is granted is read without asking
+  System Settings); turning it on is the user's request. Start on a
+  meeting asks for it too (section 15). Nothing else asks for it: setup
+  never mentions it, and no launch, shortcut or window asks by itself. Whether it is granted is read without asking
   (`CGPreflightScreenCaptureAccess`) when the General screen is built and
   whenever the app becomes active.
 
@@ -2085,3 +2166,306 @@ clearing the Run Log does not delete them.
 
 `ScreenNotes` imports only Foundation and CoreGraphics types, like the
 pure modules of section 2, and is linked only by the Mac app.
+
+## 15. Meeting transcripts
+
+A *meeting transcript* is a live record of a call. Sorello hears the
+microphone, which is the user, "Me", and what the Mac plays, which is the
+other side, "Them", and writes one line per turn, with the time it began
+and who spoke. Everything runs on the Mac, with the speech model Sorello
+already has. Meeting transcripts are a Labs experiment, for the Mac only,
+written from this section; no code is taken from another app.
+
+### Turning them on
+
+- **Off by default.** Labs has a switch, *Meeting transcripts*
+  (`meetingTranscripts`, section 8, "Windows"). While it is off, the main
+  window has no Meeting section, the menu has no Meeting Transcript… row,
+  and nothing is captured or asked for.
+- **Turning it off** stops a meeting being heard, waits until the
+  microphone and the stream are released, and forgets the transcript.
+  The section goes; if it was showing, Labs shows.
+- **No shortcut and no pill.** A meeting is started and stopped only on
+  its screen, and never shows on the pill.
+
+### Starting
+
+- **Start** is the only way a meeting starts being heard. On a stopped
+  meeting it is called Resume, and carries on in the same transcript.
+  Nothing starts or resumes by itself: not a launch, not a window, and
+  not the Mac waking or the session coming back after a lock.
+- **What it needs**, checked when Start is pressed, in this order, so
+  that no permission is asked for a meeting that could not be
+  transcribed anyway:
+  1. the speech model. Not downloaded, no build for this Mac, or failing
+     to load each blocks the meeting. A model still preparing does not:
+     the lines wait for it;
+  2. the microphone. Never asked for, it is asked for now; denied, it
+     blocks the meeting;
+  3. Screen & System Audio Recording. Not granted, it is asked for now
+     (`CGRequestScreenCaptureAccess`); if it is still not granted, it
+     blocks the meeting.
+
+  Then the main window is brought back in front, since the system's
+  prompt may have taken it. Both permissions are needed: there is no way
+  to hear only one side.
+- **The capture** starts once all of these are there. It hears from the
+  microphone a dictation started now would record from (section 6, "Audio
+  capture"). That microphone and the text rules are read when the capture
+  starts, and kept until it stops; a change to either applies from the
+  next Start or Resume. A capture that is refused permission blocks the
+  meeting as Screen & System Audio Recording; one that fails otherwise
+  says the meeting could not start.
+
+### What is heard
+
+- **One stream.** One ScreenCaptureKit stream gives both sides: the
+  microphone, and the sound the Mac plays, without Sorello's own.
+  ScreenCaptureKit needs a display even for sound, so its list of what is
+  on screen is read only to find one. The stream's picture is the
+  smallest and slowest the system allows, without the pointer, and no
+  frame of it is read, kept or written.
+- **One clock.** Each side's sound is converted to 16 kHz mono and
+  carries the time it was heard, in seconds since the capture started,
+  on one clock for both.
+- **Dictation meanwhile.** The meeting does not use the dictation's
+  capture, so a dictation can be made during a meeting. What is said in
+  it is also heard by the meeting, as anything said aloud is.
+- **Loudspeakers.** Without headphones, the other side comes out of the
+  speakers into the microphone, and so appears twice: as Them, and again
+  as Me. With "Only my voice" on in Labs and a voice enrolled, Me's turns
+  go through it before the engine, so the other side leaves no Me line.
+  Sorello compares no texts and no levels to remove an echo.
+- **Enrolling a voice.** An "Only my voice" enrollment waits while a
+  meeting is being heard, as it yields to a dictation or a screen note
+  (section 8, "Windows").
+
+### Turns
+
+Each side is cut into turns on its own, by `TurnDetector`:
+
+- **Speech.** Sound is judged in frames of 10 ms (160 samples); a part of
+  a frame waits for the rest. A frame's level is its mean square, in dB
+  below full scale. A frame is speech when its level is more than 10 dB
+  above the noise floor to start speech, and more than 6 dB above it to
+  go on with speech. The floor starts at −40 dB, drops at once to any
+  quieter frame, rises 3 dB a second outside speech, and stays between
+  −70 and −40 dB. A frame of zeros is silence and leaves the floor alone.
+- **A turn begins** once 0.2 s of speech frames (20 frames) have been
+  heard since the first of them, with no 0.3 s of unbroken silence among
+  them. It begins at that first frame. A sound shorter than that is
+  nothing: a click, a cough, a door.
+- **A turn ends** at the first of: 0.8 s of unbroken silence; once the
+  turn is 20 s long, 0.3 s of unbroken silence; the turn being 30 s long.
+  Its length counts from where it began. Speech that goes on past a 30 s
+  cut begins the next turn at once.
+- **A turn's audio** runs from up to 0.3 s before it began to up to 0.3 s
+  after its last speech frame. No sample is in two turns, so a turn that
+  begins soon after another gets only what that one did not take.
+- **Order.** Every turn that begins also ends, and it ends before the
+  next turn of its side begins.
+- **Time.** A side's audio begins at the time of its first sound, and
+  nothing comes before it, so no margin reaches back past it. Later
+  sound continues what was heard before it, unless it starts more than
+  0.3 s after that ended: then the gap is silence. A side whose
+  sound stops arriving is taken to have been silent up to one second
+  before the end of the other side's latest sound, so its turn still
+  ends.
+- **The end.** When the capture stops, by Stop or by itself, a turn in
+  progress ends with the audio it has, and is transcribed like any other.
+  A sound not yet long enough to be a turn is nothing.
+- How the sound arrives, in pieces of any size, changes none of this.
+
+### Lines
+
+- **A line appears** when its turn begins, at the time it began, in
+  seconds since the meeting began, with no text yet. Lines are in the
+  order of those times, and of the order their turns began when two are
+  equal. A line's text is never empty.
+- **Its text.** When the turn ends, its audio is transcribed whole by the
+  engine, as a Run Log retry is (section 7): with the dictionary words
+  that apply everywhere, their sounds-like spellings while that
+  experiment is on, and the dictionary's casing, long silences
+  compacted, nothing kept for a correction suggestion, and no
+  dictation's kept audio released. Me's audio goes through "Only my
+  voice" first when that is on and has a voice; that learns nothing from
+  a meeting and offers nothing. The text then gets spoken numbers and
+  scientific units as the user's rules say, and none of the other text
+  rules: no macro, no "press enter", no spoken delimiter and no prompt
+  tag. Nothing said in a meeting is a command. It is trimmed of white
+  space.
+- **No words.** A turn in which nothing was said, and one whose
+  transcription fails, leaves no line. If the engine turns out to have
+  no model, the meeting stops and says why ("Notices", below).
+
+### The meeting's states
+
+All of a meeting's state is one value, `MeetingState`, changed only by
+`MeetingState.reduce(_:_:)`, a pure function. `MeetingRuntime` (main
+actor) owns it, as `SessionRuntime` owns a dictation's (section 3).
+
+```
+MeetingState
+  capture:  idle | starting(attempt) | live(attempt)
+  meeting:  Meeting?   when its first capture began, and its lines
+  notice:   MeetingNotice?
+```
+
+Each Start is an *attempt* with its own number, which only grows. A
+meeting is made of the captures that started in it; each keeps its
+offset, the time from the meeting's beginning to its own, so its lines
+are placed on the meeting's time. An event that names an attempt or a
+line the state no longer holds is dropped at the top of `reduce`; no
+caller checks whether it is stale.
+
+1. **Start.** Start while `idle` takes the next attempt number, makes the
+   capture `starting`, clears the notice, and checks what the meeting
+   needs (`checkReadiness`). Start while starting or live does nothing.
+2. **Ready.** When the attempt is ready, its capture starts
+   (`startCapture`). When it is blocked, the capture is `idle` and the
+   notice says why.
+3. **Live.** When the attempt's capture has started, it is `live`, and
+   its limit is armed (`armLimit`). The first capture begins the meeting:
+   the meeting began at that date, and its time counts from there. A
+   capture on Resume carries on in the same meeting, and its offset is
+   the time between its start and the meeting's beginning.
+4. **Stop.** Stop while live makes the capture `idle` and stops it
+   (`stopCapture`): turns in progress end, and are still transcribed. Stop
+   while starting makes the capture `idle` and abandons the attempt, with
+   the same effect: a start under way is cancelled, and a capture that
+   comes back anyway is stopped. What the attempt reports later is stale.
+   Stop while `idle` does nothing.
+5. **Lines.** A turn that begins in one of the meeting's captures, live
+   or already stopped, adds a line at that capture's offset plus the
+   turn's time, with no text. Its text, trimmed, is the line's; text
+   that is only white space removes the line, and so does a failed
+   transcription. A transcription that fails because the engine is
+   unavailable also sets the notice, `blocked(.modelMissing)` for a
+   missing model and `blocked(.modelUnavailable)` for any other reason,
+   and a live or starting capture stops as in rule 4.
+6. **Ending.** A capture that started *ends* once its audio has
+   finished and everything it heard has been reported (`captureEnded`);
+   every capture ends, stopped or not. One that ends while it is still
+   live stopped by itself: the capture is `idle`, with the notice that it
+   was interrupted, and nothing is stopped, since it is already gone.
+   A live capture that reaches
+   its limit stops as in rule 4, with the notice that it reached the
+   limit. The session being locked or switched away, or the Mac going to
+   sleep (`systemInterrupted`, section 6, "Shortcuts"), stops a live
+   capture as in rule 4, with its own notice, and abandons a starting one
+   as in rule 4, without a notice. A capture that fails to start makes the capture
+   `idle`, with the notice for Screen & System Audio Recording if it was
+   not permitted, and that it could not start otherwise.
+7. **Clear.** Clear while `idle` forgets the meeting and the notice, and
+   cancels every transcription under way (`forget`), even while a
+   stopped capture is still ending; what that capture reports later is
+   stale. Clear while starting or live does nothing.
+8. **No empty meeting.** After every event, a meeting with no line is no
+   meeting once the capture is `idle` and every capture that started in
+   it has ended. So words said just before Stop still make a line, and
+   stopping before anything was said goes back to the empty screen; a
+   notice stays.
+
+Nothing resumes by itself.
+
+**The limit.** One capture is heard for at most four hours
+(`MeetingLimits.longest`). Resume starts a new capture, with its own
+four hours.
+
+### Notices
+
+One line on the screen says why a meeting is not being heard. It stays
+until the next Start or Clear.
+
+| `MeetingNotice` | When | Its button |
+|---|---|---|
+| `blocked(.screenRecording)` | Screen & System Audio Recording is not granted, or the capture was refused it | Open Settings |
+| `blocked(.microphone)` | the microphone is denied | Open Settings |
+| `blocked(.modelMissing)` | the model is not downloaded, found at Start or while transcribing | Download… |
+| `blocked(.noModelForThisMac)` | no build of the model fits this Mac | none |
+| `blocked(.modelUnavailable)` | the model could not be loaded, found at Start or while transcribing | Retry |
+| `couldNotStart` | the capture failed to start for another reason | none |
+| `interrupted` | the capture stopped by itself | none |
+| `systemInterrupted` | the session was locked or switched away, or the Mac went to sleep | none |
+| `reachedLimit` | the capture was heard for four hours | none |
+
+### The runtime
+
+`MeetingRuntime` feeds events to `reduce`, performs the effects that come
+back, and turns what the ports report into events. Audio never passes
+through the state, and is read off the main actor. Decisions are the
+reducer's; cleanup is the runtime's: no path leaves the microphone or
+the stream held.
+
+- **Readiness.** It asks the app (`MeetingPorts.readiness`), which checks
+  and asks as "Starting" says, and reports the answer for that attempt.
+- **Starting.** It reads the capture request and the text rules once,
+  when the capture is started, and keeps them for that capture. A
+  capture that comes back after its attempt was abandoned is stopped at
+  once and reported to no one: `stopCapture` for an attempt whose start
+  is under way cancels the start and marks the attempt, and the runtime
+  never reads the state to tell. Otherwise the start is reported with the
+  session clock's time and the date. A start that fails is reported as
+  failed.
+- **Hearing.** One reader per capture takes its audio, in order, and
+  gives each piece to its side's turn detector. It tells the other side's
+  detector that it has been silent up to one second before that piece's
+  end.
+- **Turns.** A turn that begins gets the next turn id, which only grows,
+  and is reported. A turn that ends is transcribed (`MeetingSpeech`),
+  given the capture's text rules (`MeetingText.line`), and reported with
+  its text; a transcription that throws is reported as failed. A turn's
+  beginning always reaches the state before its text or its failure.
+- **The end of the audio.** When a capture's audio finishes, both
+  detectors finish, so the last turns are transcribed too. Then the
+  capture is released, with `stop()` if the runtime had not stopped it
+  already, and its end is reported (`captureEnded`), after every one of
+  its turns' beginnings. The runtime reports the end of every capture
+  that started, and the reducer decides whether it stopped by itself.
+- **Effects.** `stopCapture` stops the capture. `armLimit` waits four
+  hours on the session clock and reports the limit; stopping cancels the
+  wait. `forget` cancels every transcription under way; a result that
+  arrives anyway names a line the state no longer holds.
+- **Shutting down.** `shutdown()` stops hearing and returns once the
+  microphone and the stream are released, a capture still starting
+  included. Quitting Sorello and turning the experiment off call it.
+
+### Copy, Save… and Clear…
+
+- **Copy** puts the transcript on the clipboard as plain text, and
+  **Save…** writes it as a plain text file where the user chooses, named
+  for the meeting's beginning, such as "Meeting 2026-12-09 14.03.txt".
+  Both are unavailable while a line has no text yet.
+- **The text** is a heading, "Meeting transcript, " and the date and time
+  the meeting began; a blank line; then, in order, one line for each
+  turn with text: its time in brackets, its speaker's name, a colon and
+  its text, such as "[0:07] Me: Shall we begin?". Each line ends in a
+  newline. A time is whole seconds since the meeting began, rounded down:
+  "0:07", "12:40", and from an hour "1:02:05".
+- **Clear…** asks first, then forgets the transcript and cancels every
+  transcription under way. It is there only while the meeting is
+  stopped.
+
+### What is kept
+
+- **Audio.** Never on disk. In memory, only each side's turn in progress
+  and the turns being transcribed, each let go when its text arrives.
+- **The transcript.** In memory only, until Clear…, quitting Sorello or
+  turning the experiment off. It is not in the Run Log; there is no
+  autosave and no history of meetings. It is written to a file only by
+  Save…. Closing the main window neither stops a meeting nor forgets
+  it.
+
+### Where the code is
+
+| Module | Holds |
+|---|---|
+| `MeetingTranscription` (pure, Mac only) | Speakers and lines, `MeetingState` and `reduce`, `TurnDetector`, the ports (`MeetingAudioCapturing`, `MeetingSpeech`), `MeetingRuntime`, `MeetingText` |
+| `MacPlatform` | `MeetingCapture`: the ScreenCaptureKit stream and its conversion to 16 kHz mono |
+| `SorelloUI` | The Meeting screen and its values, the section, the menu row |
+| `Persistence` | The switch, `meetingTranscripts` |
+| `SorelloApp` | `MeetingBinding`, which maps the state to the screen and gives its actions their meaning; the readiness; the speech, through "Only my voice" for Me; the Lab's row; the menu; `--self-test --meeting` |
+
+`MeetingTranscription` imports only Foundation, Observation,
+Synchronization, `DictationCore` and `TextRules`, like the pure modules
+of section 2, and is linked only by the Mac app.
