@@ -43,10 +43,14 @@ import Testing
             let drained = audio.count
             let finish = await session.finish()
             audio += finish.tailSamples
-            var report = finish.immediateReport
-            if report == nil, let deferred = finish.deferredReport { report = await deferred() }
+            let report: VoiceIsolationReport?, deferred: Bool
+            switch finish.report {
+            case .immediate(let r): (report, deferred) = (r, false)
+            case .deferred(let make): (report, deferred) = (await make(), true)
+            case nil: (report, deferred) = (nil, false)
+            }
             return Outcome(decision: finish.decision, audio: audio, drainedDuringCapture: drained, report: report,
-                           reportWasDeferred: finish.immediateReport == nil && finish.deferredReport != nil)
+                           reportWasDeferred: deferred)
         }
     }
 
@@ -74,8 +78,11 @@ import Testing
         #expect(harness.segmenter.calls == [Self.chunk, samples.count - Self.hop])
         #expect(finish.decision == .passRaw)
         #expect(finish.tailSamples == samples)
-        #expect(finish.immediateReport == nil)
-        let report = try #require(await finish.deferredReport?())
+        guard case .deferred(let makeReport) = finish.report else {
+            Issue.record("Expected deferred report")
+            return
+        }
+        let report = await makeReport()
         #expect(harness.segmenter.calls.last == samples.count)
         #expect(report.decision == .passRaw && report.rawSamples == samples && report.micID == "builtin")
         #expect(report.isPureForAdaptation && report.isPureForRecovery)
@@ -320,6 +327,6 @@ import Testing
         #expect(await session.appendAndDrain(audio(.user, samples: Self.chunk)).isEmpty)
         let finish = await session.finish()
         #expect(finish.decision == .passRaw && finish.tailSamples.isEmpty)
-        #expect(finish.immediateReport == nil && finish.deferredReport == nil)
+        #expect(finish.report == nil)
     }
 }

@@ -70,23 +70,17 @@ public struct PinnedModel: Sendable {
         guard let manifestReal = realPath(manifestURL), manifestReal.hasPrefix(rootPrefix),
               let manifestData = try? SpeechCore.readRegularNoFollow(fileURL: manifestURL),
               SpeechCore.sha256(manifestData) == expectedManifestSHA256,
-              let object = try? JSONSerialization.jsonObject(with: manifestData) as? [String: Any],
-              let files = object["files"] as? [String: String], !files.isEmpty else {
+              let files = ModelFetch.manifestFiles(in: manifestData) else {
             return false
         }
         for (path, digest) in files {
-            guard ModelPin.isRelativePath(path), ModelPin.isDigest(digest), path != ModelPin.manifestName,
-                  !path.hasSuffix(ModelFetch.partSuffix),
-                  !path.split(separator: "/").contains(where: { $0.hasPrefix(".sorello") }) else {
-                return false
-            }
             let fileURL = directory.appending(path: path, directoryHint: .notDirectory)
             guard let fileReal = realPath(fileURL), fileReal.hasPrefix(rootPrefix),
                   (try? SpeechCore.sha256(fileURL: fileURL, requireRegularNoFollow: true)) == digest else {
                 return false
             }
         }
-        return containsOnlyListedEntries(inRootReal: rootReal, allowedFiles: Set(files.keys))
+        return containsOnlyListedEntries(inRootReal: rootReal, allowedFiles: Set(files.map(\.path)))
     }
 
     private static func containsOnlyListedEntries(inRootReal rootReal: String, allowedFiles: Set<String>) -> Bool {

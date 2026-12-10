@@ -21,11 +21,6 @@ public struct VoiceProfileData: Codable, Sendable, Equatable {
         public var embedding: [Float]
         public var expiresAt: Date
 
-        public init(embedding: [Float], expiresAt: Date) {
-            self.embedding = embedding
-            self.expiresAt = expiresAt
-        }
-
         public static let lifetime: TimeInterval = 72 * 3600
 
         public func isActive(at now: Date) -> Bool {
@@ -134,32 +129,25 @@ public struct VoiceIsolationReport: Sendable, Equatable {
 }
 
 public struct VoiceIsolationFinish: Sendable {
+    public enum Report: Sendable {
+        case immediate(VoiceIsolationReport)
+        case deferred(@Sendable () async -> VoiceIsolationReport)
+    }
+
     public var decision: VoiceIsolationDecision
     public var tailSamples: [Float]
-    public var immediateReport: VoiceIsolationReport?
-    public var deferredReport: (@Sendable () async -> VoiceIsolationReport)?
+    public var report: Report?
 
-    public init(decision: VoiceIsolationDecision, tailSamples: [Float],
-                immediateReport: VoiceIsolationReport? = nil,
-                deferredReport: (@Sendable () async -> VoiceIsolationReport)? = nil) {
+    public init(decision: VoiceIsolationDecision, tailSamples: [Float], report: Report? = nil) {
         self.decision = decision
         self.tailSamples = tailSamples
-        self.immediateReport = immediateReport
-        self.deferredReport = deferredReport
+        self.report = report
     }
 }
 
 public enum VoiceIsolationBundleStatus: Sendable, Equatable {
     case ready(overlapAvailable: Bool)
     case modelsMissing(directory: URL)
-    case failed(String)
-}
-
-public enum VoiceEnrollmentState: Sendable, Equatable {
-    case notEnrolled
-    case recording(elapsedSeconds: Double, targetSeconds: Double, level: Double)
-    case processing
-    case enrolled(micCount: Int, hasTemporaryShift: Bool)
     case failed(String)
 }
 
@@ -182,17 +170,11 @@ public protocol VoiceSegmenting: Sendable {
 }
 
 public protocol SpeakerEmbedding: Sendable {
-    var embeddingDimension: Int { get }
     func embed(_ samples: [Float]) throws -> [Float]
 }
 
 public protocol OverlapSeparating: Sendable {
     func separateChunk(_ chunk32776: [Float]) async throws -> (stem0: [Float], stem1: [Float])
-    func evictIfIdle() async
-}
-
-public extension OverlapSeparating {
-    func evictIfIdle() async {}
 }
 
 public protocol VoiceIsolationChunkSession: Sendable {
@@ -209,9 +191,4 @@ public protocol VoiceIsolationRuntimeProviding: Sendable {
     func warmOverlapSeparatorInBackground()
     func evictOverlapSeparatorNow() async
     func makeSession(micID: String, separateOverlaps: Bool, profile: VoiceProfile) -> (any VoiceIsolationChunkSession)?
-}
-
-public extension VoiceIsolationRuntimeProviding {
-    func warmOverlapSeparatorInBackground() {}
-    func evictOverlapSeparatorNow() async {}
 }

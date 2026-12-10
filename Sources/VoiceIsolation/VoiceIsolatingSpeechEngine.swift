@@ -153,14 +153,14 @@ final class IsolatingStream: SpeechStreaming {
         guard let waiter else { return }
         guard case .success = result else { return waiter.resume(with: result) }
         let dictationID = dictationID, onReport = onReport
-        if var report = finished.immediateReport {
+        if case .immediate(var report) = finished.report {
             report.dictationID = dictationID
             onReport(report)
         }
         waiter.resume(with: result)
-        if finished.immediateReport == nil, let deferred = finished.deferredReport {
+        if case .deferred(let makeReport) = finished.report {
             Task.detached(priority: .utility) {
-                var report = await deferred()
+                var report = await makeReport()
                 report.dictationID = dictationID
                 onReport(report)
             }

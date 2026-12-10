@@ -111,11 +111,11 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
         guard keptAny, drained > 0 || VoiceMath.activeRMS(tail) >= Self.silentRMS else {
             // Speech recognition is skipped, so the report is ready at once for "That Was Me".
             let report = judge.report(raw: raw, micID: micID, decision: nil)
-            return VoiceIsolationFinish(decision: report.decision, tailSamples: [], immediateReport: report)
+            return VoiceIsolationFinish(decision: report.decision, tailSamples: [], report: .immediate(report))
         }
         drained = raw.count
         let decision: VoiceIsolationDecision = changed ? .filtered : .passRaw
-        return VoiceIsolationFinish(decision: decision, tailSamples: tail, deferredReport: {
+        return VoiceIsolationFinish(decision: decision, tailSamples: tail, report: .deferred {
             judge.report(raw: raw, micID: micID, decision: decision)
         })
     }

@@ -84,9 +84,9 @@ import Testing
             while holdFinish && !released { try? await Task.sleep(for: .milliseconds(2)) }
             let report = VoiceIsolationReport(rawSamples: heard.flatMap { $0 }, micID: "builtin", decision: decision)
             if deferReport {
-                return VoiceIsolationFinish(decision: decision, tailSamples: [9], deferredReport: { report })
+                return VoiceIsolationFinish(decision: decision, tailSamples: [9], report: .deferred { report })
             }
-            return VoiceIsolationFinish(decision: decision, tailSamples: [9], immediateReport: report)
+            return VoiceIsolationFinish(decision: decision, tailSamples: [9], report: .immediate(report))
         }
 
         func cancel() async { cancelled = true }
