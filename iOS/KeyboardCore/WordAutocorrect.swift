@@ -206,6 +206,12 @@ enum WordAutocorrect {
         /// A revert (or the typed words chosen on the strip) offers to never correct `word`; not after a retroactive
         /// repair, which changed the word before.
         var offersNeverCorrect = true
+        /// An accidental space's merge (`merge`): no word is finished after it.
+        var isMerge = false
+
+        /// It replaces two words and the space between them (a merge or a retroactive repair), while `record` owns only the
+        /// second: the space after it keeps no word as typed for a merge (`WordTapRecord.noteCorrectedSpace`).
+        var spansSpace: Bool { typed.contains(" ") }
     }
 
     /// What a commit key does with the owned word: its correction, if any, and the strip's words to choose from
@@ -455,7 +461,8 @@ enum WordAutocorrect {
               !introducesProfanity(merged, typed: head + lowered) else { return nil }
         let replacement = cased(merged, like: previous + word)
         guard replacement != typed else { return nil }
-        let correction = Correction(word: head + " " + lowered, typed: typed, replacement: replacement, record: record)
+        let correction = Correction(word: head + " " + lowered, typed: typed, replacement: replacement, record: record,
+                                    isMerge: true)
         return Review(correction: correction, typed: typed, choices: [typed, replacement])
     }
 

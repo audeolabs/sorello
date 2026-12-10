@@ -226,6 +226,9 @@ final class KeyboardEditor {
     /// after the caret, not at another copy of it the host moved the caret to without a report yet. Dropped with the
     /// finished word.
     private var finishedWordAfter: Int?
+    /// The space bar's tap point of the last space typed as a space (nil for none, or another key), for a double space
+    /// (`resolve`): in memory only, forgotten when the keys move.
+    private var spaceTap: TapPoint?
     /// Typed words a Delete put back after their autocorrection, lowercased: never corrected again while this
     /// keyboard instance lives. In memory only; kept across hiding, gone with the instance.
     private(set) var revertedWords: Set<String> = []
@@ -991,10 +994,16 @@ final class KeyboardEditor {
             return (correction.typed.count, [correction.replacement, edit.text])
         }
         // A space bar tap after a word: its point stays with the word it finished, for a merge at the next commit key, and so
-        // does the word as typed when the space corrected it (ARCHITECTURE.md, "Word autocorrect", Accidental spaces).
+        // does the word as typed when the space corrected it (ARCHITECTURE.md, "Word autocorrect", Accidental spaces). Not
+        // after a correction across a space: its record owns only the second word, which the text put in does not stand for
+        // ("if them" repaired to "of them"), and after a merge no word is finished (the moved space's "the car" included).
         if typed, action == .space {
             if let made {
-                wordTaps.noteCorrectedSpace(at: point, typed: made.correction.record, shown: made.correction.replacement)
+                if made.correction.isMerge {
+                    wordTaps.forgetFinished()
+                } else if !made.correction.spansSpace {
+                    wordTaps.noteCorrectedSpace(at: point, typed: made.correction.record, shown: made.correction.replacement)
+                }
             } else {
                 wordTaps.noteSpace(at: point)
                 // The word kept as typed keeps its rivals for a retroactive repair at the next word.
@@ -1119,6 +1128,7 @@ final class KeyboardEditor {
     /// the old geometry, so they become none; its characters stay.
     func layoutChanged() {
         wordTaps.forgetPoints()
+        spaceTap = nil
         // So for the record a revert would restore.
         pendingRevert?.correction.record.forgetPoints()
     }
@@ -1416,13 +1426,19 @@ final class KeyboardEditor {
             return (0, text)
         case .space:
             switch typing.spaceEdit(before: before, at: timestamp) {
-            case .space: return (0, " ")
+            case .space:
+                spaceTap = point
+                return (0, " ")
             case .replaceSpaceWithPeriod:
                 // A second space tapped where a bottom-row letter's tap lands may be that letter ("to buy" typed as
                 // "to  uy"): it is a space, not the double space's period, where autocorrect runs (ARCHITECTURE.md,
-                // "Word autocorrect", Accidental spaces).
+                // "Word autocorrect", Accidental spaces). Not when it lands where the first did: a double tap of the space
+                // bar's top edge is meant.
+                let first = spaceTap
+                spaceTap = nil
                 if let point, let setup = autocorrect(), setup.corrects,
-                   setup.corrector.spaceTapMayBeLetter(x: point.x, y: point.y, keys: setup.keys) {
+                   setup.corrector.spaceTapMayBeLetter(x: point.x, y: point.y, keys: setup.keys),
+                   !Self.isSameSpaceTap(point, first, keys: setup.keys) {
                     return (0, " ")
                 }
                 return (1, ". ")
@@ -1436,6 +1452,13 @@ final class KeyboardEditor {
         case .shift, .layer, .nextKeyboard:
             return (0, "")
         }
+    }
+
+    /// Whether a double space's second tap landed where its first did, within half a letter pitch: a deliberate double tap.
+    /// False without a first point or a letter pitch.
+    static func isSameSpaceTap(_ second: TapPoint, _ first: TapPoint?, keys: [PlacedKey]) -> Bool {
+        guard let first, let pitch = KeyboardLayout.letterPitch(in: keys) else { return false }
+        return hypot(second.x - first.x, second.y - first.y) < 0.5 * pitch
     }
 
     /// Autocorrect's model loaded (or went): the strip follows the word being typed, or the next words, with it. A word

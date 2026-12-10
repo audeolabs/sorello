@@ -36,6 +36,7 @@ enum SpaceCorrectionTests {
             ("theRecordKeepsAWordCorrectedAtItsSpace", testTheRecordKeepsAWordCorrectedAtItsSpace),
             ("aMergeAfterACorrectionReplacesWhatWasShown", testAMergeAfterACorrectionReplacesWhatWasShown),
             ("aSplitOfThreeLettersTypedWithACapitalIsNotMade", testASplitOfThreeLettersTypedWithACapitalIsNotMade),
+            ("aCorrectionAcrossASpaceKeepsNoWordAsTyped", testACorrectionAcrossASpaceKeepsNoWordAsTyped),
         ]
     }
 
@@ -856,6 +857,59 @@ enum SpaceCorrectionTests {
         reverted.tap("ner")
         reverted.press(.space)
         TestSupport.expectEqual(reverted.text, "x di ner ")
+    }
+
+    /// A commit that corrected across a space (a retroactive repair, a moved space) keeps no word as typed with its space:
+    /// its record owns only the second word, so a later merge would delete the first word too ("one of them" then "selves"
+    /// must never lose "of"). After a merge no word is finished: a Delete of its space takes nothing back, and the next word
+    /// merges with nothing.
+    private static func testACorrectionAcrossASpaceKeepsNoWordAsTyped() {
+        let point = TapPoint(x: 160, y: 171)
+        // "one if them" repaired to "one of them" at the space after "them", then "selves".
+        let repaired = AutocorrectRig.typingASpace(after: "x", corrections: [:])
+        repaired.corrector.reviewRivals = ["if": [RetroactiveCandidate(form: "of", logOdds: log(2), isTwin: false)]]
+        repaired.corrector.repairs = ["if them": "of"]
+        repaired.corrector.merges = ["them selves": "themselves", "if selves": "ifselves", "of them selves": "themselves"]
+        for word in ["one", "if", "them"] {
+            repaired.tap(word)
+            repaired.tapSpace(at: point)
+        }
+        TestSupport.expectEqual(repaired.text, "x one of them ")
+        TestSupport.expectEqual(repaired.editor.wordTaps.finished?.corrected, nil)
+        TestSupport.expectEqual(repaired.editor.wordTaps.finished?.space, nil)
+        let asked = repaired.corrector.mergeCalls.count
+        repaired.tap("selves")
+        repaired.tapSpace(at: point)
+        TestSupport.expectEqual(repaired.text, "x one of them selves ")
+        TestSupport.expect(repaired.corrector.mergeCalls.count == asked,
+                           "merged across a repair: \(repaired.corrector.mergeCalls.dropFirst(asked))")
+        // "th ecar" with the space moved to "the car", then "s": nothing is finished, nothing merges with "s".
+        let moved = AutocorrectRig.typingASpace(after: "x", corrections: [:])
+        moved.corrector.merges = ["th ecar": "the car", "ecar s": "ecars", "car s": "cars"]
+        moved.tap("th")
+        moved.tapSpace(at: point)
+        moved.tap("ecar")
+        moved.tapSpace(at: point)
+        TestSupport.expectEqual(moved.text, "x the car ")
+        TestSupport.expectEqual(moved.editor.wordTaps.finished, nil)
+        moved.tap("s")
+        moved.tapSpace(at: point)
+        TestSupport.expectEqual(moved.text, "x the car s ")
+        TestSupport.expectEqual(moved.corrector.mergeCalls.map(\.previous), ["th"])
+        // A Delete of the space after the moved space's words, once the revert is gone, takes no word back.
+        let deleted = AutocorrectRig.typingASpace(after: "x", corrections: [:])
+        deleted.corrector.merges = ["th ecar": "the car"]
+        deleted.tap("th")
+        deleted.tapSpace(at: point)
+        deleted.tap("ecar")
+        deleted.tapSpace(at: point)
+        deleted.tap("s")
+        deleted.heldDelete()
+        deleted.heldDelete()
+        TestSupport.expectEqual(deleted.text, "x the car")
+        TestSupport.expect(!deleted.editor.wordTaps.owned, "the moved space's word was taken back")
+        TestSupport.expect(deleted.strip == nil || deleted.strip?.candidates.contains("th ecar") == false,
+                           "the merge came back: \(String(describing: deleted.strip))")
     }
 
     /// A split of three letters typed with a capital is not made ("Ina" stays), in the commit and the strip; lowercase it is.

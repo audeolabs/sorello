@@ -4547,10 +4547,14 @@ make, swipe, dictation, undo, or hiding and showing (except as below).
   spaces"). It goes wherever the finished word goes (anything that clears,
   restarts or reopens the record: a Delete of the space reopens the word the
   correction put in, without it), and with the points when the keys move. A
-  space typed any other way (another layer, VoiceOver, a strip choice, a merge
-  across a space) has none, and neither has a space typed again after a Delete
-  of the word's space took it back (`WordTapRecord.respaced`): that space was
-  meant.
+  space typed any other way (another layer, VoiceOver, a strip choice) has
+  none, and neither has a space typed again after a Delete of the word's space
+  took it back (`WordTapRecord.respaced`): that space was meant. Nor has the
+  space of a commit that corrected across a space (a merge, a moved space or a
+  retroactive repair): it keeps no word as typed, as its record owns only the
+  second word ("one if them" repaired to "one of them" never merges "them" on
+  across "of"), and after a merge no word is finished
+  (`WordTapRecord.forgetFinished`).
 - **Deletion.** Delete within the word removes its last characters. Deleting
   past the word's start, or any other edit, leaves no word owned until the
   keyboard's next own separator, with one exception:
@@ -5019,6 +5023,10 @@ bottom-row letter's tap landing on the space bar ("deli ate", "a out" →
   double space's period, where autocorrect runs: "to buy" with the b on the
   space bar went out as "to. uy". On the benchmark's dev split 14 of 8,991
   messages got such a period; the rule took 2 words and 2 sentences back.
+  Not when it lands within half a letter pitch of the first space's tap
+  (`KeyboardEditor.isSameSpaceTap`): a double tap of the space bar's top edge
+  in one place is meant, and types the period. A first space without a point
+  (another key) decides nothing.
 
 **Retroactive repair** (`WordCorrecting.retroactiveRivals`, `retroactive`;
 `WordAutocorrect.review`'s `retroactive`). Before the next word is typed
@@ -5634,14 +5642,16 @@ in-keyboard dictation (`TypingModelMemoryPolicy`, reloading on the next
 `viewWillAppear`, or when that dictation ends with the keyboard shown). The
 shared corrector's context caches (`forgetContext()`) are dropped whenever a
 keyboard appears, hides, receives a memory warning, starts an in-keyboard
-dictation, or deallocates.
+dictation, moves to another field, or deallocates.
 A correction runs on the main thread at the commit key.
 
-**Privacy.** The context (with the shared corrector's ranking of every form
-for the last one), the word, its points (the space tap's included), the strip's words (the next words
+**Privacy.** The context (with the shared corrector's read-out of the word
+model for the last one, the values the model computes for it: for the LSTM
+one per output class), the word, its points (the space tap's included), the strip's words (the next words
 included), the reverted words and a "Never correct" offer stay in memory only
 (never on disk). The shared corrector's context caches are dropped whenever a
-keyboard appears, hides, receives a memory warning, starts an in-keyboard dictation, or deallocates, and the per-controller state is
+keyboard appears, hides, receives a memory warning, starts an in-keyboard dictation, moves to another field, or
+deallocates, and the per-controller state is
 dropped when the keyboard hides (the reverted words when the instance ends;
 the word being typed, without its points, and a digest of the text around it
 until the keyboard appears again, "Hiding" above). None of it is ever logged,

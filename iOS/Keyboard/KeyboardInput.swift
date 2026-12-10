@@ -250,8 +250,9 @@ final class KeyboardInput: KeyAreaViewDelegate {
     private func fieldChanged(to field: UUID?) {
         if deleteKey.fieldChanged(to: field) { endDeleteRepeat() }
         keyArea?.fieldChanged(to: field)
-        // The prior's cache holds the old field's text.
+        // The prior's cache and the corrector's context caches hold the old field's text.
         tapPrior?.clear()
+        autocorrect?.corrector.forgetContext()
         updateTouchModes()
     }
 

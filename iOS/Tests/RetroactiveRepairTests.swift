@@ -552,15 +552,16 @@ enum RetroactiveRepairTests {
 
     /// A second space tapped where a bottom-row letter's tap lands (the corrector says so: `spaceTapMayBeLetter`) is a space,
     /// not the double space's period, where autocorrect runs; anywhere else, without a point, or with autocorrect off, the
-    /// period as before. On the corrector, only the space bar's top below a letter.
+    /// period as before. A second tap within half a letter pitch of the first is a deliberate double tap: the period. On the
+    /// corrector, only the space bar's top below a letter.
     private static func testASecondSpaceOnALettersEdgeIsNoPeriod() {
         let high = TapPoint(x: 220, y: 171), low = TapPoint(x: 220, y: 200)
-        func typed(_ second: TapPoint?, enabled: Bool = true) -> String {
+        func typed(_ second: TapPoint?, first: TapPoint? = TapPoint(x: 200, y: 195), enabled: Bool = true) -> String {
             let rig = AutocorrectRig.typingASpace(after: "x", corrections: [:])
-            rig.corrector.letterSpaces = [high]
+            rig.corrector.letterSpaces = [high, TapPoint(x: 224, y: 172)]
             rig.enabled = enabled
             rig.tap("to")
-            rig.tapSpace(at: TapPoint(x: 200, y: 195))
+            if let first { rig.tapSpace(at: first) } else { rig.press(.space) }
             if let second { rig.tapSpace(at: second) } else { rig.press(.space) }
             return rig.text
         }
@@ -568,6 +569,17 @@ enum RetroactiveRepairTests {
         TestSupport.expectEqual(typed(low), "x to. ")
         TestSupport.expectEqual(typed(nil), "x to. ")
         TestSupport.expectEqual(typed(high, enabled: false), "x to. ")
+        // The space bar's top edge double tapped in one place: meant, the period.
+        TestSupport.expectEqual(typed(high, first: high), "x to. ")
+        TestSupport.expectEqual(typed(TapPoint(x: 224, y: 172), first: high), "x to. ")
+        // A first tap a letter away, or without a point: the second is still a letter's slip.
+        TestSupport.expectEqual(typed(high, first: TapPoint(x: 120, y: 171)), "x to  ")
+        TestSupport.expectEqual(typed(high, first: nil), "x to  ")
+        let pitch = KeyboardLayout.letterPitch(in: AutocorrectRig.keys) ?? 0
+        TestSupport.expect(KeyboardEditor.isSameSpaceTap(TapPoint(x: 100 + 0.49 * pitch, y: 10), TapPoint(x: 100, y: 10),
+                                                         keys: AutocorrectRig.keys), "within half a pitch")
+        TestSupport.expect(!KeyboardEditor.isSameSpaceTap(TapPoint(x: 100 + 0.51 * pitch, y: 10), TapPoint(x: 100, y: 10),
+                                                          keys: AutocorrectRig.keys), "beyond half a pitch")
         let corrector = AutocorrectCoreTests.make([("to", 1)], ["to": 0.1])
         let spaceBar = keys.first { $0.action == .space }!.frame
         let b = keys.first { $0.action == .character("b") }!.frame

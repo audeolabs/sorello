@@ -132,14 +132,22 @@ struct WordTapRecord: Equatable, Sendable {
     /// The space after the `finished` word was typed by a commit key that corrected the word: `typed`, the record as it
     /// was before that commit (owning the word as typed, letters with their points), the text the correction put in
     /// (`shown`, ending with the finished word) and the space bar's tap `point` stay with the finished word, as `noteSpace`
-    /// keeps a point, for a merge of the word as typed. Nothing without a point, for a space typed again after a Delete of
-    /// the word's first (`respaced`), or for a correction across a space (a merge).
+    /// keeps a point, for a merge of the word as typed. Nothing without a point or for a space typed again after a Delete of
+    /// the word's first (`respaced`). Never called for a correction across a space (a merge or a retroactive repair), whose
+    /// record owns only the second word.
     mutating func noteCorrectedSpace(at point: TapPoint?, typed record: WordTapRecord, shown: String) {
         guard let point, owned, entries.isEmpty, boundary == " ", let word = finished, !word.respaced, record.owned,
               !record.entries.isEmpty, !record.text.contains(" "), shown.hasSuffix(String(word.entries.map(\.character)))
         else { return }
         finished?.space = point
         finished?.corrected = Finished.Corrected(entries: record.entries, boundary: record.boundary, shown: shown)
+    }
+
+    /// No word is finished (after a merge, ARCHITECTURE.md, "Word autocorrect", Accidental spaces): a Delete of the space
+    /// takes nothing back, and the next commit key neither merges across it nor repairs the word before. The owned word
+    /// stays.
+    mutating func forgetFinished() {
+        finished = nil
     }
 
     /// Unowned and empty.
