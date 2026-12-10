@@ -140,6 +140,8 @@ in a later version. Each is off until you turn it on, and turning it off puts th
   Sorello then listens for those too and writes the word in their place, up to four per word. Don't list an
   ordinary word there, since it would be replaced wherever you say it. Turning the experiment off hides the
   spellings and stops using them, but keeps them, so they are back when you turn it on again.
+- **Meeting transcripts.** Sorello writes down a call as you and the other side; see
+  [Meeting transcripts](#meeting-transcripts).
 
 ### Other settings
 
@@ -209,6 +211,33 @@ it. Both shortcuts can be changed on the Shortcuts screen.
 Each note's folder also keeps the recording itself, `recording.mov`, so notes can take some room. They are kept on
 this Mac, in Sorello's folder in Application Support, and only the newest 20. Sorello sends them nowhere.
 
+## Meeting transcripts
+
+A Labs experiment. Sorello writes down a call as it happens, as two speakers: what you say into the microphone is
+"Me", and everything your Mac plays is "Them". It uses the same speech model, on this Mac; nothing leaves it, and no
+audio is kept.
+
+Turn on **Meeting transcripts** in Labs. Settings then has a Meeting screen, and the menu has Meeting Transcript…,
+which opens it. Press Start there; a meeting never starts by itself. Start needs the speech model and two
+permissions, and asks for each permission the first time: the microphone, and Screen & System Audio Recording, which
+is how macOS lets an app hear what the Mac plays. Sorello reads no picture of your screen. If something is missing,
+the screen says what, and Open Settings or Download… leads to the fix. Without the model, nothing is asked for.
+
+Wear headphones. Without them, the other side comes out of the speakers into your microphone and is written twice,
+as Them and again as Me. With "Only my voice" on and your voice enrolled, Me keeps only your voice, so the other
+side isn't written as you; a meeting never teaches your voice profile anything.
+
+A line appears, with its time and speaker, when someone starts talking, and its words follow when they pause. Stop
+ends listening, and finishes the lines still being written; Resume carries on in the same transcript. Copy puts the
+transcript on the clipboard, and Save… writes it to a text file named for when the meeting began. Clear… forgets it.
+You can look at other screens, close Settings, or dictate meanwhile, and the meeting is still heard; what you
+dictate is said aloud, so it is in the meeting too. Locking the Mac or letting it sleep stops listening, and so do
+four hours of it; Resume goes on.
+
+Everything your Mac plays is Them, a video in another tab as much as the call; only Sorello's own sounds are left
+out. The transcript is kept in memory only, until you clear it, quit Sorello or turn the experiment off. It is not
+in the Run Log, and only Save… writes it anywhere.
+
 ## When something is wrong
 
 The menu's first line says what is wrong, and the command under it leads to the fix.
@@ -244,7 +273,8 @@ analytics or crash reporting. It makes two kinds of network connection:
   and version. An update is installed only if its signature matches the key in the app.
 
 Your audio and transcripts are kept only in the Run Log and in screen notes you make, on this Mac. A file you transcribe is read where it is,
-and its text stays in memory until you close Settings, unless you save it. To fit the words, Sorello reads up to
+and its text stays in memory until you close Settings, unless you save it. A meeting's transcript stays in memory
+until you clear it, quit Sorello or turn the experiment off, unless you save it. To fit the words, Sorello reads up to
 16 characters either side of the cursor, and to offer a dictionary word it watches what it pasted for up to a
 minute. It never reads a password field, and what it reads stays in memory only while it is needed. What you had
 copied is held in memory for about a second while Sorello pastes.

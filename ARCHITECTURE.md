@@ -1727,7 +1727,8 @@ the model the app has downloaded, whether the app is running or not.
   the main window keeps its size in every stage. `Sorello --self-test
   --meeting [--model <dir>] [--cpu] <me.wav> <them.wav>` runs the real
   runtime, engine and turn detector with the two files played at the
-  pace they were spoken in place of the stream, prints each line as it
+  pace they were spoken in place of the stream, pressing Start on the
+  screen's own model once the engine has prepared, prints each line as it
   is written and the transcript at the end, and exits 0 when each speaker
   has at least one line. It needs no permission. The real capture needs
   both permissions, so it is checked by hand: Start with each permission
@@ -2449,7 +2450,8 @@ the stream held.
   for the meeting's beginning, such as "Meeting 2026-12-09 14.03.txt".
   Both are unavailable while a line has no text yet.
 - **The text** is a heading, "Meeting transcript, " and the date and time
-  the meeting began; a blank line; then, in order, one line for each
+  the meeting began in the user's time zone, such as "Meeting transcript,
+  2026-12-09 14:03"; a blank line; then, in order, one line for each
   turn with text: its time in brackets, its speaker's name, a colon and
   its text, such as "[0:07] Me: Shall we begin?". Each line ends in a
   newline. A time is whole seconds since the meeting began, rounded down:
