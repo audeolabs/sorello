@@ -28,6 +28,10 @@ enum SpaceCorrectionTests {
             ("partsTypedWithAnApostropheKeepIt", testPartsTypedWithAnApostropheKeepIt),
             ("aRunOfThreeCommonWordsSplitsIntoThem", testARunOfThreeCommonWordsSplitsIntoThem),
             ("aRunWithATypoInOneWordSplits", testARunWithATypoInOneWordSplits),
+            ("aLongRunWithATypoSplitsWhileAnExactCompoundStays", testALongRunWithATypoSplitsWhileAnExactCompoundStays),
+            ("aSlippedSpaceWithATypoSplitsAndPrefersExactSlipped", testASlippedSpaceWithATypoSplitsAndPrefersExactSlipped),
+            ("anApostropheInTheExactHalfOfATypoSplitIsKept", testAnApostropheInTheExactHalfOfATypoSplitIsKept),
+            ("aLongExactRunSplitsAndTypoSplitRespectsFullSingleWord", testALongExactRunSplitsAndTypoSplitRespectsFullSingleWord),
             ("threeLetterRunsSplitOnlyIntoShortFunctionWords", testThreeLetterRunsSplitOnlyIntoShortFunctionWords),
             ("aSpaceForNoLetterMerges", testASpaceForNoLetterMerges),
             ("twoCommonWordsMergeOnlyAtTheCommonPairRatio", testTwoCommonWordsMergeOnlyAtTheCommonPairRatio),
@@ -665,6 +669,98 @@ enum SpaceCorrectionTests {
         let short = AutocorrectCoreTests.make([("thank", 200), ("to", 200)], ["thank": 0.2, "to": 0.1], unknown: 1e-4,
                                               byPrevious: ["thank": ["to": 0.9]])
         TestSupport.expectEqual(split(short, "", "thanktp"), nil)
+    }
+
+    /// Above `typoSplitLength` (6), a run that has no exact omitted-space split into two common words gets a length credit of
+    /// `typoSplitCredit` per letter (capped at `typoSplitMaxCredit`), so longer content-word runs with a typo ("keyboardtodat",
+    /// "keybpardtoday") split while a short 6-letter run at the same word probabilities stays kept, and an exact two-word
+    /// compound ("facetime") is never rewritten into a typo split when kept.
+    private static func testALongRunWithATypoSplitsWhileAnExactCompoundStays() {
+        TestSupport.expectEqual(Autocorrector.typoSplitCredit, 2.0)
+        TestSupport.expectEqual(Autocorrector.typoSplitMaxCredit, 14.0)
+        let entries = [("keyboard", 120), ("today", 150), ("see", 150), ("how", 150),
+                       ("face", 150), ("time", 150), ("fast", 150)]
+        // With AutocorrectParams.standard (logOOV = log 1e-3, unknown = 1e-3), P(w1) * P(w2 | w1) = 5e-4 is too low for a
+        // 6-letter typo split (credit 0), and clears the 13-letter length credit (14 nats).
+        let probs = ["keyboard": 0.01, "today": 0.05, "see": 0.01, "how": 0.05,
+                     "face": 1e-4, "time": 1e-4, "fast": 0.5]
+        let corrector = AutocorrectCoreTests.make(entries, probs, unknown: 1e-3,
+                                                  byPrevious: ["keyboard": ["today": 0.05], "see": ["how": 0.05],
+                                                               "face": ["time": 1e-4], "fast": ["time": 0.5]])
+        TestSupport.expectEqual(split(corrector, "", "keyboardtodat"), "keyboard today")
+        TestSupport.expectEqual(split(corrector, "", "keybpardtoday"), "keyboard today")
+        // Same word probabilities at 6 letters: no length credit, stays kept.
+        TestSupport.expectEqual(split(corrector, "", "seehwo"), nil)
+        // Exact common compound ("face" + "time") kept by Tier 1 is never turned into a typo split ("fast time").
+        TestSupport.expectEqual(split(corrector, "", "facetime"), nil)
+    }
+
+    /// A bottom-row letter over the space bar tapped for the space with a typo in one common half ("keyboardntodat" → "keyboard
+    /// today") splits, respecting `slipOverLetters` over a letter-preserving typo split and never dropping a letter off the
+    /// bottom row ("keyboardqtodat"). An exact slipped-space split of two common words ("withdrawalnslip" → "withdrawal slip")
+    /// shares the same length budget so it always beats inventing a typo ("withdrawals slip").
+    private static func testASlippedSpaceWithATypoSplitsAndPrefersExactSlipped() {
+        let entries = [("keyboard", 120), ("today", 150), ("withdrawal", 100), ("withdrawals", 100), ("slip", 120),
+                       ("then", 200), ("the", 200), ("game", 160)]
+        let probs = ["keyboard": 0.01, "today": 0.05, "withdrawal": 0.01, "withdrawals": 0.01, "slip": 0.05,
+                     "then": 0.05, "the": 0.05, "game": 0.05]
+        let corrector = AutocorrectCoreTests.make(entries, probs, unknown: 1e-3,
+                                                  byPrevious: ["keyboard": ["today": 0.05],
+                                                               "withdrawal": ["slip": 0.01],
+                                                               "withdrawals": ["slip": 0.05],
+                                                               "then": ["game": 0.1], "the": ["game": 0.2]])
+        TestSupport.expectEqual(split(corrector, "", "keyboardntodat"), "keyboard today")
+        // Non-bottom-row letter ('q') is never dropped as a slipped space in a typo split.
+        TestSupport.expectEqual(split(corrector, "", "keyboardqtodat"), nil)
+        // Exact slipped-space split beats a 1-typo slipped-space reading.
+        TestSupport.expectEqual(split(corrector, "", "withdrawalnslip"), "withdrawal slip")
+        // Letter-preserving typo split ("then game") beats a slipped-space one ("the game") when the slip lacks `slipOverLetters`.
+        TestSupport.expectEqual(split(corrector, "", "tehngame"), "then game")
+    }
+
+    /// A typo split keeps an apostrophe typed in its exact half ("i'mgoign" → "i'm going", "i'mbgoign" → "i'm going"), and
+    /// never fuzzy-matches a half that carries an apostrophe.
+    private static func testAnApostropheInTheExactHalfOfATypoSplitIsKept() {
+        let entries = [("i'm", 200), ("going", 200), ("don't", 200), ("know", 200)]
+        let probs = ["i'm": 0.05, "going": 0.05, "don't": 0.05, "know": 0.05]
+        let corrector = AutocorrectCoreTests.make(entries, probs, unknown: 1e-4,
+                                                  byPrevious: ["i'm": ["going": 0.5], "don't": ["know": 0.5]])
+        TestSupport.expectEqual(split(corrector, "", "i'mgoign"), "i'm going")
+        TestSupport.expectEqual(split(corrector, "", "don'tknwo"), "don't know")
+        var slipped = taps("i'mbgoign")
+        slipped[3] = low("b")
+        TestSupport.expectEqual(split(corrector, "", "i'mbgoign", slipped), "i'm going")
+        // Apostrophe inside the mistyped half: not typo-split.
+        TestSupport.expectEqual(split(corrector, "", "i'mgoi'ng"), nil)
+    }
+
+    /// Above `longSplitLength` (11), an exact omitted-space run ("batterycharge") gets `longSplitCredit` per letter (capped at
+    /// `longSplitMaxCredit`) while a shorter 10-letter compound ("smartwatch") keeps the flat bar. A typo split competes against
+    /// the full single-word score (including the built-in spelling channel), so a misspelled single word ("independant" →
+    /// "independent") is never split into two words ("in dependent").
+    private static func testALongExactRunSplitsAndTypoSplitRespectsFullSingleWord() {
+        TestSupport.expectEqual(Autocorrector.longSplitLength, 11)
+        TestSupport.expectEqual(Autocorrector.longSplitCredit, 1.5)
+        TestSupport.expectEqual(Autocorrector.longSplitMaxCredit, 8.0)
+        let entries = [("battery", 130), ("charge", 130), ("smart", 130), ("watch", 130)]
+        // With AutocorrectParams.standard (logOOV = log 1e-3, unknown = 1e-3, pOmit = 0.01), P(w1) * P(w2) = 1e-4 gives
+        // odds 1.0 (< marginOOV 3), so 10-letter "smartwatch" stays kept while 13-letter "batterycharge" gets 3.0 nats of
+        // length credit and splits.
+        let probs = ["battery": 0.01, "charge": 0.01, "smart": 0.01, "watch": 0.01]
+        let exact = AutocorrectCoreTests.make(entries, probs, unknown: 1e-3,
+                                              byPrevious: ["battery": ["charge": 0.01], "smart": ["watch": 0.01]])
+        TestSupport.expectEqual(split(exact, "", "batterycharge"), "battery charge")
+        TestSupport.expectEqual(split(exact, "", "smartwatch"), nil)
+        // With refinements on, "independant" has a strong single-word spelling correction ("independent"); a typo split
+        // ("in dependent") must not steal it even though "independent" is a non-neighbor vowel substitution ('a' for 'e').
+        let lex = AutocorrectCoreTests.lexicon([("independent", 150), ("dependent", 130), ("in", 220)])
+        let lm = AutocorrectCoreTests.FakeModel(["independent": 0.02, "dependent": 0.01, "in": 0.1], unknown: 1e-3,
+                                                byPrevious: ["in": ["dependent": 0.01]])
+        let refined = Autocorrector(lexicon: lex, model: lm, touch: AutocorrectCoreTests.touch, guards: .standard, refinements: .standard)
+        let review = refined.review(context: "", word: "independant", points: taps("independant"), keys: keys,
+                                    params: .standard, limit: 3)
+        TestSupport.expectEqual(review.correction, "independent")
+        TestSupport.expectEqual(review.split, nil)
     }
 
     /// A run of three letters splits only into "a" or "i" and a short function word (`shortSplitWords`), its space left out,

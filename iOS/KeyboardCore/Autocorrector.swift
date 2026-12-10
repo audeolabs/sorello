@@ -215,7 +215,8 @@ final class Autocorrector: WordCorrecting {
         }
         let split = bestSplit(typed, known: known, search: search, words: words, params: p, constants: constants, keep: keep,
                               single: { hasScored ? self.splitRival(search: search, typed: typed, own: own, constants: constants)
-                                  : -.infinity })
+                                  : -.infinity },
+                              fullSingle: { hasScored ? self.fullSingleRival(own: own) : -.infinity })
         let spelled: [String]
         if known || limit <= 0 {
             spelled = []
@@ -583,7 +584,8 @@ final class Autocorrector: WordCorrecting {
             if keep.isFinite {
                 split = bestSplit(typed, known: known, search: search, words: words, params: p, constants: constants, keep: keep,
                                   single: { hasScored ? self.splitRival(search: search, typed: typed, own: own, constants: constants)
-                                      : -.infinity })
+                                      : -.infinity },
+                                  fullSingle: { hasScored ? self.fullSingleRival(own: own) : -.infinity })
                 let suggestions = hasScored ? rankedSuggestions(keep: keep, own: own, limit: limit) : []
                 let spellingCandidates = known ? [] : search.candidates.matches.map { ($0.node, $0.distance) }
                 let key = WordCacheKey(context: context, word: word, points: points, keys: keys, params: p)
@@ -733,6 +735,16 @@ final class Autocorrector: WordCorrecting {
     static let typoPartLength = 3
     /// The odds a split with a typo needs against keeping the run and against the best single-word correction: 10.
     static let typoSplitRatio = 10.0
+    /// Above this letter count (12 letters or more, leaving 8–11 letter brand and tech compounds untouched), an exact
+    /// omitted-space split lowers its keep bar by `longSplitCredit` per extra letter, capped at `longSplitMaxCredit`.
+    static let longSplitLength = 11
+    static let longSplitCredit = 1.5
+    static let longSplitMaxCredit = 8.0
+    /// Above `typoSplitLength` (6 letters, excluding any slipped space letter), a run with no exact omitted-space split into
+    /// two common words lowers its keep bar by `typoSplitCredit` per extra letter (capped at `typoSplitMaxCredit`), for both
+    /// exact slipped-space splits of two common words and typo splits.
+    static let typoSplitCredit = 2.0
+    static let typoSplitMaxCredit = 14.0
     /// The least lexicon frequency (0–255) of each word in a three-word split or a split with a typo: about the 30,000
     /// commonest forms of bundle b34's 157,373.
     static let commonFrequency = 80
@@ -761,7 +773,7 @@ final class Autocorrector: WordCorrecting {
     /// come from the context's read-out when it has one, and a reading too unlikely to reach its bar is never followed by a
     /// model call for the words after it. `single` is read only when there is a split to weigh.
     private func bestSplit(_ typed: Typed, known: Bool, search: Search, words: [String], params p: AutocorrectParams,
-                           constants: Constants, keep: Double, single: () -> Double) -> String? {
+                           constants: Constants, keep: Double, single: () -> Double, fullSingle: () -> Double) -> String? {
         let n = typed.codes.count
         let short = n == 3 && typed.bytes.count == 3
         guard n >= Self.splitLength || short, !known, p.lmWeight > 0, keep.isFinite, constants.match.isFinite else { return nil }
@@ -774,6 +786,13 @@ final class Autocorrector: WordCorrecting {
             let over = best + log(Self.splitOverCorrection)
             let value = (max(keep + max(constants.thresholdOOV, short ? log(Self.shortSplitRatio) : -.infinity), over), over, best)
             weighed = value
+            return value
+        }
+        var fullWeighed: Double?
+        func fullRival() -> Double {
+            if let fullWeighed { return fullWeighed }
+            let value = fullSingle()
+            fullWeighed = value
             return value
         }
         var matched = 0.0
@@ -843,11 +862,11 @@ final class Autocorrector: WordCorrecting {
         // it beats the first by `slipOverLetters` ("socall" stays "so call", not "so all"), as long as the first comes within
         // that of the bar.
         var best: (ids: [Int], score: Double)?
+        var exactLetters: (ids: [Int], score: Double)?
         if !splits.isEmpty {
             let (bar, over, _) = limits()
             guard bar.isFinite else { return nil }
             let lettersFloor = bar - log(Self.slipOverLetters)
-            var letters: (ids: [Int], score: Double)?
             var slipped: (ids: [Int], score: Double)?
             for split in splits {
                 if split.slipped {
@@ -856,12 +875,12 @@ final class Autocorrector: WordCorrecting {
                         slipped = found
                     }
                 } else if let found = bestReading(split.parts, channel: split.channel, words: words, floor: lettersFloor,
-                                                  above: letters?.score ?? -.infinity, params: p) {
-                    letters = found
+                                                  above: exactLetters?.score ?? -.infinity, params: p) {
+                    exactLetters = found
                 }
             }
-            best = letters.flatMap { $0.score >= bar && $0.score > over ? $0 : nil }
-            if let slipped, slipped.score >= (letters?.score ?? -.infinity) + log(Self.slipOverLetters) { best = slipped }
+            best = exactLetters.flatMap { $0.score >= bar && $0.score > over ? $0 : nil }
+            if let slipped, slipped.score >= (exactLetters?.score ?? -.infinity) + log(Self.slipOverLetters) { best = slipped }
         }
         // Three words, both spaces left out.
         if n >= Self.threeWordLength, constants.omit.isFinite {
@@ -886,27 +905,108 @@ final class Autocorrector: WordCorrecting {
             }
             if let three { best = three }
         }
-        // Two words with a typo in one of them.
-        if best == nil, n >= Self.typoSplitLength, constants.omit.isFinite, typed.bytes.count == n {
+        // An exact omitted-space split into two common words (a compound like "cloudflare" or "smartwatch") is never
+        // reopened by the looser slipped-space or typo-split budget.
+        let hasExactCommonSplit = splits.contains { split in
+            !split.slipped && split.parts.allSatisfy { choices in
+                choices.contains { lexicon.frequency(ofFormAt: $0.id) >= Self.commonFrequency }
+            }
+        }
+        // Long exact two-word runs (12+ letters) and exact slipped-space runs of two common words (without an exact compound).
+        if best == nil, !splits.isEmpty, n > Self.longSplitLength || (!hasExactCommonSplit && n - 1 > Self.typoSplitLength) {
+            let (bar, over, single) = limits()
+            guard bar.isFinite else { return nil }
+            let rival = max(single, fullRival())
+            if n > Self.longSplitLength {
+                let credit = min(Self.longSplitMaxCredit, Self.longSplitCredit * Double(n - Self.longSplitLength))
+                let floor = max(keep - credit + constants.thresholdOOV, rival + log(Self.splitOverCorrection), over)
+                let lettersFloor = floor - log(Self.slipOverLetters)
+                for split in splits where !split.slipped {
+                    if let found = bestReading(split.parts, channel: split.channel, words: words, floor: lettersFloor,
+                                               above: exactLetters?.score ?? -.infinity, params: p) {
+                        exactLetters = found
+                    }
+                }
+                best = exactLetters.flatMap { $0.score >= floor && $0.score > over ? $0 : nil }
+            }
+            if !hasExactCommonSplit, n - 1 > Self.typoSplitLength {
+                let credit = min(Self.typoSplitMaxCredit, Self.typoSplitCredit * Double((n - 1) - Self.typoSplitLength))
+                let floor = max(keep - credit + constants.thresholdOOV, rival + log(Self.typoSplitRatio), over)
+                var slipped: (ids: [Int], score: Double)?
+                for split in splits where split.slipped {
+                    let commonParts = split.parts.map { choices in
+                        choices.filter { lexicon.frequency(ofFormAt: $0.id) >= Self.commonFrequency }
+                    }
+                    guard commonParts.allSatisfy({ !$0.isEmpty }) else { continue }
+                    if let found = bestReading(commonParts, channel: split.channel, words: words, floor: floor,
+                                               above: max(over, slipped?.score ?? -.infinity), params: p) {
+                        slipped = found
+                    }
+                }
+                if let slipped, slipped.score >= (exactLetters?.score ?? -.infinity) + log(Self.slipOverLetters) {
+                    best = slipped
+                }
+            }
+        }
+        // Two common words with a one-edit typo in one of them (omitted space or slipped bottom-row letter over the space bar),
+        // keeping any apostrophe typed in the exact half.
+        if best == nil, !hasExactCommonSplit, n >= Self.typoSplitLength, constants.omit.isFinite {
+            let (bar, over, single) = limits()
+            guard bar.isFinite else { return nil }
+            let rival = max(single, fullRival())
+            let credit = min(Self.typoSplitMaxCredit, Self.typoSplitCredit * Double(max(0, n - Self.typoSplitLength)))
+            let rivalFloor = rival + log(Self.typoSplitRatio)
+            let floor = max(keep - credit + max(constants.thresholdOOV, log(Self.typoSplitRatio)), rivalFloor, over)
+            let lettersFloor = floor - log(Self.slipOverLetters)
+            var lettersBest: (ids: [Int], score: Double)?
             for i in 1 ..< n {
                 let left = common(part(0, i)), right = common(part(i, n))
-                var options: [(parts: [[Choice]], channel: Double)] = []
-                if !left.isEmpty, n - i >= Self.typoPartLength {
+                if !left.isEmpty, n - i >= Self.typoPartLength, !typedPart(i, n).contains(Self.apostrophe) {
                     let fuzzy = typoChoices(typed.codes, i ..< n, search: search, constants: constants)
-                    if !fuzzy.isEmpty { options.append(([left, fuzzy], rows[..<i].reduce(0, +) + constants.omit)) }
-                }
-                if !right.isEmpty, i >= Self.typoPartLength {
-                    let fuzzy = typoChoices(typed.codes, 0 ..< i, search: search, constants: constants)
-                    if !fuzzy.isEmpty { options.append(([fuzzy, right], rows[i...].reduce(0, +) + constants.omit)) }
-                }
-                for option in options {
-                    let (bar, over, single) = limits()
-                    guard bar.isFinite else { return nil }
-                    let floor = max(bar, max(keep, single) + log(Self.typoSplitRatio))
-                    if let found = bestReading(option.parts, channel: option.channel, words: words, floor: floor,
-                                               above: max(over, best?.score ?? -.infinity), params: p) {
-                        best = found
+                    if !fuzzy.isEmpty, let found = bestReading([left, fuzzy], channel: rows[..<i].reduce(0, +) + constants.omit,
+                                                               words: words, floor: lettersFloor,
+                                                               above: max(over, lettersBest?.score ?? -.infinity), params: p) {
+                        lettersBest = found
                     }
+                }
+                if !right.isEmpty, i >= Self.typoPartLength, !typedPart(0, i).contains(Self.apostrophe) {
+                    let fuzzy = typoChoices(typed.codes, 0 ..< i, search: search, constants: constants)
+                    if !fuzzy.isEmpty, let found = bestReading([fuzzy, right], channel: rows[i...].reduce(0, +) + constants.omit,
+                                                               words: words, floor: lettersFloor,
+                                                               above: max(over, lettersBest?.score ?? -.infinity), params: p) {
+                        lettersBest = found
+                    }
+                }
+            }
+            best = lettersBest.flatMap { $0.score >= floor && $0.score > over ? $0 : nil }
+            if n >= Self.typoSplitLength + 1 {
+                let slipCredit = min(Self.typoSplitMaxCredit, Self.typoSplitCredit * Double(max(0, (n - 1) - Self.typoSplitLength)))
+                let slipFloor = max(keep - slipCredit + max(constants.thresholdOOV, log(Self.typoSplitRatio)), rivalFloor, over)
+                var slippedBest: (ids: [Int], score: Double)?
+                for i in 1 ..< n - 1 {
+                    guard search.space[i].isFinite, at[i + 1] == at[i] + 1,
+                          search.layout.aboveSpace[typed.codes[i]] != nil else { continue }
+                    let left = common(part(0, i)), right = common(part(i + 1, n))
+                    let spaceChannel = constants.match + search.space[i]
+                    if !left.isEmpty, n - (i + 1) >= Self.typoPartLength, !typedPart(i + 1, n).contains(Self.apostrophe) {
+                        let fuzzy = typoChoices(typed.codes, (i + 1) ..< n, search: search, constants: constants)
+                        if !fuzzy.isEmpty, let found = bestReading([left, fuzzy], channel: rows[..<i].reduce(0, +) + spaceChannel,
+                                                                   words: words, floor: slipFloor,
+                                                                   above: max(over, slippedBest?.score ?? -.infinity), params: p) {
+                            slippedBest = found
+                        }
+                    }
+                    if !right.isEmpty, i >= Self.typoPartLength, !typedPart(0, i).contains(Self.apostrophe) {
+                        let fuzzy = typoChoices(typed.codes, 0 ..< i, search: search, constants: constants)
+                        if !fuzzy.isEmpty, let found = bestReading([fuzzy, right], channel: rows[(i + 1)...].reduce(0, +) + spaceChannel,
+                                                                   words: words, floor: slipFloor,
+                                                                   above: max(over, slippedBest?.score ?? -.infinity), params: p) {
+                            slippedBest = found
+                        }
+                    }
+                }
+                if let slippedBest, slippedBest.score >= (lettersBest?.score ?? -.infinity) + log(Self.slipOverLetters) {
+                    best = slippedBest
                 }
             }
         }
@@ -971,6 +1071,17 @@ final class Autocorrector: WordCorrecting {
         }
         walk(0, words, [], channel)
         return best
+    }
+
+    /// The best full single-word score in `scored` other than `own` (including built-in spelling and grapheme rewrites),
+    /// −∞ for none. Used by the long-run and typo-split paths so a misspelled single word is never split instead of corrected.
+    private func fullSingleRival(own: Int?) -> Double {
+        let ids = scored.ids, scores = scored.scores
+        var top = -Double.infinity
+        for index in scores.indices where ids[index] != own && scores[index].isFinite && scores[index] > top {
+            top = scores[index]
+        }
+        return top
     }
 
     /// The best single-word score a split must beat (`bestSplit`): the scored forms' (`scored`) best but the word's own, by

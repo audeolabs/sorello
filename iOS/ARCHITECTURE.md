@@ -4913,12 +4913,46 @@ instead ("ofbthe"), become the words:
   and above the best two-word split ("ontheway" → "on the way", "wanttogo"
   → "want to go"). With log `pOmit` twice "ontheway" after "i am" beat
   keeping it by 5 to 1 and "letmeknow" by 3 to 1.
-- **A typo in one word** (`typoSplitLength`, 6 letters or more), only when no
-  split typed exactly wins: two common words, the space left out, one typed
-  exactly and the other (`typoPartLength`, 3 letters or more) one edit from
-  what was typed, scored with that word's correction channel, by
-  `typoSplitRatio` (10) against keeping the run and against the best
-  single-word candidate ("seehwo" → "see how", "dontknwo" → "don't know").
+- **Long runs and a typo in one word.** Keeping a word outside the lexicon
+  pays one flat `logOOV`, whatever its length, while a two-word split pays two
+  word probabilities and its channel penalty, so longer out-of-lexicon runs
+  with content words or a typo fall short of keeping them. When no flat-bar
+  split wins:
+  - **Long exact runs:** above `longSplitLength` (11 letters, so 12 letters or
+    more, leaving 8–11 letter brand and tech compounds untouched), an omitted-space
+    split of two lexicon words lowers its keep bar by `longSplitCredit` (1.5 nats
+    per letter above `longSplitLength`, capped at `longSplitMaxCredit`, 8.0),
+    competing against the full single-word candidate score (including the
+    built-in spelling channel and grapheme rewrites) as well as the motor-only
+    single-word score ("biggerapartment" → "bigger apartment", "batterycharge"
+    → "battery charge").
+  - **Slipped-space runs without an exact compound:** when the run has no
+    omitted-space split into two common words (so it is not a compound like
+    "cloudflare" or "smartwatch"), an exact split taking a bottom-row letter
+    over the space bar for the space between two common words lowers its keep
+    bar by `typoSplitCredit` (2.0 nats per letter of the remaining letters above
+    `typoSplitLength`, capped at `typoSplitMaxCredit`, 14.0), competing against
+    the full single-word score by `typoSplitRatio` (10) and against any
+    letter-preserving split by `slipOverLetters` (20): "withdrawalnslip" →
+    "withdrawal slip", "theyvfinally" → "they finally". Giving exact slipped
+    splits the same length budget as typo splits ensures a zero-typo slipped
+    reading always wins over inventing a typo on top of it.
+  - **A typo in one word** (`typoSplitLength`, 6 letters or more), only when no
+    exact split wins and the run has no omitted-space split into two common
+    words: two common words, with either the space left out or a bottom-row
+    letter over the space bar tapped for the space (still beating any
+    letter-preserving typo split by `slipOverLetters`, 20), one typed exactly
+    (keeping any apostrophe typed in that half: "i'mgoign" → "i'm going",
+    "don'tknwo" → "don't know") and the other (`typoPartLength`, 3 letters or
+    more, without apostrophes) one edit from what was typed, scored with that
+    word's motor correction channel. It lowers its keep bar by `typoSplitCredit`
+    (2.0 nats per letter above `typoSplitLength`, excluding any slipped space
+    letter, capped at `typoSplitMaxCredit`, 14.0), and must beat that keep bar
+    by `max(marginOOV, typoSplitRatio)` and beat the full single-word candidate
+    score by `typoSplitRatio` (10): "seehwo" → "see how", "keyboardtodat" →
+    "keyboard today", "keyboardntodat" → "keyboard today", "thekeybaord" →
+    "the keyboard", while a misspelled single word ("independant", "restaraunt")
+    still corrects as one word.
 - **Three letters** split only into "a" or "i" and a short function word
   (`shortSplitWords`: "am", "in", "of", "to", ...), the space left out, by
   `shortSplitRatio` (25) against keeping the run ("iam" → "I am", "ofa" →
@@ -5110,8 +5144,8 @@ every pair of words with the space at the space bar's centre (388), which
 must neither merge nor have its space moved (a moved space counts as a merge
 for the pairs too). On bundle b34, with the slip onto the letters over the
 space bar, three-word and typo splits, spaces typed for nothing, moved
-spaces and three-letter merges: spaces left out 361 right, 2 wrong;
-letters for the space 383 right, none wrong; merges 123 right, none wrong;
+spaces and three-letter merges: spaces left out 365 right, 2 wrong;
+letters for the space 387 right, none wrong; merges 123 right, none wrong;
 spaces typed inside a word 829 merged right, none wrong; no pair merged or
 moved, high or centred; clean words, slips, names and chat spellings
 unchanged. Chosen on these and on development cases typed through the whole
