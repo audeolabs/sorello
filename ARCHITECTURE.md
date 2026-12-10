@@ -1741,8 +1741,13 @@ the model the app has downloaded, whether the app is running or not.
   during one; both sides on one clock, so lines are in the order they
   were said; nothing playing for a long stretch; the microphone changing
   during one, as a headset connecting; sharing stopped from the system's
-  own menu-bar control; Copy, Save… and Clear…; the experiment turned off
-  during one; and quitting during one.
+  own menu-bar control; the display the stream uses going away during
+  one, by undocking or by closing the lid with an external display;
+  Copy, Save… and Clear…, and Copy and Save… on a meeting started while
+  the model was still preparing; scrolling back through the transcript
+  while listening, where what is being read is not pulled along by new
+  lines; a dictation made while a long turn is being transcribed; the
+  experiment turned off during one; and quitting during one.
 - What tests cannot show is checked by hand on a Mac, on the installed
   build: grant, deny and revoke each permission; rebuild and relaunch;
   hold, double tap, toggle, cancel and Paste Again into a native text
@@ -2238,7 +2243,10 @@ written from this section; no code is taken from another app.
   carries the time it was heard, in seconds since the capture started,
   on one clock for both. Time zero is the first sound of either side to
   arrive, so the other side's first sound may fall a few milliseconds
-  before it.
+  before it. This, and the one second of "Turns", rest on two things
+  only a live run can confirm: that ScreenCaptureKit stamps both sides'
+  sound on one clock, and that neither side arrives more than a second
+  behind the other.
 - **Sound that cannot be read.** A sound buffer that cannot be read or
   converted ends the capture, as the stream stopping by itself does, so
   a side that can no longer be heard is never left silent unnoticed.
@@ -2272,7 +2280,9 @@ Each side is cut into turns on its own, by `TurnDetector`:
 - **A turn ends** at the first of: 0.8 s of unbroken silence; once the
   turn is 20 s long, 0.3 s of unbroken silence; the turn being 30 s long.
   Its length counts from where it began. Speech that goes on past a 30 s
-  cut begins the next turn at once.
+  cut is the start of the next turn: once 0.2 s of it has been heard, as
+  for any turn, that turn begins at the cut, so no sample is lost
+  between the two.
 - **A turn's audio** runs from up to 0.3 s before it began to up to 0.3 s
   after its last speech frame. No sample is in two turns, so a turn that
   begins soon after another gets only what that one did not take.
@@ -2286,7 +2296,7 @@ Each side is cut into turns on its own, by `TurnDetector`:
   any length costs no more than a short one. A side whose
   sound stops arriving is taken to have been silent up to one second
   before the end of the other side's latest sound, so its turn still
-  ends.
+  ends. This second rests on the two assumptions under "One clock".
 - **The end.** When the capture stops, by Stop or by itself, a turn in
   progress ends with the audio it has, and is transcribed like any other.
   A sound not yet long enough to be a turn is nothing.
