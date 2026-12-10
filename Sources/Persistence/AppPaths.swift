@@ -49,10 +49,15 @@ public struct AppPaths: Sendable, Equatable {
     /// Experimental Labs voice-isolation speaker profile (`VoiceIsolation`, local-only, `0600`, excluded from backup).
     public var voiceProfileFile: URL { root.appendingPathComponent("voice-profile.json", isDirectory: false) }
 
-    /// Experimental Labs directory for pin-verified voice-isolation Core ML models. Kept outside `modelsDirectory`
-    /// because `SpeechEngine`'s `ModelStore` garbage-collects unknown entries inside `Models/`.
+    /// Experimental Labs directory for manually placed voice-isolation Core ML models. Kept outside `modelsDirectory`
+    /// and separate from `voiceIsolationPinnedModelsDirectory` so `ModelStore` garbage collection never removes them.
     public var voiceIsolationModelsDirectory: URL {
         root.appendingPathComponent("VoiceIsolationModels", isDirectory: true)
+    }
+
+    /// Experimental Labs `ModelStore` root for pin-verified downloaded voice-isolation bundles.
+    public var voiceIsolationPinnedModelsDirectory: URL {
+        voiceIsolationModelsDirectory.appendingPathComponent("Pinned", isDirectory: true)
     }
 
     /// Creates `root` if it is missing and makes it readable by the user only. Called once at launch, before any

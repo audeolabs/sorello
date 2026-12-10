@@ -145,12 +145,12 @@ import Testing
     }
 
     @Test func aDeferredReportArrivesAfterTheText() async throws {
-        let harness = Harness(session: FakeSession(decision: .filtered([1]), deferReport: true))
+        let harness = Harness(session: FakeSession(decision: .filtered, deferReport: true))
         let stream = harness.engine.openStream(SpeechStreamOptions())
         stream.append([1, 2, 3])
         #expect(try await stream.finish().text == "heard 4")
         var reports = harness.reports.makeAsyncIterator()
-        #expect(await reports.next()?.decision == .filtered([1]))
+        #expect(await reports.next()?.decision == .filtered)
     }
 
     @Test func cancellingStopsEverythingAndReportsNothing() async throws {

@@ -93,6 +93,7 @@ Sendable` without a comment that says which lock or queue makes it safe.
 | `SorelloCommand` | macOS | `FileTranscription`, `SpeechEngine`, `Persistence`, `DictionaryKit`, `TextRules`, `DictationCore` | The `sorello` command: its arguments, finding its app and that app's model and saved rules, its output and exit status |
 | `sorello-command` | executable | `SorelloCommand` | `main` only. Shipped in the app as `Contents/Helpers/sorello` (section 10, "The command") |
 | `ScreenNotes` | pure, Mac only | nothing | Screen notes' rules: marks, keyframes, the summary and the manifest (section 14) |
+| `VoiceIsolation` | macOS | `DictationCore` | Experimental Labs "Only my voice" pipeline: speaker segmentation, voice profile and AS-Norm scoring, streaming overlap separation, speech-engine wrapper, and Core ML runtime (not linked by the iPhone app) |
 | `sorello-transcribe` | executable | `SpeechEngine` | For verification only, never shipped: transcribes files with a model bundle given directly, and downloads the model as the app does |
 
 Rules the compiler enforces through the package graph:
@@ -940,6 +941,13 @@ moved or written over, and its store works without it until it opens.
 
 - **Screen notes**: `ScreenNotes/`, one folder per note, the newest 20
   (section 14).
+- **Voice isolation (Mac Labs)**: `voice-profile.json` (`0600`, excluded
+  from backup: the enrolled voice anchor, per-microphone ring buffer, and
+  optional 72-hour temporary adjustment; never stores audio) and
+  `VoiceIsolationModels/` (manually placed models) plus
+  `VoiceIsolationModels/Pinned/` (the pin-verified downloaded bundle's
+  `ModelStore`, kept outside `Models/` so speech-model garbage collection
+  never touches it).
 
 ## 8. Look and motion
 
@@ -1140,6 +1148,30 @@ which `SorelloSnapshots` writes.
     spellings at all. Spellings already saved stay in `dictionary.json`,
     kept by every edit but deleting their word, for when the experiment is
     on again.
+  - *Only my voice* (`onlyMyVoice`, with sub-setting
+    `separateOverlappingVoices`, default on): Mac-only speaker isolation
+    wrapping only live dictation's `SessionPorts.speech` (never file
+    transcription, screen notes, Run Log retries, or crash recovery).
+    Models download from `voice-isolation.lock.json` only on explicit user
+    action and verify per-file SHA-256 and regular-file bounds under the
+    store lock before loading (same same-user TOCTOU threat model as the
+    speech model); runtime load order is dev-only
+    `SORELLO_VOICE_ISOLATION_DIR` override (ignored in nightly/release
+    builds), verified pinned store, manual `VoiceIsolationModels/`, then
+    app bundle resources. Enrollment records up to 10 s (Finish Early
+    from 4 s), yields to any live dictation, screen note, Escape, system
+    interruption, or main-window close, and discards audio immediately.
+    A suppressed dictation with at least 0.8 s of speech is kept in RAM
+    only (never on disk) for at most 90 s and replaces the session's
+    "Nothing heard" with an offer on the pill (`Transcribe Anyway`,
+    `That Was Me (72 h)`, `Dismiss`), ranked between dictionary
+    suggestions and screen-note notices. Clearing the Run Log, starting a
+    new dictation, turning the experiment off, or quitting drops held
+    audio immediately. Recovered insertion runs directly through the
+    unwrapped engine and inserter outside `reduce` (an intentional
+    exception to the single-state-machine rule so live dictation state
+    stays untouched). Profile adaptation learns from a correlated
+    dictation only when that dictation is pasted, never when discarded.
 - **Setup**: welcome, the speech model, microphone, Accessibility,
   shortcut, and a live test. The model's step is there only when the
   model is not on the Mac as setup opens, or when setup, already open,

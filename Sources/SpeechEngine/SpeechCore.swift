@@ -39,11 +39,18 @@ enum SpeechCore {
     }
 
     /// Bounded reads keep a large encoder out of memory while it is verified.
-    static func sha256(fileURL: URL, chunkSize: Int = 1 << 20) throws -> String {
+    static func sha256(fileURL: URL, chunkSize: Int = 1 << 20, requireRegularNoFollow: Bool = false) throws -> String {
         let bufferSize = max(chunkSize, 1)
-        let fd = open(fileURL.path, O_RDONLY | O_CLOEXEC)
+        let flags = O_RDONLY | O_CLOEXEC | (requireRegularNoFollow ? O_NOFOLLOW : 0)
+        let fd = open(fileURL.path, flags)
         guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         defer { close(fd) }
+        if requireRegularNoFollow {
+            var info = stat()
+            guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL))
+            }
+        }
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 16)
         defer { buffer.deallocate() }
         var hasher = SHA256()
@@ -60,6 +67,34 @@ enum SpeechCore {
             }
         }
         return hex(hasher.finalize())
+    }
+
+    /// Reads a regular file without following a symbolic link at the leaf path.
+    static func readRegularNoFollow(fileURL: URL) throws -> Data {
+        let fd = open(fileURL.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL))
+        }
+        var data = Data()
+        let chunkSize = 64 * 1024
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 16)
+        defer { buffer.deallocate() }
+        while true {
+            let count = Darwin.read(fd, buffer, chunkSize)
+            if count > 0 {
+                data.append(buffer.assumingMemoryBound(to: UInt8.self), count: count)
+            } else if count == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+        return data
     }
 
     static func hex(_ digest: SHA256.Digest) -> String {

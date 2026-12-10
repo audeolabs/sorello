@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -62,7 +63,14 @@ def validate_and_copy_cohort(src_dir: str, dest_dir: str) -> bool:
         header = json.load(handle)
     count = header.get("count")
     dimension = header.get("dimension")
-    if not isinstance(count, int) or not isinstance(dimension, int) or count <= 0 or dimension <= 0:
+    if (
+        not isinstance(count, int)
+        or isinstance(count, bool)
+        or not isinstance(dimension, int)
+        or isinstance(dimension, bool)
+        or count <= 0
+        or dimension <= 0
+    ):
         sys.exit("package-voice-isolation-bundle: invalid asnorm_cohort.json header")
     expected_bytes = count * dimension * 4
     actual_bytes = os.path.getsize(binary_src)
@@ -77,6 +85,9 @@ def collect_files(bundle_dir: str) -> tuple[dict[str, str], int]:
     files: dict[str, str] = {}
     total_bytes = 0
     for root, dirs, names in os.walk(bundle_dir):
+        for d in list(dirs):
+            if os.path.islink(os.path.join(root, d)):
+                sys.exit(f"package-voice-isolation-bundle: refusing symlink directory inside bundle: {os.path.join(root, d)}")
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
         for name in sorted(names):
             if name.startswith(".") or name == "bundle.json":
@@ -110,6 +121,8 @@ def main() -> int:
     if not os.path.isdir(args.input_dir):
         sys.exit(f"package-voice-isolation-bundle: input directory does not exist: {args.input_dir}")
 
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", args.build_dir) or args.build_dir in (".", ".."):
+        sys.exit(f"package-voice-isolation-bundle: unsafe --build-dir: {args.build_dir}")
     bundle_dir = os.path.join(args.output_dir, args.build_dir)
     if os.path.exists(bundle_dir):
         shutil.rmtree(bundle_dir)
@@ -141,8 +154,8 @@ def main() -> int:
     if args.write_lock:
         if not args.source or not args.source.startswith("https://"):
             sys.exit("package-voice-isolation-bundle: --write-lock requires an https:// --source URL")
-        if not args.allow_unpinned and args.source.rstrip("/").endswith("/resolve/main"):
-            sys.exit("package-voice-isolation-bundle: --source must point at a fixed commit SHA, not /resolve/main")
+        if not args.allow_unpinned and not re.search(r"/resolve/[0-9a-f]{40}$", args.source.rstrip("/")):
+            sys.exit("package-voice-isolation-bundle: --source must end with /resolve/<40-hex-commit-sha>")
         lock_obj = {
             "model": args.model,
             "manifest": "bundle.json",

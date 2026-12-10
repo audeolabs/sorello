@@ -26,7 +26,11 @@ public struct VoiceProfileData: Codable, Sendable, Equatable {
             self.expiresAt = expiresAt
         }
 
-        public func isActive(at now: Date) -> Bool { now <= expiresAt }
+        public static let lifetime: TimeInterval = 72 * 3600
+
+        public func isActive(at now: Date) -> Bool {
+            now <= expiresAt && now >= expiresAt.addingTimeInterval(-Self.lifetime)
+        }
     }
 
     public var version: Int
@@ -103,11 +107,12 @@ public enum VoiceIsolationError: Error, Sendable, Equatable {
 
 public enum VoiceIsolationDecision: Sendable, Equatable {
     case passRaw
-    case filtered([Float])
+    case filtered
     case suppressed(rawSpeechSeconds: Double)
 }
 
 public struct VoiceIsolationReport: Sendable, Equatable {
+    public var dictationID: DictationID?
     public var rawSamples: [Float]
     public var micID: String
     public var decision: VoiceIsolationDecision
@@ -115,9 +120,10 @@ public struct VoiceIsolationReport: Sendable, Equatable {
     public var isPureForAdaptation: Bool
     public var isPureForRecovery: Bool
 
-    public init(rawSamples: [Float], micID: String, decision: VoiceIsolationDecision,
+    public init(dictationID: DictationID? = nil, rawSamples: [Float], micID: String, decision: VoiceIsolationDecision,
                 candidateEmbedding: [Float]? = nil, isPureForAdaptation: Bool = false,
                 isPureForRecovery: Bool = false) {
+        self.dictationID = dictationID
         self.rawSamples = rawSamples
         self.micID = micID
         self.decision = decision
@@ -161,11 +167,13 @@ public struct VoiceIsolationActivation: Sendable, Equatable {
     public var isEnabled: Bool
     public var separateOverlaps: Bool
     public var micID: String
+    public var dictationID: DictationID?
 
-    public init(isEnabled: Bool, separateOverlaps: Bool, micID: String) {
+    public init(isEnabled: Bool, separateOverlaps: Bool, micID: String, dictationID: DictationID? = nil) {
         self.isEnabled = isEnabled
         self.separateOverlaps = separateOverlaps
         self.micID = micID
+        self.dictationID = dictationID
     }
 }
 

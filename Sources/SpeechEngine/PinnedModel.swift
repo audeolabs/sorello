@@ -35,8 +35,8 @@ public struct PinnedModel: Sendable {
     /// Whether the model looks to be on this Mac: complete in the store, or carried by the app. A quick look, for what
     /// setup and the windows show at launch; the engine makes sure when it loads.
     public var isOnThisMac: Bool {
-        guard let build else { return false }
-        return carriedDirectory != nil || ModelStore(root: storeDirectory).appearsComplete(build.manifestSHA256)
+        guard build != nil else { return false }
+        return carriedDirectory != nil || storedDirectory != nil
     }
 
     /// `<storeDirectory>/<manifest_sha256>` when it looks complete, read without the lock: a quick look for launch,
@@ -47,27 +47,28 @@ public struct PinnedModel: Sendable {
             ? storeDirectory.appendingPathComponent(build.manifestSHA256, isDirectory: true) : nil
     }
 
-    /// `<storeDirectory>/<manifest_sha256>` once the store's lock confirms it is complete and every file listed in
-    /// `bundle.json` is a regular file inside the directory matching its SHA-256. A damaged copy in the store is
-    /// discarded so a fresh download can replace it.
+    /// `<storeDirectory>/<manifest_sha256>` once the store's lock confirms it is complete, contains no symlinks or
+    /// unlisted files, and every file listed in `bundle.json` matches its SHA-256. A damaged copy in the store is
+    /// discarded under the same lock so a fresh download can replace it.
     public func verifiedStoredDirectory() -> URL? {
         guard let build else { return nil }
         let store = ModelStore(root: storeDirectory)
-        guard let directory = store.stored(build.manifestSHA256) else { return nil }
-        guard Self.verifyBundle(at: directory, expectedManifestSHA256: build.manifestSHA256) else {
-            store.discard(directory)
-            return nil
+        return store.storedVerified(build.manifestSHA256) { directory in
+            Self.verifyBundle(at: directory, storeDirectory: storeDirectory,
+                              expectedManifestSHA256: build.manifestSHA256)
         }
-        return directory
     }
 
-    private static func verifyBundle(at directory: URL, expectedManifestSHA256: String) -> Bool {
-        guard let rootReal = realPath(directory) else { return false }
-        let rootPrefix = rootReal.hasSuffix("/") ? rootReal : rootReal + "/"
+    private static func verifyBundle(at directory: URL, storeDirectory: URL, expectedManifestSHA256: String) -> Bool {
+        guard isRealDirectory(directory),
+              let storeReal = realPath(storeDirectory),
+              let rootReal = realPath(directory) else { return false }
+        let expectedRoot = (storeReal.hasSuffix("/") ? storeReal : storeReal + "/") + expectedManifestSHA256
+        guard rootReal == expectedRoot else { return false }
+        let rootPrefix = rootReal + "/"
         let manifestURL = directory.appendingPathComponent(ModelPin.manifestName)
-        guard isRegularFile(manifestURL),
-              let manifestReal = realPath(manifestURL), manifestReal.hasPrefix(rootPrefix),
-              let manifestData = try? Data(contentsOf: manifestURL),
+        guard let manifestReal = realPath(manifestURL), manifestReal.hasPrefix(rootPrefix),
+              let manifestData = try? SpeechCore.readRegularNoFollow(fileURL: manifestURL),
               SpeechCore.sha256(manifestData) == expectedManifestSHA256,
               let object = try? JSONSerialization.jsonObject(with: manifestData) as? [String: Any],
               let files = object["files"] as? [String: String], !files.isEmpty else {
@@ -80,18 +81,36 @@ public struct PinnedModel: Sendable {
                 return false
             }
             let fileURL = directory.appending(path: path, directoryHint: .notDirectory)
-            guard isRegularFile(fileURL),
-                  let fileReal = realPath(fileURL), fileReal.hasPrefix(rootPrefix),
-                  (try? SpeechCore.sha256(fileURL: fileURL)) == digest else {
+            guard let fileReal = realPath(fileURL), fileReal.hasPrefix(rootPrefix),
+                  (try? SpeechCore.sha256(fileURL: fileURL, requireRegularNoFollow: true)) == digest else {
                 return false
             }
+        }
+        return containsOnlyListedEntries(inRootReal: rootReal, allowedFiles: Set(files.keys))
+    }
+
+    private static func containsOnlyListedEntries(inRootReal rootReal: String, allowedFiles: Set<String>) -> Bool {
+        let rootURL = URL(fileURLWithPath: rootReal, isDirectory: true)
+        guard let enumerator = FileManager.default.enumerator(
+            at: rootURL, includingPropertiesForKeys: nil, options: []
+        ) else { return false }
+        let basePath = rootReal.hasSuffix("/") ? rootReal : rootReal + "/"
+        for case let entry as URL in enumerator {
+            var info = stat()
+            guard lstat(entry.path, &info) == 0 else { return false }
+            let kind = info.st_mode & S_IFMT
+            if kind == S_IFDIR { continue }
+            guard kind == S_IFREG, entry.path.hasPrefix(basePath) else { return false }
+            let relative = String(entry.path.dropFirst(basePath.count))
+            if relative == ModelPin.manifestName || relative == ModelStore.marker { continue }
+            guard allowedFiles.contains(relative) else { return false }
         }
         return true
     }
 
-    private static func isRegularFile(_ url: URL) -> Bool {
+    private static func isRealDirectory(_ url: URL) -> Bool {
         var info = stat()
-        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
+        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
     }
 
     private static func realPath(_ url: URL) -> String? {
@@ -104,10 +123,7 @@ public struct PinnedModel: Sendable {
     /// pinned one and the file matches the manifest. Nil while the model is not on this Mac.
     public func vocabulary() -> BPEEncoder? {
         guard let build else { return nil }
-        let store = ModelStore(root: storeDirectory)
-        let stored = store.appearsComplete(build.manifestSHA256)
-            ? storeDirectory.appendingPathComponent(build.manifestSHA256, isDirectory: true) : nil
-        for directory in [stored, carriedDirectory].compactMap({ $0 }) {
+        for directory in [storedDirectory, carriedDirectory].compactMap({ $0 }) {
             guard let manifest = try? Data(contentsOf: directory.appendingPathComponent(ModelPin.manifestName)),
                   SpeechCore.sha256(manifest) == build.manifestSHA256,
                   let files = (try? JSONSerialization.jsonObject(with: manifest) as? [String: Any])?["files"]

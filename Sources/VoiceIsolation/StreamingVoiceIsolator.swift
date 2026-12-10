@@ -102,7 +102,7 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
             return VoiceIsolationFinish(decision: report.decision, tailSamples: [], immediateReport: report)
         }
         drained = raw.count
-        let decision: VoiceIsolationDecision = changed ? .filtered(tail) : .passRaw
+        let decision: VoiceIsolationDecision = changed ? .filtered : .passRaw
         return VoiceIsolationFinish(decision: decision, tailSamples: tail, deferredReport: {
             judge.report(raw: raw, micID: micID, decision: decision)
         })
