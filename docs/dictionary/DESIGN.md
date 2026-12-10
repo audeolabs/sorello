@@ -549,19 +549,24 @@ Application Support, which only the user can read
 
 ```
 {"apps":[{"id":…,"name":…}],
- "entries":[{"apps":[…],"strength":…,"text":…}],
+ "entries":[{"apps":[…],"soundsLike":[…],"strength":…,"text":…}],
  "ignore":[…],
  "version":1}
 ```
 
 It is JSON with sorted keys. An entry's `apps` is absent when it applies
-everywhere, and sorted otherwise (§3.6). Loading accepts the file only up to
+everywhere, and sorted otherwise (§3.6). Its `soundsLike` is absent when it
+has no spellings, and lists them in the user's order otherwise (§3.7). Both
+are optional, so a file written by Sorello 0.0.1, which had neither
+spellings nor the key, loads unchanged and is written back byte for byte
+the same while no spelling is added (`StoreTests.aFileFromSorello001LoadsUnchanged`).
+Loading accepts the file only up to
 16 MiB (`DictionaryFile.maxBytes`). Saving does not check the size; the cap
 is above the largest file a full dictionary encodes to (1000 entries of 100
-four-byte scalars, each limited to 32 apps with 155-character identifiers,
-1000 ignored keys of 300 four-byte scalars and 32 apps with 100-scalar
-names: about 7 MiB), so whatever was saved loads again
-(`StoreTests.fullFileLoadsAgain`).
+four-byte scalars, each limited to 32 apps with 155-character identifiers
+and with 4 spellings of 100 four-byte scalars, 1000 ignored keys of 300
+four-byte scalars and 32 apps with 100-scalar names: about 8 MiB), so
+whatever was saved loads again (`StoreTests.fullFileLoadsAgain`).
 
 Loading validates everything:
 
@@ -569,6 +574,7 @@ Loading validates everything:
   and 32 apps;
 - every entry valid under §1.1 and stored already normalized, with no
   duplicate keys;
+- every entry's spellings as §3.7 says, stored already normalized;
 - every ignore key valid under pin P6 and stored exactly as saved, with no
   repeats;
 - the apps and each entry's apps as §3.6 says.
@@ -851,6 +857,137 @@ everything without a vocabulary. Errors never quote a word or an app.
 `BiasGraphCache`, `Sources/SpeechEngine/SpeechEngine.swift`; tests in
 `AppScopeTests` and `EngineTests.graphCache`)
 
+### §3.7 Sounds-like spellings
+
+An entry can carry up to 4 **spellings**: the wrong forms the recognizer
+writes for it, such as "Sarello" or "so rello" for "Sorello". A spelling is
+boosted with its entry, and wherever one is written in a transcript, the
+entry is written instead. iOS and Linux entries have no spellings, so §1 is
+unchanged for them; for an entry without spellings, nothing here changes
+anything.
+
+**Labs.** Spellings are a Labs experiment (ARCHITECTURE.md, section 8,
+"Windows"), off until the user turns it on. The store has one switch for
+it, which the app sets from the experiment's setting:
+
+- Off, the store's snapshots carry no spellings, so the bias graph,
+  writing the entry, progress and timed words below are exactly those of
+  a dictionary with none, and the Dictionary screen shows none of them.
+  The dictionary itself keeps them: they are loaded, validated, kept by
+  every edit (strength, apps, a suggestion's Add, adding the word again)
+  and written back unchanged. They still reserve their keys, so a word
+  that is another word's spelling is still not suggested and cannot be
+  added, which keeps the file one that loads; the screen's refusal then
+  says to turn the experiment on to see the spelling.
+  (`DictionaryStore.usesSpellings`, `DictionaryStore.swift`;
+  `SoundsLikeTests.offTheStoreKeepsSpellingsButDecodesWithout`)
+- Turning it on or off raises the store's revision, as any change does, so
+  no graph or table made for the other state is used again, and a
+  suggestion in progress is withdrawn.
+- The `sorello` command reads the switch from the app's preferences, and
+  takes it as off when they cannot be read.
+- A Sorello from before spellings reads the file without them, and its
+  first edit writes the file without them: going back to an older version
+  loses every spelling.
+  (`SorelloCommand`; `SorelloCommandTests.spellingsFollowTheAppsExperiment`)
+
+**Spellings**
+
+- A spelling is text validated as §1.1's steps 1 to 3 validate an entry,
+  and stored normalized the same way. Its key is `fold` of that text.
+  (`SoundsLike.validate`, `Sources/DictionaryKit/SoundsLike.swift`;
+  `SoundsLikeTests.validation`)
+- A spelling has no comma (U+002C), because Settings separates spellings
+  with commas.
+- An entry's spellings keep the user's order. Two with the same key are one
+  spelling: the first is kept. A spelling with its own entry's key is
+  refused (`sameAsWord`), and an entry has at most 4 (`tooMany`).
+- Across the whole dictionary, whatever the apps, a key is one entry's or one
+  spelling's, never both and never two: a spelling with another entry's key,
+  or another entry's spelling's key, is refused (`taken`), and so is an
+  entry whose key is another entry's spelling (`spellingOfAnotherWord`).
+  So a written spelling always stands for one entry.
+  (`CustomDictionary.upsert`, `DictionaryEntry.swift`;
+  `SoundsLikeTests.oneKeyOneMeaning`)
+- Saving an entry sets its spellings when they are given and keeps the ones
+  it had when they are not. Changing an entry's strength or apps, and a
+  suggestion's Add for a word already there, keep its spellings.
+  (`DictionaryEditor.saving`, `ScopedDictionaryEditor.adding`;
+  `SoundsLikeTests.editsKeepSpellings`)
+- Errors never quote a spelling.
+
+**Boosting.** After each entry's own surfaces (§1.2), each of its spellings
+is boosted as its own surfaces, at the entry's strength. The graph's rules
+are §1.2's; only its phrases are more. (`BiasGraph.phrases`;
+`SoundsLikeTests.spellingsAreBoosted`)
+
+**Writing the entry.** On the raw transcript, before casing restoration
+(§1.4), every spelling written is replaced by its entry's text:
+
+- The spellings of the snapshot's entries are tried longest first by
+  scalar count, then by spelling in scalar order.
+- The scan runs left to right. A match can start only at a position that
+  begins the transcript or follows a non-word character. A spelling matches
+  if its fold equals the folds of a run of transcript scalars starting
+  there, each transcript scalar's fold consumed whole, and the run ends the
+  transcript or is followed by a non-word character. The run is replaced by
+  the entry's text, and the scan continues after it without rescanning the
+  replacement.
+
+Casing restoration then runs on the result. Both run wherever §1.4 runs: on
+every dictation, every transcribed file and every verification re-decode,
+with the snapshot's entries. The two scans are §1.4's one scan with other
+patterns (`WholeWordReplacer`), made once per snapshot, so a dictionary
+without spellings is written exactly as by casing alone.
+(`TranscriptRestorer`, `SoundsLike.swift`; `SpeechEngine.finishWork`,
+`suggestCorrection` and `probeStrength`; `SoundsLikeTests.replacement`)
+
+- **Progress.** A stream's settled text (ARCHITECTURE.md, section 5,
+  "Progress") is written the same way. A known word settles once no
+  spelling, and then no entry's casing over the spelled text, could join it
+  to a word not known yet. (`TranscriptRestorer.settle`;
+  `SoundsLikeTests.spellingsSettleWhatLaterWordsCannotChange`)
+- **Timed words.** A screen note's words (ARCHITECTURE.md, section 14) keep
+  one text for each word heard, so each keeps its time. When a spelling
+  written has another number of words than its entry ("so rello" for
+  "Sorello"), the words get casing alone, even if another spelling makes
+  up the count. (`TranscriptRestorer.applyWordForWord`,
+  `SpeechEngine.transcribeWords`;
+  `TimedWordsTests.wordsAreWrittenAsTheDictionaryWritesThemWhileEachKeepsItsTime`)
+
+**Suggestions.** A correction candidate whose key is any entry's spelling
+is not offered, as if it were ignored: adding it would be refused.
+(`DictionaryLibrary.keysNeverSuggested`, `Sources/SorelloApp/Composition/DictionaryLibrary.swift`;
+`CorrectionCoordinatorTests.aWordThatIsASpellingIsNotSuggested`)
+
+**Settings.** While the experiment is on, the add card has a "Sounds like"
+field, and each word's row shows its spellings under it and has a button
+that opens them for editing in its place, with Cancel and Save. Spellings
+are typed separated by commas; empty pieces are dropped. What is typed is
+checked as the dictionary would check it, including against the other
+words, before it can be saved. In the add card, a blank field keeps the
+spellings of a word that is there already; in a row's editor, it removes
+them. Turning the experiment off closes an open editor without saving it.
+(`SoundsLike.parse`; `DictionaryScreen`, `DictionaryBinding.swift`;
+`CompositionTests.theDictionaryScreenAddsAndEditsSpellings`)
+
+**Why both.** Measured with synthetic speech (`say`, eight voices; 14
+invented names in 6 sentences each, read by every voice; a dictionary of
+1000 invented words), each name's spellings were what the model wrote for
+it in 4 other sentences, read by half the voices. The name was written
+right in 52% of the test sentences with the name alone, 72% when its
+spellings were only replaced, and 91% when they were boosted as well, the
+same for the voices the spellings came from and the others. With spellings
+that are not ordinary words, no entry was written in any of 320 sentences
+that mention none, under any of the three, and boosting wrote one in 160
+sentences made to sound like the names. When the dictionary's spellings
+included ordinary words ("package", "children"), entries were written in
+6% of those 320 sentences: a spelling is written as its entry wherever it is
+said, which is the rule, and the reason to choose spellings that are not
+words. With 1832 spellings across the 1000 words, a dictation took 28 ms
+against 27 ms without them, the first one after a change (which builds the
+graph) 56 ms against 36 ms, and memory did not change measurably.
+
 ## §4 Sorello for iPhone
 
 The iPhone keyboard notices a fix to a dictation and offers its word; the app
@@ -910,3 +1047,4 @@ returns one of:
 | Suggestion UI | a notice on the pill, 12 s, Add (or Add to <App> / Add everywhere) / Not now / Don't suggest | a chip in the keyboard's top row before verification, Add only; the outcome as a notice | picker dialog (rofi, fuzzel, wofi or tofi), Add / Not now / Don't suggest |
 | Project words | none | none | agent-link words are boosted and never end a session (§2.2) |
 | App-specific words | words limited to apps, chosen by the frontmost app at recording start (§3.6) | none | none |
+| Sounds-like spellings | up to 4 per entry, boosted and replaced by the entry (§3.7) | none | none |

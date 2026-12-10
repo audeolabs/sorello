@@ -116,20 +116,29 @@ public struct ScopedDictionary: Equatable, Sendable {
         return appID.map(ids.contains) == true
     }
 
-    /// The entries a dictation into `appID` decodes with, in entry order. The app is kept only if it has limited
-    /// words, so other apps share the global graph (DESIGN §3.6).
-    public func decodingWords(for appID: String?) -> (entries: [DictionaryEntry], appID: String?) {
+    /// The entries a dictation into `appID` decodes with, in entry order, with their spellings only when `spellings`
+    /// (DESIGN §3.7, "Labs"). The app is kept only if it has limited words, so other apps share the global graph
+    /// (DESIGN §3.6).
+    public func decodingWords(for appID: String?, spellings: Bool = false)
+        -> (entries: [DictionaryEntry], appID: String?) {
         var entries: [DictionaryEntry] = []
         entries.reserveCapacity(dictionary.entries.count)
         var hasAppLimit = false
+        func take(_ entry: DictionaryEntry) {
+            if spellings || entry.soundsLike.isEmpty {
+                entries.append(entry)
+            } else {
+                entries.append(DictionaryEntry(text: entry.text, strength: entry.strength))
+            }
+        }
         for entry in dictionary.entries {
             if let ids = scopes.limits[entry.key] {
                 if let appID, ids.contains(appID) {
                     hasAppLimit = true
-                    entries.append(entry)
+                    take(entry)
                 }
             } else {
-                entries.append(entry)
+                take(entry)
             }
         }
         return (entries, hasAppLimit ? appID : nil)
@@ -144,10 +153,12 @@ struct ScopedDictionaryEditor: Sendable {
 
     var canEdit: Bool { editor.canEdit }
 
-    /// Adds, or edits `original`, limited to `apps` (none: everywhere).
-    func saving(text: String, strength: Float, apps: Set<String>, replacing original: DictionaryKey?,
+    /// Adds, or edits `original`, limited to `apps` (none: everywhere). `soundsLike` as `DictionaryEditor.saving`.
+    func saving(text: String, strength: Float, soundsLike: [String]? = nil, apps: Set<String>,
+                replacing original: DictionaryKey?,
                 in current: ScopedDictionary) -> Result<ScopedDictionary, DictionaryChangeError> {
-        switch editor.saving(text: text, strength: strength, replacing: original, in: current.dictionary) {
+        switch editor.saving(text: text, strength: strength, soundsLike: soundsLike, replacing: original,
+                             in: current.dictionary) {
         case .failure(let error):
             return .failure(error)
         case .success(let dictionary):
@@ -172,8 +183,8 @@ struct ScopedDictionaryEditor: Sendable {
         }
     }
 
-    /// A suggestion's Add to <App> (`app`) or Add everywhere (nil). An existing word keeps its text, takes the higher
-    /// strength, and gains the app unless it already applies everywhere.
+    /// A suggestion's Add to <App> (`app`) or Add everywhere (nil). An existing word keeps its text and spellings, takes
+    /// the higher strength, and gains the app unless it already applies everywhere.
     func adding(_ word: String, strength: Float, to app: DictionaryApp?,
                 in current: ScopedDictionary) -> Result<ScopedDictionary, DictionaryChangeError> {
         guard canEdit else { return .failure(.noVocabulary) }

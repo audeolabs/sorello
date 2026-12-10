@@ -132,6 +132,11 @@ in a later version. Each is off until you turn it on, and turning it off puts th
   word, as does "degrees" on its own. "Moles", "molar", "hours", "minutes" and "seconds" after a number said as a
   word also stay, because they are everyday words too ("give me one minute"); after digits ("2 hours") they become
   symbols. With "Numbers as digits" off, only numbers already in digits count.
+- **Sounds-like spellings.** If Sorello keeps writing a dictionary word wrong in the same way, the Dictionary
+  screen lets you add what it writes under "Sounds like", separated by commas: "Sarello, so rello" for Sorello.
+  Sorello then listens for those too and writes the word in their place, up to four per word. Don't list an
+  ordinary word there, since it would be replaced wherever you say it. Turning the experiment off hides the
+  spellings and stops using them, but keeps them, so they are back when you turn it on again.
 
 ### Other settings
 

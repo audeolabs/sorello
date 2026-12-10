@@ -72,6 +72,31 @@ struct ProgressTests {
         }
     }
 
+    /// The same with sounds-like spellings (DESIGN §3.7, "Progress"): spellings that join words and split them,
+    /// across the places chunks settle to, are written in the settled pieces exactly as in the finished text.
+    @Test func settledPiecesWriteSpellingsAsTheFinishedTextDoes() async throws {
+        let entries = [DictionaryEntry(text: "Plexa", strength: 1, soundsLike: ["w12 w13"]),
+                       DictionaryEntry(text: "Quix Labs", strength: 1, soundsLike: ["w26"]),
+                       DictionaryEntry(text: "Quix Labs W27", strength: 1), DictionaryEntry(text: "W40", strength: 1)]
+        let snapshot = DictionarySnapshot(revision: 1, entries: entries)
+        let engine = SpeechEngine(loader: fakeLoader(ModelLog()), dictionary: { _ in snapshot })
+        for seconds in [14.0, 16, 29, 31, 44] {
+            let recording = EngineTests.speech(seconds)
+            let unasked = engine.openStream(SpeechStreamOptions())
+            unasked.append(recording)
+            let expected = try #require(await finish(unasked)).get().text
+            #expect(expected.contains("Plexa"), "\(seconds) s: the spelling is written")
+            for pieces in [[recording.count], [1, 159, 160, 4096], [16_000]] {
+                let stream = engine.openStream(SpeechStreamOptions(reportsProgress: true))
+                append(recording, to: stream, in: pieces)
+                #expect(try #require(await finish(stream)).get().text == expected)
+                let reports = try #require(await reports(stream))
+                let settled = reports.map(\.settled).filter { !$0.isEmpty }.joined(separator: " ")
+                #expect(settled == expected, "\(seconds) s in pieces of \(pieces)")
+            }
+        }
+    }
+
     /// One report per chunk, while the audio is still arriving: the words no later chunk can reach, and the rest.
     @Test func reportsArriveAsChunksComplete() async throws {
         let engine = SpeechEngine(loader: fakeLoader(ModelLog()), dictionary: { _ in .empty })

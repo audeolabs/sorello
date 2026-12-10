@@ -15,7 +15,14 @@ struct Lab {
                 detail: String(localized:
                     "Units after a number are written as journals write them: “5 milliliters” becomes “5 ml”."),
                 symbol: "ruler"),
-             setting: \.spokenUnits)]
+             setting: \.spokenUnits),
+         Lab(experiment: LabExperiment(
+                id: "soundsLike",
+                title: String(localized: "Sounds-like spellings"),
+                detail: String(localized:
+                    "Dictionary words can list what Sorello mishears them as, and those are written as the word."),
+                symbol: "ear"),
+             setting: \.soundsLike)]
     }
 }
 

@@ -171,6 +171,22 @@ final class CorrectionHarness {
         #expect(harness.watcher.started.isEmpty)
     }
 
+    /// Turning sounds-like spellings on or off changes how dictations are written, so it is a dictionary change: the
+    /// retained audio is let go and a suggestion withdrawn (DESIGN §3.7, "Labs"). Setting it as it is changes nothing.
+    @Test func turningSpellingsOnOrOffIsADictionaryChange() async throws {
+        let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
+        let harness = try CorrectionHarness(directory: directory.url, defaults: suite.defaults)
+        harness.dictate(1)
+        await harness.edit(finding: "Okonkwo")
+        await eventually { harness.coordinator.notice != nil }
+        let discards = harness.speech.discards
+        harness.dictionary.useSpellings(harness.dictionary.usesSpellings)
+        #expect(harness.coordinator.notice != nil && harness.speech.discards == discards)
+        harness.dictionary.useSpellings(!harness.dictionary.usesSpellings)
+        #expect(harness.coordinator.notice == nil)
+        #expect(harness.speech.discards == discards + 1)
+    }
+
     @Test func aSuggestionIntoAnAppOffersFourActionsAndAddsForThatApp() async throws {
         let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
         let harness = try CorrectionHarness(directory: directory.url, defaults: suite.defaults)
@@ -273,6 +289,20 @@ final class CorrectionHarness {
         harness.dictate(1)
         await harness.edit(finding: "Okonkwo")
         try await Task.sleep(for: .milliseconds(50))
+        #expect(harness.coordinator.notice == nil)
+    }
+
+    /// A word that is already a spelling of another is never offered: adding it would be refused (DESIGN §3.7).
+    @Test func aWordThatIsASpellingIsNotSuggested() async throws {
+        let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
+        let harness = try CorrectionHarness(directory: directory.url, defaults: suite.defaults)
+        try harness.dictionary.save(text: "Plexa", strength: 1, soundsLike: ["okonkwo"], apps: [], replacing: nil)
+        #expect(harness.dictionary.keysNeverSuggested == [DictionaryKey("okonkwo")])
+        #expect(harness.dictionary.ignoredKeys.isEmpty, "The ignore list itself is unchanged")
+        harness.dictate(1)
+        await harness.edit(finding: "Okonkwo")
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(harness.speech.checks == 1)
         #expect(harness.coordinator.notice == nil)
     }
 

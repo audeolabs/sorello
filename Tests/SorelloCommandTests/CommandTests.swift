@@ -177,6 +177,31 @@ import TextRules
                                                             promptTag: "[spoken]"))
     }
 
+    /// A word's spellings are used only while the app's Sounds-like spellings experiment is on, and taken as off when
+    /// its preferences cannot be read, which then goes unmentioned (DESIGN §3.7, "Labs").
+    @Test func spellingsFollowTheAppsExperiment() async throws {
+        let helper = try fixture.app()
+        try fixture.write(Data("""
+            {"apps":[],"entries":[{"soundsLike":["Sorbix"],"strength":2,"text":"Zorblax"}],"ignore":[],"version":1}
+            """.utf8), "dictionary.json")
+        let without = [DictionaryEntry(text: "Zorblax", strength: 2)]
+
+        let (_, _, off) = await run(["transcribe", "talk.m4a"], at: helper)
+        #expect(off.models.first?.dictionary.entries == without)
+
+        preferences.set(true, forKey: "soundsLike")
+        for arguments in [["transcribe", "talk.m4a"], ["transcribe", "--no-rules", "talk.m4a"]] {
+            let (_, _, on) = await run(arguments, at: helper)
+            #expect(on.models.first?.dictionary.entries
+                    == [DictionaryEntry(text: "Zorblax", strength: 2, soundsLike: ["Sorbix"])], "\(arguments)")
+        }
+
+        let none: @Sendable (String) -> UserDefaults? = { _ in nil }
+        let (_, output, unread) = await run(["transcribe", "--no-rules", "talk.m4a"], at: helper, preferences: none)
+        #expect(unread.models.first?.dictionary.entries == without)
+        #expect(output.standardError.isEmpty)
+    }
+
     @Test func aModelTheAppCarriesIsUsed() async throws {
         let helper = try fixture.app(carries: Fixture.manifest)
         let (_, _, calls) = await run(["transcribe", "talk.m4a"], at: helper)

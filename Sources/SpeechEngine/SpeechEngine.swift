@@ -454,7 +454,7 @@ public actor SpeechEngine: SpeechTranscribing {
                 raw = try await read(open(), into: work, model: model, check: check) {}
             }
             progress(.transcribing(read: length, length: length))
-            return prepared.casing.apply(raw)
+            return prepared.restorer.apply(raw)
         } catch {
             throw Self.fileFailure(error)
         }
@@ -471,11 +471,17 @@ public actor SpeechEngine: SpeechTranscribing {
             work.transcription = .uncompacted()
             _ = try await read(open(), into: work, model: model, check: check) {}
             let heard = work.transcription.words
-            // Casing is restored over the whole transcript, so an entry of several words is found across them; it
-            // keeps the words as they are unless it changes how many there are, which casing never does.
-            let cased = prepared.casing.apply(heard.map(\.text).joined(separator: " "))
-                .split(separator: " ").map(String.init)
-            let texts = cased.count == heard.count ? cased : heard.map(\.text)
+            // The transcript is written over the whole of it, so an entry of several words is found across them; each
+            // word keeps its time, so the words are taken only while each written word stands where one was heard.
+            // Casing never moves them; a spelling written as another number of words can ("so rello" for "Sorello"),
+            // and then the words get the dictionary's casing alone.
+            let joined = heard.map(\.text).joined(separator: " ")
+            func words(_ text: String?) -> [String]? {
+                guard let words = text?.split(separator: " ").map(String.init) else { return nil }
+                return words.count == heard.count ? words : nil
+            }
+            let texts = words(prepared.restorer.applyWordForWord(joined))
+                ?? words(prepared.restorer.casing.apply(joined)) ?? heard.map(\.text)
             return zip(heard, texts).map { word, text in
                 TimedWord(text: text, time: Double(word.start) / Double(SpeechCore.sampleRate))
             }
@@ -626,7 +632,7 @@ public actor SpeechEngine: SpeechTranscribing {
             }
             let raw = try work.transcription.finish(transcribe: transcribe, chunked: report)
             try check()
-            let text = work.casing.apply(raw)
+            let text = work.restorer.apply(raw)
             let last = work.feed?.last(work.transcription.words)
             return (SpeechResult(text: text, correctionID: retain(work, id: stream.id, model: model, base: text)), last)
         } catch {
@@ -740,22 +746,22 @@ public actor SpeechEngine: SpeechTranscribing {
     }
 
     /// Re-decodes a retained session across candidates and strength steps, caching the base phrases and encoding each
-    /// candidate once across all 7 strength steps while checking cancellation promptly. Casing is restored with the
-    /// dictionary's own table unless the candidate, or the entry it replaces, carries case; then with a table made
-    /// once for that candidate.
+    /// candidate once across all 7 strength steps while checking cancellation promptly. The transcript is written with
+    /// the dictionary's own restorer unless the candidate, or the entry it replaces, carries case, or the entry it
+    /// replaces has spellings; then with one made once for that candidate.
     private struct CorrectionDecoder {
         let session: RetainedCorrection
         let base: BiasGraphCache.Prepared
         /// Exact scalar sequence of the cached candidate's text: surfaces depend on casing, not just the folded key.
         private var cachedText: [Unicode.Scalar]?
         private var cachedSurfaces: [[Int]] = []
-        private var cachedCasing: CasingRestorer.Table
+        private var cachedRestorer: TranscriptRestorer
         private var cachedBasePhrases: [(tokens: [Int], strength: Float)] = []
 
         init(session: RetainedCorrection, base: BiasGraphCache.Prepared) {
             self.session = session
             self.base = base
-            cachedCasing = base.casing
+            cachedRestorer = base.restorer
         }
 
         mutating func decode(adding extra: DictionaryEntry, isCancelled: () -> Bool) -> String? {
@@ -776,13 +782,17 @@ public actor SpeechEngine: SpeechTranscribing {
                     filteredPhrases = base.phrases
                 }
                 guard !isCancelled() else { return nil }
-                // Entries without case restore nothing, so trading one for another leaves the dictionary's table.
-                let casing = (replaced + [extra]).contains(where: CasingRestorer.carriesCase)
-                    ? CasingRestorer.Table(entries: others + [extra]) : base.casing
+                // Entries without case restore nothing, so trading one for another leaves the dictionary's table; the
+                // candidate has no spellings, so only an entry it replaces can take some away.
+                let casingChanges = (replaced + [extra]).contains(where: CasingRestorer.carriesCase)
+                let restorer = !casingChanges && replaced.allSatisfy(\.soundsLike.isEmpty) ? base.restorer
+                    : TranscriptRestorer(entries: others + [extra],
+                                         casing: casingChanges ? CasingRestorer.Table(entries: others + [extra])
+                                             : base.restorer.casing)
                 guard !isCancelled() else { return nil }
                 cachedSurfaces = surfaces
                 cachedBasePhrases = filteredPhrases
-                cachedCasing = casing
+                cachedRestorer = restorer
                 cachedText = textScalars
             }
             guard !isCancelled() else { return nil }
@@ -795,7 +805,7 @@ public actor SpeechEngine: SpeechTranscribing {
                   }), !isCancelled() else {
                 return nil
             }
-            return cachedCasing.apply(text)
+            return cachedRestorer.apply(text)
         }
     }
 
@@ -885,10 +895,13 @@ public actor SpeechEngine: SpeechTranscribing {
                 try Self.transcribe($0, work: work, model: model, gate: nil, check: check)
             }
             guard let audio = work.retained else { throw SpeechFailure.failed }
-            let baseText = base.casing.apply(raw)
+            let baseText = base.restorer.apply(raw)
             let candidateSurfaces = BiasGraph.encodedSurfaces(of: entry.text, encoder: model.encoder)
-            // Strength does not change casing, so one table serves every step.
-            let casing = CasingRestorer.carriesCase(entry) ? CasingRestorer.Table(entries: others + [entry]) : base.casing
+            // Strength changes neither spellings nor casing, so one restorer serves every step. The word is boosted
+            // alone, so only the other entries' spellings are written.
+            let restorer = CasingRestorer.carriesCase(entry)
+                ? TranscriptRestorer(entries: others, casing: CasingRestorer.Table(entries: others + [entry]))
+                : base.restorer
             return try StrengthProbe.find(word: entry.text, base: baseText) { strength in
                 try check()
                 var phrases = base.phrases
@@ -898,7 +911,7 @@ public actor SpeechEngine: SpeechTranscribing {
                     throw SpeechFailure.failed
                 }
                 try check()
-                return casing.apply(try Self.decode(audio.chunks, model: model, bias: graph, check: check))
+                return restorer.apply(try Self.decode(audio.chunks, model: model, bias: graph, check: check))
             }
         } catch {
             throw Self.failure(error)
@@ -1090,24 +1103,26 @@ final class ReadinessHub: Sendable {
 struct BiasGraphCache {
     static let capacity = 4
 
-    /// What decoding and casing need from one snapshot's entries, made once.
+    /// What decoding and writing the transcript need from one snapshot's entries, made once.
     struct Prepared {
         let phrases: [(tokens: [Int], strength: Float)]
         let graph: BiasGraph?
-        let casing: CasingRestorer.Table
+        /// Spellings, then casing (DESIGN §3.7, §1.4).
+        let restorer: TranscriptRestorer
 
         /// No entries: no graph, so decoding takes the unbiased path, and nothing to restore.
-        static let empty = Prepared(phrases: [], graph: nil, casing: CasingRestorer.Table(entries: []))
+        static let empty = Prepared(phrases: [], graph: nil, restorer: TranscriptRestorer(entries: []))
 
         init(entries: [DictionaryEntry], encoder: BPEEncoder) {
             let phrases = BiasGraph.phrases(entries: entries, encoder: encoder)
-            self.init(phrases: phrases, graph: BiasGraph.build(phrases: phrases), casing: CasingRestorer.Table(entries: entries))
+            self.init(phrases: phrases, graph: BiasGraph.build(phrases: phrases),
+                      restorer: TranscriptRestorer(entries: entries))
         }
 
-        private init(phrases: [(tokens: [Int], strength: Float)], graph: BiasGraph?, casing: CasingRestorer.Table) {
+        private init(phrases: [(tokens: [Int], strength: Float)], graph: BiasGraph?, restorer: TranscriptRestorer) {
             self.phrases = phrases
             self.graph = graph
-            self.casing = casing
+            self.restorer = restorer
         }
     }
 
@@ -1119,7 +1134,7 @@ struct BiasGraphCache {
     private var revision: UInt64?
     private var entries: [Entry] = []
 
-    /// Pre-encoded phrases, bias graph and casing table for `snapshot`, made once per revision and app. An empty
+    /// Pre-encoded phrases, bias graph and restorer for `snapshot`, made once per revision and app. An empty
     /// snapshot has no graph, so decoding takes the unbiased path.
     mutating func cached(for snapshot: DictionarySnapshot, encoder: BPEEncoder) -> Prepared {
         guard !snapshot.entries.isEmpty else { return .empty }
@@ -1157,8 +1172,8 @@ final class StreamWork {
     let id: UInt64
     let snapshot: DictionarySnapshot
     let bias: BiasGraph?
-    /// The snapshot's entries, ready to restore casing.
-    let casing: CasingRestorer.Table
+    /// The snapshot's entries, ready to write spellings and restore casing.
+    let restorer: TranscriptRestorer
     var transcription = ChunkedTranscription.recording()
     var retained: RetainedAudio?
     var failure: SpeechFailure?
@@ -1174,9 +1189,9 @@ final class StreamWork {
         self.boundsLeadingSilence = boundsLeadingSilence
         self.snapshot = snapshot
         bias = prepared.graph
-        casing = prepared.casing
+        restorer = prepared.restorer
         retained = retainsAudio ? RetainedAudio() : nil
-        feed = reportsProgress ? ProgressFeed(casing: casing) : nil
+        feed = reportsProgress ? ProgressFeed(restorer: restorer) : nil
     }
 }
 
@@ -1186,7 +1201,7 @@ final class RetainedCorrection {
     let model: any SpeechModel
     let chunks: [RetainedChunk]
     let snapshot: DictionarySnapshot
-    /// The transcript after casing restoration, before any text rule (DESIGN §1.6.1).
+    /// The transcript as the dictionary writes it (spellings, then casing), before any text rule (DESIGN §1.6.1, §3.7).
     let base: String
     let deadline: TimeInterval
     /// Shared by every check of this dictation.

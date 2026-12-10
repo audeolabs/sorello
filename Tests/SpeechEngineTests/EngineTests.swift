@@ -404,6 +404,21 @@ struct EngineTests {
         #expect(apps.withLock { $0 } == ["com.example.chat", nil], "A retry uses the words for no app")
     }
 
+    /// A word's spellings are boosted with it, and a spelling heard is written as the word (DESIGN §3.7). The fake
+    /// hears "zorblax" for "w1" only when the graph boosts "zorblax" at strength 2 or more.
+    @Test func spellingsAreBoostedAndWrittenAsTheirWord() async throws {
+        let log = ModelLog()
+        func heard(_ strength: Float) async -> Result<String, SpeechFailure>? {
+            let words = DictionarySnapshot(revision: 1, entries: [
+                DictionaryEntry(text: "Quorvex", strength: strength, soundsLike: ["zorblax"]),
+                DictionaryEntry(text: "Plexa", strength: 1, soundsLike: ["w2"]),
+            ])
+            return await transcribe(engine(log, snapshot: words), Self.speech(3))
+        }
+        #expect(await heard(2) == .success("W0 Quorvex Plexa."), "The spelling's path was boosted, then written")
+        #expect(await heard(1) == .success("W0 w1 Plexa."), "A spelling heard without the boost is written too")
+    }
+
     // MARK: - Retention and corrections
 
     private func retained(_ engine: SpeechEngine, seconds: Double = 3, app: String? = nil) async throws -> SpeechResult {
@@ -780,6 +795,23 @@ struct EngineTests {
         }
     }
 
+    /// Re-decodes are written as the dictation was, spellings and all, so a spelling elsewhere in the sentence does
+    /// not stand in the way of a correction (DESIGN §1.6.4, §3.7).
+    @Test func verificationWritesSpellingsAsTheDictationDid() async throws {
+        let log = ModelLog()
+        let words = DictionarySnapshot(revision: 1, entries: [DictionaryEntry(text: "Plexa", strength: 1,
+                                                                             soundsLike: ["w2"])])
+        let engine = engine(log, snapshot: words)
+        let result = try await retained(engine)
+        #expect(result.text == "W0 w1 Plexa.")
+        let id = try #require(result.correctionID)
+        let suggestion = await within {
+            await engine.suggestCorrection(typed: "W0 w1 Plexa.", edited: "W0 zorblax Plexa.", correctionID: id,
+                                           ignore: [], isLast: true, check: engine.beginCorrectionCheck())
+        } ?? nil
+        #expect(suggestion == DictionarySuggestion(word: "zorblax", strength: 2, kind: .replace))
+    }
+
     // MARK: - Find strength
 
     @Test func probeStrength() async throws {
@@ -848,7 +880,7 @@ struct EngineTests {
 
         let empty = cached(1, nil, entries: [])
         #expect(empty.graph == nil && empty.phrases.isEmpty, "An empty snapshot has no graph and no phrases")
-        #expect(empty.casing.isEmpty, "and no casing to restore")
+        #expect(empty.restorer.casing.isEmpty && empty.restorer.hasNoSpellings, "and nothing to restore")
 
         let global1 = cached(1, nil)
         let global1Again = cached(1, nil)
@@ -882,9 +914,9 @@ struct EngineTests {
         #expect(gRev2Chat !== gChatRebuilt)
         #expect(cached(1, nil).graph !== gGlobal, "Older revision was dropped when revision 2 arrived")
 
-        // The casing table comes with the graph, from the same entries.
-        #expect(cached(3, nil, entries: [DictionaryEntry(text: "Zorblax", strength: 1)]).casing.apply("a zorblax") == "a Zorblax")
-        #expect(cached(3, nil).casing.apply("a zorblax") == "a Zorblax", "Same revision and app: the cached table")
-        #expect(cached(4, nil).casing.apply("a zorblax") == "a zorblax", "A new revision makes a new one")
+        // The restorer comes with the graph, from the same entries.
+        #expect(cached(3, nil, entries: [DictionaryEntry(text: "Zorblax", strength: 1)]).restorer.apply("a zorblax") == "a Zorblax")
+        #expect(cached(3, nil).restorer.apply("a zorblax") == "a Zorblax", "Same revision and app: the cached table")
+        #expect(cached(4, nil).restorer.apply("a zorblax") == "a zorblax", "A new revision makes a new one")
     }
 }

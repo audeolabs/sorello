@@ -239,22 +239,27 @@ public final class BiasGraph: Sendable {
         return try? BiasGraph(phrases: phrases, tokens: BPEEncoder.vocabularySize)
     }
 
-    /// The token sequences an entry list boosts, in first-seen order. Surfaces with <unk> are skipped; duplicate
-    /// sequences keep the largest strength.
+    /// The token sequences an entry list boosts, in first-seen order: each entry's surfaces, then each of its
+    /// spellings' surfaces at its strength (DESIGN §3.7). Surfaces with <unk> are skipped; duplicate sequences keep the
+    /// largest strength.
     public static func phrases(entries: [DictionaryEntry], encoder: BPEEncoder) -> [(tokens: [Int], strength: Float)] {
         var strengths: [[Int]: Float] = [:]
         var order: [[Int]] = []
-        for entry in entries {
-            for surface in surfaces(of: entry.text) {
+        func add(_ text: String, strength: Float) {
+            for surface in surfaces(of: text) {
                 let tokens = encoder.encode(DictionaryText.string(surface))
                 guard !tokens.isEmpty, !tokens.contains(BPEEncoder.unknownID) else { continue }
                 if let existing = strengths[tokens] {
-                    strengths[tokens] = max(existing, entry.strength)
+                    strengths[tokens] = max(existing, strength)
                 } else {
-                    strengths[tokens] = entry.strength
+                    strengths[tokens] = strength
                     order.append(tokens)
                 }
             }
+        }
+        for entry in entries {
+            add(entry.text, strength: entry.strength)
+            for spelling in entry.soundsLike { add(spelling, strength: entry.strength) }
         }
         return order.compactMap { tokens in strengths[tokens].map { (tokens, $0) } }
     }

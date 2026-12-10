@@ -1,3 +1,4 @@
+import DictionaryKit
 import Persistence
 import SorelloUI
 import Testing
@@ -76,5 +77,55 @@ struct ScientificUnitsLabTests {
         settings.spokenUnits = true
         #expect(TextRulesSnapshot(settings: settings, macros: []).process(spoken, style: .plain, context: nil).text
                 == "Add 5 ml min⁻¹.")
+    }
+}
+
+/// DESIGN §3.7, "Labs": sounds-like spellings are the second experiment. The dictionary the engine reads and the
+/// Dictionary screen follow its switch, and turning it off keeps every spelling the user saved.
+@MainActor
+struct SoundsLikeLabTests {
+    @Test func soundsLikeIsTheSecondExperiment() {
+        #expect(Lab.all.map(\.experiment.id) == ["spokenUnits", "soundsLike"])
+        #expect(Lab.all.last?.setting == \SettingsStore.soundsLike)
+    }
+
+    @Test func theEngineAndTheScreenFollowTheSwitch() async throws {
+        let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
+        let harness = Harness(directory: directory.url, defaults: suite.defaults,
+                              model: try makeModelDirectory(in: directory.url))
+        harness.app.start()
+        let store = harness.app.dictionary.store, screen = harness.windows.main.dictionary
+        let labs = harness.windows.main.labs
+        #expect(!store.usesSpellings && !screen.showsSoundsLike, "Off until turned on")
+
+        labs.set("soundsLike", true)
+        await eventually { store.usesSpellings && screen.showsSoundsLike }
+        #expect(screen.actions.add("Sorello", 1, [], "Sarello") == nil)
+        await eventually { screen.words.map(\.soundsLike) == [["Sarello"]] }
+        #expect(store.snapshot(for: nil).entries.map(\.soundsLike) == [["Sarello"]])
+
+        let id = try #require(screen.words.first?.id)
+        screen.editSoundsLike(of: try #require(screen.words.first))
+        let before = store.revision
+        labs.set("soundsLike", false)
+        await eventually { !store.usesSpellings && !screen.showsSoundsLike }
+        #expect(screen.editingSoundsLike == nil, "An open editor closes unsaved")
+        #expect(store.revision > before, "Engines take a fresh snapshot")
+        #expect(store.snapshot(for: nil).entries == [DictionaryEntry(text: "Sorello", strength: 1)])
+
+        // A spelling still means its word, and the refusal says where to see it.
+        #expect(screen.actions.validate("sarello") == .wordIsAHiddenSpelling)
+        #expect(screen.actions.add("Sarello", 1, [], "") == .wordIsAHiddenSpelling)
+
+        // Off, the screen's edits keep the spellings, and text left in the hidden field is not saved.
+        screen.actions.setStrength(id, 4)
+        #expect(screen.actions.add("Sorello", 2, [], "Cerello") == nil)
+        await eventually { screen.words.map(\.strength) == [2] }
+        #expect(harness.app.dictionary.dictionary.dictionary.entries
+                == [DictionaryEntry(text: "Sorello", strength: 2, soundsLike: ["Sarello"])])
+
+        labs.set("soundsLike", true)
+        await eventually { store.usesSpellings }
+        #expect(store.snapshot(for: nil).entries.map(\.soundsLike) == [["Sarello"]], "Back as they were")
     }
 }

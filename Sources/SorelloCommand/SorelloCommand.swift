@@ -115,7 +115,11 @@ public enum SorelloCommand {
         var dictionary = DictionarySnapshot.empty
         if usesDictionary {
             if let read = DictionaryStore.readWithoutChanging(paths.dictionaryFile, encoder: model.vocabulary()) {
-                dictionary = DictionarySnapshot(revision: 1, entries: read.decodingWords(for: nil).entries)
+                // Spellings only while their Labs experiment is on; off when the app's preferences cannot be read.
+                let spellings = environment.preferences(app.bundleIdentifier)
+                    .map { SettingsStore(defaults: $0).soundsLike } ?? false
+                dictionary = DictionarySnapshot(revision: 1,
+                                                entries: read.decodingWords(for: nil, spellings: spellings).entries)
             } else {
                 say(String(localized: "can't read \(app.name)'s dictionary (dictionary.json); transcribing without it"))
             }

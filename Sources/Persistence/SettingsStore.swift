@@ -64,6 +64,12 @@ public final class SettingsStore {
         didSet { Keys.spokenUnits.write(spokenUnits, to: defaults) }
     }
 
+    /// Dictionary words list what they sound like, and those spellings are boosted and written as the word
+    /// (docs/dictionary/DESIGN.md, §3.7). A Labs experiment, off by default.
+    public var soundsLike: Bool {
+        didSet { Keys.soundsLike.write(soundsLike, to: defaults) }
+    }
+
     /// A trailing "press enter" presses Return after the paste. Off by default.
     public var pressEnterCommand: Bool {
         didSet { Keys.pressEnterCommand.write(pressEnterCommand, to: defaults) }
@@ -123,6 +129,7 @@ public final class SettingsStore {
         spokenNumbers = Keys.spokenNumbers.read(from: defaults)
         spokenDelimiters = Keys.spokenDelimiters.read(from: defaults)
         spokenUnits = Keys.spokenUnits.read(from: defaults)
+        soundsLike = Keys.soundsLike.read(from: defaults)
         pressEnterCommand = Keys.pressEnterCommand.read(from: defaults)
         doubleTap = Keys.doubleTap.read(from: defaults)
         promptTag = Keys.promptTag.read(from: defaults)
@@ -172,6 +179,7 @@ enum Keys {
     static let spokenNumbers = PlainKey("spokenNumbers", default: true)
     static let spokenDelimiters = PlainKey("spokenDelimiters", default: false)
     static let spokenUnits = PlainKey("spokenUnits", default: false)
+    static let soundsLike = PlainKey("soundsLike", default: false)
     static let pressEnterCommand = PlainKey("pressEnterCommand", default: false)
     static let doubleTap = PlainKey<DoubleTapAction>("doubleTap", default: .handsFree)
     static let promptTag = PlainKey("promptTag", default: "[dictated]")
