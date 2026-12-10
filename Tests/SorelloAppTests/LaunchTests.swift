@@ -75,6 +75,29 @@ import Testing
         #expect(LaunchMode(arguments: ["--transcribe", "a.wav"]) == .app(showsSetup: true))
     }
 
+    /// `--meeting` plays two recordings as a meeting's two sides, Me then Them, with the model as `--transcribe` finds
+    /// it and `--cpu` as there.
+    @Test func theSelfTestCanTranscribeAMeeting() {
+        let me = URL(fileURLWithPath: "me.wav"), them = URL(fileURLWithPath: "them.wav")
+        let model = URL(fileURLWithPath: "/m", isDirectory: true)
+        #expect(LaunchMode(arguments: ["--self-test", "--meeting", "me.wav", "them.wav"])
+                == .meetingTest(me: me, them: them, model: nil, forcesCPU: false))
+        #expect(LaunchMode(arguments: ["--self-test", "--meeting", "--model", "/m", "--cpu", "me.wav", "them.wav"])
+                == .meetingTest(me: me, them: them, model: model, forcesCPU: true))
+        #expect(LaunchMode(arguments: ["--self-test", "--meeting", "me.wav", "--cpu", "them.wav"])
+                == .meetingTest(me: me, them: them, model: nil, forcesCPU: true))
+        #expect(LaunchMode(arguments: ["--self-test", "--meeting"]) == .usage(LaunchMode.usage))
+        #expect(LaunchMode(arguments: ["--self-test", "--meeting", "me.wav"]) == .usage(LaunchMode.usage))
+        #expect(LaunchMode(arguments: ["--self-test", "--meeting", "a.wav", "b.wav", "c.wav"]) == .usage(LaunchMode.usage))
+        #expect(LaunchMode(arguments: ["--self-test", "--meeting", "me.wav", "them.wav", "--model"])
+                == .usage(LaunchMode.usage))
+        #expect(LaunchMode(arguments: ["--self-test", "--meeting", "--download", "me.wav", "them.wav"])
+                == .usage(LaunchMode.usage), "It never downloads")
+        #expect(LaunchMode(arguments: ["--meeting", "me.wav", "them.wav"]) == .app(showsSetup: true))
+        #expect(LaunchMode.usage.contains(
+            "Sorello --self-test --meeting [--model <bundle-dir>] [--cpu] <me.wav> <them.wav>"))
+    }
+
     @Test func snapshotsTakeOneDirectory() {
         #expect(LaunchMode(arguments: ["--snapshots", "/tmp/out"]) == .snapshots(URL(fileURLWithPath: "/tmp/out", isDirectory: true)))
         #expect(LaunchMode(arguments: ["--snapshots"]) == .usage(LaunchMode.usage))

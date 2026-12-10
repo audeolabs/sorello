@@ -5,6 +5,7 @@ import DictionaryKit
 import FileTranscription
 import Foundation
 import MacPlatform
+import MeetingTranscription
 import Persistence
 import SorelloUI
 import SpeechEngine
@@ -16,7 +17,8 @@ import TextRules
 /// text in `app-menu.txt` (the system draws the menu, so there is no picture of it), with the app's own menus, which
 /// show only while one of its windows is open, in `app-main-menu.txt`. SorelloUI's own snapshots draw
 /// invented models; these draw the models the app builds, so what is reviewed is what ships. It also builds setup and
-/// the main window as the app shows them, never on screen, and fails if one loses its chrome's size or minimum.
+/// the main window as the app shows them, never on screen, and fails if one loses its chrome's size or minimum. Meeting
+/// transcripts are on, so the Meeting section is drawn as the app wires it; nothing is heard or asked for.
 ///
 /// The stores are real and live in a temporary directory, filled with invented words, macros and Run Log entries,
 /// and one dictation is run through the session so the menu's Copy Last Dictation is available. The engine and the
@@ -65,7 +67,8 @@ enum WindowSnapshots {
                              microphones: microphones, clock: clock),
             speech: { _ in ReadySpeech(transcript: "Meet Okonkwo by the north gate at nine.") },
             download: HeldDownload(info), updater: Updates.updater(for: info) { _ in IdleUpdater() },
-            pill: NoPill(), levels: LevelFeed())
+            pill: NoPill(), levels: LevelFeed(),
+            meeting: MeetingPlatform(capture: PlayedMeeting(me: [], them: []), permission: GrantedScreenRecording()))
         let models = WindowModels(app: app)
         await fill(app, capture: capture, clock: clock)
         // Let the models follow what changed.
@@ -126,9 +129,10 @@ enum WindowSnapshots {
     }
 
     /// Builds setup and the main window with the functions the app shows them with, never on screen, takes setup
-    /// through every step, the main window through every section and its Transcribe screen through every kind of
-    /// state, a long transcript and a long file name included, and prints a line naming the window wherever one does
-    /// not have its chrome's size and minimum (ARCHITECTURE.md, section 8, "Windows").
+    /// through every step, the main window through every section, its Transcribe screen through every kind of state,
+    /// a long transcript and a long file name included, and its Meeting screen through every stage, and prints a line
+    /// naming the window wherever one does not have its chrome's size and minimum (ARCHITECTURE.md, section 8,
+    /// "Windows").
     private static func checkWindowSizes(_ models: WindowModels, title: String) async -> Bool {
         var failures: [String] = []
         let setup = WindowPresenter.setupWindow(models.setup, title: title)
@@ -156,13 +160,25 @@ enum WindowSnapshots {
             }
         }
         model.state = shown
+        if let meeting = models.meeting?.model {
+            let shown = (meeting.stage, meeting.rows, meeting.problem)
+            models.main.section = .meeting
+            for (name, stage, rows, problem) in meetingStages {
+                (meeting.stage, meeting.rows, meeting.problem) = (stage, rows, problem)
+                if let failure = await sizeFailure(of: main, .main) {
+                    failures.append("window-main at meeting, \(name): \(failure)")
+                }
+            }
+            (meeting.stage, meeting.rows, meeting.problem) = shown
+        }
         main.close()
         guard failures.isEmpty else {
             failures.forEach { Console.line("FAILED \($0)") }
             return false
         }
         Console.line("window-setup \(describe(.setup)) at every step")
-        Console.line("window-main \(describe(.main)) at every section, and at Transcribe in every kind of state")
+        Console.line("window-main \(describe(.main)) at every section, at Transcribe in every kind of state, "
+            + "and at Meeting in every stage")
         return true
     }
 
@@ -178,6 +194,19 @@ enum WindowSnapshots {
         ]
         states += TranscribeFailure.allCases.map { ("failed \($0)", .failed(file: name, reason: $0)) }
         return states
+    }
+
+    /// Each stage of the Meeting screen, with a problem where one can show and the longest transcript it is likely to
+    /// hold: a whole afternoon, with a line still being written.
+    private static var meetingStages: [(String, MeetingStage, [MeetingRow], MeetingProblem?)] {
+        let said = "We planned twenty five thousand dollars for the first quarter, and the harbour committee agreed."
+        let rows = (0..<600).map {
+            MeetingRow(id: UInt64($0), time: MeetingText.clock(Double($0) * 23), voice: $0 % 2 == 0 ? .me : .them,
+                       text: said)
+        }
+        let writing = rows + [MeetingRow(id: 600, time: "3:50:00", voice: .them, text: nil)]
+        return [("empty", .empty, [], .screenRecording), ("starting", .starting, [], nil),
+                ("listening", .listening, writing, nil), ("stopped", .stopped, rows, .reachedLimit)]
     }
 
     /// What is wrong with `window`'s size once the run loop has turned, when the window's content may have asked it
@@ -201,6 +230,7 @@ enum WindowSnapshots {
         app.start()
         app.settings.tapToToggleShortcut = .key(code: 49, modifiers: [.control, .option])
         app.settings.setupCompleted = true
+        app.settings.meetingTranscripts = true
         _ = try? app.macros.add(command: "sign off", text: "Warm regards,\nAda")
         _ = try? app.macros.add(command: "my address", text: "14 Larkspur Lane, Northwind")
         if app.dictionary.canEdit, let notes = DictionaryApp(id: "com.example.fieldnotes", name: "Field Notes") {

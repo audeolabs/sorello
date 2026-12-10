@@ -3,6 +3,7 @@ import DictationCore
 import DictionaryKit
 import Foundation
 import MacPlatform
+import MeetingTranscription
 import Observation
 import Synchronization
 
@@ -80,6 +81,70 @@ nonisolated final class FileCapture: AudioCapturing {
         guard let playback = current.withLock({ $0 }) else { return }
         for await _ in playback.played {}
     }
+}
+
+/// Plays two recordings as a meeting's two sides, in place of ScreenCaptureKit's stream: a tenth of a second of each at
+/// a time, at the pace they were spoken, each piece stamped with its place in its file, both from zero. Played to the
+/// end, it waits for Stop, as a call that has gone quiet does.
+nonisolated final class PlayedMeeting: MeetingAudioCapturing {
+    final class Playback: MeetingAudioCapture {
+        let audio: AsyncStream<MeetingAudio>
+        private let continuation: AsyncStream<MeetingAudio>.Continuation
+        private let task = Mutex<Task<Void, Never>?>(nil)
+        private let done = Mutex(false)
+
+        init(me: [Float], them: [Float]) {
+            (audio, continuation) = AsyncStream.makeStream()
+            let piece = Int(AudioFormat.sampleRate) / 10, started = ContinuousClock.now
+            task.withLock {
+                $0 = Task { [self] in
+                    for (index, start) in stride(from: 0, to: max(me.count, them.count), by: piece).enumerated() {
+                        do { try await Task.sleep(until: started + .milliseconds(100 * (index + 1))) } catch { return }
+                        for (speaker, samples) in [(MeetingSpeaker.me, me), (.them, them)] where start < samples.count {
+                            let end = min(start + piece, samples.count)
+                            continuation.yield(MeetingAudio(speaker: speaker, samples: Array(samples[start..<end]),
+                                                            time: Double(start) / AudioFormat.sampleRate))
+                        }
+                    }
+                    done.withLock { $0 = true }
+                }
+            }
+        }
+
+        /// Whether both recordings have been delivered in full.
+        var played: Bool { done.withLock { $0 } }
+
+        func stop() async {
+            let playing = task.withLock { $0 }
+            playing?.cancel()
+            await playing?.value
+            continuation.finish()
+        }
+    }
+
+    private let me: [Float], them: [Float]
+    private let current = Mutex<Playback?>(nil)
+
+    init(me: [Float], them: [Float]) {
+        self.me = me
+        self.them = them
+    }
+
+    /// Whether the latest capture has played both recordings in full.
+    var played: Bool { current.withLock { $0 }?.played ?? false }
+
+    func start(_ request: MeetingCaptureRequest) async throws(MeetingCaptureFailure) -> any MeetingAudioCapture {
+        let playback = Playback(me: me, them: them)
+        current.withLock { $0 = playback }
+        return playback
+    }
+}
+
+/// Screen & System Audio Recording as a mode that asks for nothing has it: granted, so nothing is ever asked.
+nonisolated struct GrantedScreenRecording: ScreenPermissionChecking {
+    var isGranted: Bool { true }
+    func request() -> Bool { true }
+    func openSettings() {}
 }
 
 /// Pastes nothing: composes for a cursor whose field could not be read, as a paste into an unreadable field is, and
