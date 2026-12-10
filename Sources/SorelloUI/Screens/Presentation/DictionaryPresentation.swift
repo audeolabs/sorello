@@ -63,6 +63,8 @@ nonisolated public enum DictionaryProblem: Equatable, Sendable {
     case spellingTaken
     /// The word is another word's spelling.
     case wordIsASpelling
+    /// The word is another word's spelling, which is hidden while the Labs experiment is off (DESIGN §3.7, "Labs").
+    case wordIsAHiddenSpelling
 
     /// One sentence that says what to do.
     public var message: String {
@@ -84,6 +86,17 @@ nonisolated public enum DictionaryProblem: Equatable, Sendable {
         case .spellingIsTheWord: String(localized: "A spelling can’t be the word itself.")
         case .spellingTaken: String(localized: "A spelling is already another word or one of its spellings.")
         case .wordIsASpelling: String(localized: "This is already a spelling of another word.")
+        case .wordIsAHiddenSpelling:
+            String(localized: "This is a spelling of another word. Turn on Sounds-like spellings in Labs to see it.")
+        }
+    }
+
+    /// Whether the problem is about what was typed under "Sounds like", rather than the word.
+    var isAboutSpellings: Bool {
+        switch self {
+        case .spellingTooManyWords, .spellingTooLong, .spellingNoLetter, .spellingUnencodable, .tooManySpellings,
+             .spellingIsTheWord, .spellingTaken: true
+        default: false
         }
     }
 
@@ -92,7 +105,7 @@ nonisolated public enum DictionaryProblem: Equatable, Sendable {
         switch self {
         case .empty, .tooManyWords, .tooLong, .noLetter, .unencodable, .spellingTooManyWords, .spellingTooLong,
              .spellingNoLetter, .spellingUnencodable, .tooManySpellings, .spellingIsTheWord, .spellingTaken,
-             .wordIsASpelling: true
+             .wordIsASpelling, .wordIsAHiddenSpelling: true
         case .full, .appsFull, .needsModel, .notSaved: false
         }
     }

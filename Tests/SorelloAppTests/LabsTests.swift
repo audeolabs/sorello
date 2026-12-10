@@ -113,6 +113,10 @@ struct SoundsLikeLabTests {
         #expect(store.revision > before, "Engines take a fresh snapshot")
         #expect(store.snapshot(for: nil).entries == [DictionaryEntry(text: "Sorello", strength: 1)])
 
+        // A spelling still means its word, and the refusal says where to see it.
+        #expect(screen.actions.validate("sarello") == .wordIsAHiddenSpelling)
+        #expect(screen.actions.add("Sarello", 1, [], "") == .wordIsAHiddenSpelling)
+
         // Off, the screen's edits keep the spellings, and text left in the hidden field is not saved.
         screen.actions.setStrength(id, 4)
         #expect(screen.actions.add("Sorello", 2, [], "Cerello") == nil)

@@ -59,7 +59,8 @@ struct DictionaryPresentationTests {
     @Test func spellingMessagesNeverQuoteASpelling() {
         let problems: [DictionaryProblem] = [.spellingTooManyWords(limit: 8), .spellingTooLong(limit: 100),
                                              .spellingNoLetter, .spellingUnencodable, .tooManySpellings(limit: 4),
-                                             .spellingIsTheWord, .spellingTaken, .wordIsASpelling]
+                                             .spellingIsTheWord, .spellingTaken, .wordIsASpelling,
+                                             .wordIsAHiddenSpelling]
         let all = problems + [.empty, .tooManyWords(limit: 8), .tooLong(limit: 100), .noLetter, .unencodable]
         #expect(Set(all.map(\.message)).count == all.count, "Each says something different")
         #expect(DictionaryProblem.tooManySpellings(limit: 4).message.contains("4"))
@@ -129,9 +130,15 @@ struct DictionaryPresentationTests {
         #expect(model.draftProblem == .spellingTaken)
         model.editSoundsLike(of: word)
         #expect(model.editingSoundsLike?.wordID == "sorello")
+        model.refusal = .spellingTaken
         model.showsSoundsLike = false
         #expect(model.editingSoundsLike == nil)
+        #expect(model.refusal == nil, "A refused spelling no longer stands in the way of Add")
         #expect(model.words == [word], "What the word has is the app layer's to keep")
+        model.refusal = .wordIsASpelling
+        model.showsSoundsLike = false
+        #expect(model.refusal == .wordIsASpelling, "A refused word still is")
+        #expect(DictionaryProblem.spellingTaken.isAboutSpellings && !DictionaryProblem.wordIsASpelling.isAboutSpellings)
     }
 
     @Test func theCountIsAgainstTheLimit() {

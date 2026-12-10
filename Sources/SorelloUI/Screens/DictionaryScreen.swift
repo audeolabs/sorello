@@ -106,7 +106,11 @@ public final class DictionaryModel {
     /// Whether the screen shows spellings and lets them be entered: their Labs experiment's switch (DESIGN §3.7,
     /// "Labs"). Turning it off closes the spellings open for editing, unsaved.
     public var showsSoundsLike: Bool {
-        didSet { if !showsSoundsLike { editingSoundsLike = nil } }
+        didSet {
+            guard !showsSoundsLike else { return }
+            editingSoundsLike = nil
+            if refusal?.isAboutSpellings == true { refusal = nil }
+        }
     }
     /// The word whose spellings are open for editing, if any. Changing the text clears its refusal.
     public var editingSoundsLike: SoundsLikeDraft? {
@@ -239,7 +243,7 @@ private struct AddWordCard: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 SorelloTextField(String(localized: "Word or phrase"), text: $model.draft.text,
-                                 hasProblem: message != nil, onSubmit: add)
+                                 hasProblem: message != nil && problem?.isAboutSpellings != true, onSubmit: add)
                     .disabled(!model.canEdit)
                     .accessibilityLabel(String(localized: "Word or phrase"))
                 Button(String(localized: "Add"), action: add)
@@ -252,7 +256,8 @@ private struct AddWordCard: View {
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.secondaryInk)
                     SorelloTextField(String(localized: "Other spellings, separated by commas"),
-                                     text: $model.draft.soundsLike, onSubmit: add)
+                                     text: $model.draft.soundsLike,
+                                     hasProblem: message != nil && problem?.isAboutSpellings == true, onSubmit: add)
                         .accessibilityLabel(String(localized: "Sounds like"))
                 }
                 .disabled(!model.canEdit)

@@ -124,6 +124,8 @@ final class AppComposition {
         let encoder = download.map { $0.vocabulary() }
             ?? info.modelDirectory.flatMap { try? BPEEncoder(vocabularyFile: $0.appendingPathComponent("vocabulary.json")) }
         let store = DictionaryStore(fileURL: paths.dictionaryFile, encoder: encoder)
+        // Spellings as their Labs switch says from the first snapshot on (DESIGN §3.7, "Labs").
+        store.setUsesSpellings(settings.soundsLike)
         let dictionary = DictionaryLibrary(store: store, encoder: encoder)
         self.dictionary = dictionary
         let speech = makeSpeech(store)
@@ -309,7 +311,7 @@ final class AppComposition {
         })
         // Sounds-like spellings follow their Labs switch (DESIGN §3.7, "Labs").
         let dictionary = self.dictionary
-        var spellingsOn: Bool?
+        var spellingsOn = dictionary.usesSpellings
         following.append(Following {
             let on = settings.soundsLike
             guard on != spellingsOn else { return }

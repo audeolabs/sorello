@@ -877,7 +877,8 @@ it, which the app sets from the experiment's setting:
   every edit (strength, apps, a suggestion's Add, adding the word again)
   and written back unchanged. They still reserve their keys, so a word
   that is another word's spelling is still not suggested and cannot be
-  added, which keeps the file one that loads.
+  added, which keeps the file one that loads; the screen's refusal then
+  says to turn the experiment on to see the spelling.
   (`DictionaryStore.usesSpellings`, `DictionaryStore.swift`;
   `SoundsLikeTests.offTheStoreKeepsSpellingsButDecodesWithout`)
 - Turning it on or off raises the store's revision, as any change does, so
@@ -885,6 +886,9 @@ it, which the app sets from the experiment's setting:
   suggestion in progress is withdrawn.
 - The `sorello` command reads the switch from the app's preferences, and
   takes it as off when they cannot be read.
+- A Sorello from before spellings reads the file without them, and its
+  first edit writes the file without them: going back to an older version
+  loses every spelling.
   (`SorelloCommand`; `SorelloCommandTests.spellingsFollowTheAppsExperiment`)
 
 **Spellings**

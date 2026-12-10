@@ -25,6 +25,10 @@ extension WindowModels {
             model.capacity = DictionaryValidation.capacity
             model.canEdit = library.canEdit
         }
+        // With the experiment off, a word refused for being a spelling says where its spellings can be seen.
+        let shown = { (problem: DictionaryProblem?) -> DictionaryProblem? in
+            problem == .wordIsASpelling && !settings.soundsLike ? .wordIsAHiddenSpelling : problem
+        }
         model.actions = DictionaryActions(
             validate: { text in
                 guard library.canEdit else { return .needsModel }
@@ -33,7 +37,7 @@ extension WindowModels {
                     return DictionaryProblem(error)
                 }
                 // A word that is another's spelling is refused by the dictionary as a whole.
-                return Self.trial(text: text, soundsLike: nil, replacing: nil, in: library)
+                return shown(Self.trial(text: text, soundsLike: nil, replacing: nil, in: library))
             },
             validateSoundsLike: { text, id, field in
                 guard library.canEdit else { return .needsModel }
@@ -48,7 +52,7 @@ extension WindowModels {
                                      apps: Set(apps), replacing: nil)
                     return nil
                 } catch {
-                    return DictionaryProblem(error)
+                    return shown(DictionaryProblem(error))
                 }
             },
             setSoundsLike: { id, field in

@@ -171,6 +171,22 @@ final class CorrectionHarness {
         #expect(harness.watcher.started.isEmpty)
     }
 
+    /// Turning sounds-like spellings on or off changes how dictations are written, so it is a dictionary change: the
+    /// retained audio is let go and a suggestion withdrawn (DESIGN §3.7, "Labs"). Setting it as it is changes nothing.
+    @Test func turningSpellingsOnOrOffIsADictionaryChange() async throws {
+        let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
+        let harness = try CorrectionHarness(directory: directory.url, defaults: suite.defaults)
+        harness.dictate(1)
+        await harness.edit(finding: "Okonkwo")
+        await eventually { harness.coordinator.notice != nil }
+        let discards = harness.speech.discards
+        harness.dictionary.useSpellings(harness.dictionary.usesSpellings)
+        #expect(harness.coordinator.notice != nil && harness.speech.discards == discards)
+        harness.dictionary.useSpellings(!harness.dictionary.usesSpellings)
+        #expect(harness.coordinator.notice == nil)
+        #expect(harness.speech.discards == discards + 1)
+    }
+
     @Test func aSuggestionIntoAnAppOffersFourActionsAndAddsForThatApp() async throws {
         let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
         let harness = try CorrectionHarness(directory: directory.url, defaults: suite.defaults)
