@@ -1734,8 +1734,11 @@ the model the app has downloaded, whether the app is running or not.
   not yet asked, denied and granted; a call in a browser with headphones,
   and with loudspeakers with "Only my voice" on and off; a dictation made
   during a meeting; lock and sleep during one; the main window closed
-  during one; Copy, Save… and Clear…; the experiment turned off during
-  one; and quitting during one.
+  during one; both sides on one clock, so lines are in the order they
+  were said; nothing playing for a long stretch; the microphone changing
+  during one, as a headset connecting; sharing stopped from the system's
+  own menu-bar control; Copy, Save… and Clear…; the experiment turned off
+  during one; and quitting during one.
 - What tests cannot show is checked by hand on a Mac, on the installed
   build: grant, deny and revoke each permission; rebuild and relaunch;
   hold, double tap, toggle, cancel and Paste Again into a native text
@@ -2213,21 +2216,28 @@ written from this section; no code is taken from another app.
   microphone a dictation started now would record from (section 6, "Audio
   capture"). That microphone and the text rules are read when the capture
   starts, and kept until it stops; a change to either applies from the
-  next Start or Resume. A capture that is refused permission blocks the
-  meeting as Screen & System Audio Recording; one that fails otherwise
-  says the meeting could not start.
+  next Start or Resume. A capture the system refuses, which
+  ScreenCaptureKit tells apart from other failures by its own refusal
+  error, blocks the meeting as Screen & System Audio Recording; one that
+  fails otherwise says the meeting could not start.
 
 ### What is heard
 
 - **One stream.** One ScreenCaptureKit stream gives both sides: the
   microphone, and the sound the Mac plays, without Sorello's own.
   ScreenCaptureKit needs a display even for sound, so its list of what is
-  on screen is read only to find one. The stream's picture is the
-  smallest and slowest the system allows, without the pointer, and no
-  frame of it is read, kept or written.
+  on screen is read only to find one. The stream's picture is 2 by 2
+  pixels, at most once a second, without the pointer. Its frames are
+  dropped unread: the stream is given somewhere to send them only so that
+  it runs cleanly. No frame of it is read, kept or written.
 - **One clock.** Each side's sound is converted to 16 kHz mono and
   carries the time it was heard, in seconds since the capture started,
-  on one clock for both.
+  on one clock for both. Time zero is the first sound of either side to
+  arrive, so the other side's first sound may fall a few milliseconds
+  before it.
+- **Sound that cannot be read.** A sound buffer that cannot be read or
+  converted ends the capture, as the stream stopping by itself does, so
+  a side that can no longer be heard is never left silent unnoticed.
 - **Dictation meanwhile.** The meeting does not use the dictation's
   capture, so a dictation can be made during a meeting. What is said in
   it is also heard by the meeting, as anything said aloud is.
