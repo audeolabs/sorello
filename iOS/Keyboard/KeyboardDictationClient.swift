@@ -19,6 +19,10 @@ protocol KeyboardTextTarget: AnyObject {
     func insert(_ text: String, watching requestID: UUID?)
     /// A dictation is starting: the watch of the last one ends.
     func dictationStarting()
+    /// An in-keyboard dictation started, and ended (`keyboardShown` false when it ended because the keyboard is hiding):
+    /// the typing models' memory follows it (`TypingModelMemoryPolicy`).
+    func localDictationStarted()
+    func localDictationEnded(keyboardShown: Bool)
     /// The editing side is busy (a trackpad gesture is running or settling): results stay in the
     /// shared files until it is done, rather than waiting in memory.
     var isEditingBusy: Bool { get }
@@ -160,6 +164,8 @@ final class KeyboardDictationClient: ObservableObject {
     #if SORELLO_KEYBOARD_DICTATION
     /// In-keyboard dictation (ARCHITECTURE.md, "In-keyboard dictation (experiment)"), made when first needed.
     private var local: KeyboardLocalDictation?
+    /// Whether the in-keyboard dictation ran at its last change, so its start and its end reach the target once each.
+    private var localWasRunning = false
     /// `keyboardDictationEnabled` and the app's microphone permission, read when the keyboard appears and at a tap.
     private var keyboardDictationEnabled = false
     private var microphoneGranted = false
@@ -632,9 +638,23 @@ final class KeyboardDictationClient: ObservableObject {
             },
             noSpeech: { [weak self] in self?.show(KeyboardMessages.noSpeech) },
             level: { [weak self] level in self?.heardLocally(level) },
-            changed: { [weak self] in self?.refreshSoon() }))
+            changed: { [weak self] in self?.localDictationChanged() }))
         local = made
         return made
+    }
+
+    /// The in-keyboard dictation's mode or waiting text may have changed; its start and end go to the target.
+    private func localDictationChanged() {
+        let running = local?.isRunning == true
+        if running != localWasRunning {
+            localWasRunning = running
+            if running {
+                target?.localDictationStarted()
+            } else {
+                target?.localDictationEnded(keyboardShown: isVisible && !hiding)
+            }
+        }
+        refreshSoon()
     }
 
     /// The held microphone (ARCHITECTURE.md, "In-keyboard dictation (experiment)", Capture, Held microphone), judged at

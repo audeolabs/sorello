@@ -223,6 +223,20 @@ final class KeyboardInput: KeyAreaViewDelegate {
         }
     }
 
+    /// An in-keyboard dictation starts (`TypingModelMemoryPolicy.actionOnDictationStart`): the context caches and the
+    /// corrector's buffers go, as the dictated text replaces the context anyway; the models stay loaded.
+    func prepareForDictation() {
+        guard Self.memoryPolicy.actionOnDictationStart() == .clearCachesOnly else { return }
+        autocorrect?.corrector.forgetContext()
+        tapPrior?.clear()
+    }
+
+    /// An in-keyboard dictation ended (`TypingModelMemoryPolicy.actionOnDictationEnd`): whether to request the typing
+    /// models a memory warning evicted during it.
+    func dictationEnded(keyboardShown: Bool) -> Bool {
+        Self.memoryPolicy.actionOnDictationEnd(keyboardShown: keyboardShown) == .reloadModels
+    }
+
     /// A `textDidChange` (`textChanged`) or `selectionDidChange` callback.
     func hostChanged(textChanged: Bool) {
         editor.hostChanged(textChanged: textChanged, now: now)

@@ -4149,7 +4149,12 @@ off the main thread when the keyboard next appears (`viewWillAppear`); when a
 controller is visible and no dictation is running (active typing), only
 transient context caches (`Autocorrector.forgetContext()`, `TapPrior.clear()`)
 are cleared so swipe, soft key edges and autocorrect never silently turn off
-mid-sentence on a system-wide memory warning.
+mid-sentence on a system-wide memory warning. When an in-keyboard dictation
+starts, the same caches are cleared and the corrector's reused buffers
+released, while the models stay loaded. When the dictation during which a
+warning evicted the models ends with the keyboard still shown, they are
+requested again at once, as on `viewWillAppear`, rather than staying off until
+the keyboard is hidden and shown.
 
 What the typing models hold is mostly mapped files, whose pages stay clean:
 the swipe lexicon keeps no table of its own, the tap model computes only its
@@ -5242,16 +5247,17 @@ at most one load at a time per process, like the soft key edges model
 the extension process across controller lifetimes until their setting turns
 off or `didReceiveMemoryWarning()` evicts them while hidden or during an
 in-keyboard dictation (`TypingModelMemoryPolicy`, reloading on the next
-`viewWillAppear`). The shared corrector's context caches (`forgetContext()`)
-are dropped whenever a keyboard appears, hides, receives a memory warning, or
-deallocates.
+`viewWillAppear`, or when that dictation ends with the keyboard shown). The
+shared corrector's context caches (`forgetContext()`) are dropped whenever a
+keyboard appears, hides, receives a memory warning, starts an in-keyboard
+dictation, or deallocates.
 A correction runs on the main thread at the commit key.
 
 **Privacy.** The context (with the shared corrector's ranking of every form
 for the last one), the word, its points (the space tap's included), the strip's words (the next words
 included), the reverted words and a "Never correct" offer stay in memory only
 (never on disk). The shared corrector's context caches are dropped whenever a
-keyboard appears, hides, receives a memory warning, or deallocates, and the per-controller state is
+keyboard appears, hides, receives a memory warning, starts an in-keyboard dictation, or deallocates, and the per-controller state is
 dropped when the keyboard hides (the reverted words when the instance ends;
 the word being typed, without its points, and a digest of the text around it
 until the keyboard appears again, "Hiding" above). None of it is ever logged,

@@ -10,6 +10,11 @@ enum TypingModelMemoryPolicyTests {
             ("visibleDictatingKeyboardEvictsModels", testVisibleDictatingKeyboardEvictsModels),
             ("overlappingControllersStayProtectedWhileAnyIsVisible", testOverlappingControllersStayProtectedWhileAnyIsVisible),
             ("repeatedAppearAndHideAreIdempotent", testRepeatedAppearAndHideAreIdempotent),
+            ("dictationStartClearsCachesOnly", testDictationStartClearsCachesOnly),
+            ("dictationEndReloadsModelsEvictedWhileVisible", testDictationEndReloadsModelsEvictedWhileVisible),
+            ("dictationEndWithoutEvictionDoesNothing", testDictationEndWithoutEvictionDoesNothing),
+            ("dictationEndingAsTheKeyboardHidesLeavesTheReloadToItsAppearance",
+             testDictationEndingAsTheKeyboardHidesLeavesTheReloadToItsAppearance),
         ]
     }
 
@@ -69,4 +74,47 @@ enum TypingModelMemoryPolicyTests {
         policy.didHide(a)
         TestSupport.expect(policy.visibleControllers.isEmpty, "repeated hide left controller visible")
     }
+
+    private static func testDictationStartClearsCachesOnly() {
+        var policy = TypingModelMemoryPolicy()
+        TestSupport.expectEqual(policy.actionOnDictationStart(), .clearCachesOnly)
+        policy.didAppear(UUID())
+        TestSupport.expectEqual(policy.actionOnDictationStart(), .clearCachesOnly)
+    }
+
+    private static func testDictationEndReloadsModelsEvictedWhileVisible() {
+        var policy = TypingModelMemoryPolicy()
+        policy.didAppear(UUID())
+        TestSupport.expectEqual(policy.actionOnMemoryWarning(dictationRunning: true), .evictModels)
+        TestSupport.expectEqual(policy.actionOnMemoryWarning(dictationRunning: true), .evictModels)
+        // Once, however many warnings evicted them.
+        TestSupport.expectEqual(policy.actionOnDictationEnd(keyboardShown: true), .reloadModels)
+        TestSupport.expectEqual(policy.actionOnDictationEnd(keyboardShown: true), DictationEnd.none)
+    }
+
+    private static func testDictationEndWithoutEvictionDoesNothing() {
+        var policy = TypingModelMemoryPolicy()
+        let a = UUID()
+        policy.didAppear(a)
+        TestSupport.expectEqual(policy.actionOnDictationEnd(keyboardShown: true), DictationEnd.none)
+        // A warning while typing keeps the models: nothing to reload after a later dictation.
+        TestSupport.expectEqual(policy.actionOnMemoryWarning(dictationRunning: false), .clearCachesOnly)
+        TestSupport.expectEqual(policy.actionOnDictationEnd(keyboardShown: true), DictationEnd.none)
+    }
+
+    private static func testDictationEndingAsTheKeyboardHidesLeavesTheReloadToItsAppearance() {
+        var policy = TypingModelMemoryPolicy()
+        let a = UUID()
+        policy.didAppear(a)
+        TestSupport.expectEqual(policy.actionOnMemoryWarning(dictationRunning: true), .evictModels)
+        TestSupport.expectEqual(policy.actionOnDictationEnd(keyboardShown: false), DictationEnd.none)
+        // Hidden after an eviction: the next appearance requests the models, and a dictation then reloads nothing.
+        policy.didAppear(a)
+        TestSupport.expectEqual(policy.actionOnMemoryWarning(dictationRunning: true), .evictModels)
+        policy.didHide(a)
+        policy.didAppear(a)
+        TestSupport.expectEqual(policy.actionOnDictationEnd(keyboardShown: true), DictationEnd.none)
+    }
+
+    private typealias DictationEnd = TypingModelMemoryPolicy.DictationEndAction
 }
