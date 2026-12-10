@@ -55,19 +55,17 @@ struct Navigation {
     var quit: @MainActor () -> Void = {}
 }
 
-/// What Labs' "Only my voice" is made from. `wrapSpeech` wraps the engine for the session only, given what the
-/// experiment is set to when a stream opens and where each dictation's report goes; files, screen notes, Run Log
-/// retries and a recovered dictation are transcribed by the engine itself.
+/// What Labs' "Only my voice" is made from. The composition puts the isolating engine, over `runtime`'s sessions
+/// and `profile`, in front of the session's speech only; files, screen notes, Run Log retries and a recovered
+/// dictation are transcribed by the engine itself.
 struct VoiceIsolationDependencies {
     var profile: VoiceProfile
     var store: VoiceProfileStore
     var runtime: any VoiceIsolationRuntimeProviding
     /// The models' download, which only the user's Download in Labs starts; nil in a copy with no pin for them.
     var download: (any ModelDownloading)?
-    var events: AsyncStream<VoiceRuntimeEvent>?
-    var wrapSpeech: (_ inner: any SpeechTranscribing,
-                     _ activation: @escaping @Sendable () -> VoiceIsolationActivation,
-                     _ report: @escaping @Sendable (VoiceIsolationReport) -> Void) -> any SpeechTranscribing
+    /// Yields each time the runtime discards a damaged pinned bundle.
+    var bundleCorrupt: AsyncStream<Void>?
 }
 
 /// The composition root (ARCHITECTURE.md, section 2): the only place that knows every module. It builds each object
@@ -164,11 +162,17 @@ final class AppComposition {
             }, textRules: textRules)
         }
         voiceIsolation = voice
-        let sessionSpeech = voice.map { voice in
-            voice.deps.wrapSpeech(speech, { voice.activation.withLock { $0 } }, { report in
-                Task { @MainActor in voice.handleReport(report) }
-            })
-        } ?? speech
+        // Only the session's speech is isolated, reading the experiment as each stream opens.
+        let sessionSpeech: any SpeechTranscribing = if let voice, let voiceDeps {
+            VoiceIsolatingSpeechEngine(
+                inner: speech, activation: { voice.activation.withLock { $0 } },
+                sessionFactory: { [runtime = voiceDeps.runtime, profile = voiceDeps.profile] micID, separate in
+                    runtime.makeSession(micID: micID, separateOverlaps: separate, profile: profile)
+                },
+                onReport: { report in Task { @MainActor in voice.handleReport(report) } })
+        } else {
+            speech
+        }
         let ports = SessionPorts(capture: platform.capture, speech: sessionSpeech, inserter: platform.inserter,
                                  microphone: platform.microphone, frontmostApp: platform.frontmostApp, history: history,
                                  levels: LevelFeedSink(feed: levels), clock: platform.clock)
@@ -236,16 +240,12 @@ final class AppComposition {
         pill.onStop = { [weak runtime] in runtime?.handle(.pillStopClicked, at: clock.now) }
         pill.onCancel = { [weak runtime] in runtime?.handle(.pillCancelClicked, at: clock.now) }
         pill.onNoticeAction = { [weak corrections, weak notes, weak voice] notice, action in
-            if VoiceNoticeID.owns(notice) {
-                voice?.noticeAction(notice, action: action)
-                return
+            switch AppNoticeID.owner(of: notice) {
+            case .correction: corrections?.noticeAction(notice, action: action)
+            case .note: notes?.noticeAction(action)
+            case .voice: voice?.noticeAction(notice, action: action)
+            case nil: break
             }
-            if NoteNoticeID.owns(notice) {
-                notes?.noticeAction(action)
-                return
-            }
-            guard AppNoticeID.isAppNotice(notice) else { return }
-            corrections?.noticeAction(notice, action: action)
         }
     }
 

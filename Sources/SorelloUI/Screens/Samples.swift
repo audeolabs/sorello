@@ -182,15 +182,12 @@ public extension LabsModel {
     /// A sample Labs screen with "Only my voice" on, its models and enrollment as given.
     static func sampleVoiceIsolation(_ models: LabsVoiceIsolationState.Models,
                                      enrollment: LabsVoiceIsolationState.Enrollment = .notEnrolled) -> LabsModel {
-        var enrolled = false
-        if case .enrolled = enrollment { enrolled = true }
-        return LabsModel(
+        LabsModel(
             experiments: [LabExperiment(id: LabsVoiceIsolationState.experimentID, title: "Only my voice",
                                         detail: "Leaves out the TV and other voices, using a voice profile kept on this Mac.",
                                         symbol: "person.wave.2")],
             switches: [LabsVoiceIsolationState.experimentID: true],
-            voiceIsolation: LabsVoiceIsolationState(models: models, separateOverlaps: true, enrollment: enrollment,
-                                                    hasProfile: enrolled))
+            voiceIsolation: LabsVoiceIsolationState(models: models, separateOverlaps: true, enrollment: enrollment))
     }
 }
 

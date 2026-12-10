@@ -176,20 +176,18 @@ nonisolated public struct LabsVoiceIsolationState: Equatable, Sendable {
         case recording(elapsedSeconds: Double, targetSeconds: Double, level: Double)
         case processing
         case enrolled(micCount: Int, hasTemporaryShift: Bool)
-        case failed(String)
+        /// Why the enrollment failed, and whether the profile from before it is kept.
+        case failed(String, keptProfile: Bool = false)
     }
 
     public var models: Models
     public var separateOverlaps: Bool
     public var enrollment: Enrollment
-    /// Whether a saved profile exists, which a failed re-enrollment keeps.
-    public var hasProfile: Bool
 
-    public init(models: Models, separateOverlaps: Bool, enrollment: Enrollment, hasProfile: Bool = false) {
+    public init(models: Models, separateOverlaps: Bool, enrollment: Enrollment) {
         self.models = models
         self.separateOverlaps = separateOverlaps
         self.enrollment = enrollment
-        self.hasProfile = hasProfile
     }
 
     public var modelsReady: Bool { if case .ready = models { true } else { false } }
@@ -218,7 +216,7 @@ nonisolated public struct LabsVoiceIsolationState: Equatable, Sendable {
     public var controls: [LabsVoiceIsolationAction] {
         switch enrollment {
         case .notEnrolled: [.enroll]
-        case .failed: hasProfile ? [.reEnroll, .forgetVoice] : [.enroll]
+        case .failed(_, let kept): kept ? [.reEnroll, .forgetVoice] : [.enroll]
         case .recording(let elapsed, _, _):
             elapsed >= Self.minimumEnrollmentSeconds ? [.finishEarly, .cancelEnrollment] : [.cancelEnrollment]
         case .processing: []
@@ -230,7 +228,7 @@ nonisolated public struct LabsVoiceIsolationState: Equatable, Sendable {
     public var enrollmentStatus: String {
         switch enrollment {
         case .notEnrolled: String(localized: "Not enrolled")
-        case .failed: hasProfile ? String(localized: "Enrolled \u{00B7} previous profile kept")
+        case .failed(_, let kept): kept ? String(localized: "Enrolled \u{00B7} previous profile kept")
             : String(localized: "Not enrolled")
         case .recording: String(localized: "Read this aloud in your usual voice:")
         case .processing: String(localized: "Calibrating voice profile\u{2026}")
@@ -268,26 +266,13 @@ private struct VoiceIsolationCard: View {
     @ViewBuilder
     private var modelsTrailing: some View {
         switch state.models {
-        case .ready:
-            HStack(spacing: 6) {
-                StatusIndicator(.ready)
-                Text("Ready").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.ink)
-            }
-            .accessibilityHidden(true)
+        case .ready: ModelReadyBadge()
         case .preparing: GlacierBar().frame(width: 72)
-        case .download(.downloading(let received, let size)):
-            HStack(spacing: 10) {
-                GlacierBar(fraction: ModelSize.fraction(received: received, of: size)).frame(width: 72)
-                button(.cancelDownload)
-            }
-        case .download(.failed):
-            HStack(spacing: 10) {
-                StatusIndicator(.problem)
-                Button(String(localized: "Try Again")) { perform(.download) }.buttonStyle(PrimaryButtonStyle(size: .compact))
-            }
         // Never offered (`Models` says so), but a caller that passes it gets no Download for a Mac with no build.
         case .download(.unavailable): EmptyView()
-        case .download: button(.download, primary: true)
+        case .download(let status):
+            ModelDownloadTrailing(status: status, cancelSize: .compact, download: { perform(.download) },
+                                  cancel: { perform(.cancelDownload) })
         case .missing, .failed: HStack(spacing: 6) { button(.revealModelsFolder); button(.reloadModels) }
         }
     }
@@ -313,7 +298,7 @@ private struct VoiceIsolationCard: View {
                 Spacer(minLength: 0)
             }
             Group {
-                if case .failed(let reason) = state.enrollment { InlineMessage(reason) }
+                if case .failed(let reason, _) = state.enrollment { InlineMessage(reason) }
                 if let recording = state.recording {
                     Text(String(localized: """
                         The morning light came through the kitchen window as I made coffee, checked the weather, and \

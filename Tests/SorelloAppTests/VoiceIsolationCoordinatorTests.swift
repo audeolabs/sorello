@@ -13,25 +13,60 @@ import VoiceIsolation
 // only when asked, enrollment records once and keeps no audio, a suppressed dictation is offered back for 90 s from
 // memory, the profile learns only from what its own dictation pasted, and only the session's dictations are isolated.
 
-/// A runtime whose models are as the test says, and which counts what it was asked.
+/// A runtime whose models are as the test says, and which counts what it was asked. Its sessions pass the audio
+/// through and finish with the report the test queued, so the real isolating engine runs in front of the session.
 final class FakeVoiceRuntime: VoiceIsolationRuntimeProviding {
     struct Counts: Equatable {
         var reloads = 0, prepares = 0, warms = 0, evictions = 0
     }
 
-    private let state: Mutex<(status: VoiceIsolationBundleStatus, afterReload: VoiceIsolationBundleStatus?, counts: Counts)>
+    /// What a session was made for.
+    struct SessionRequest: Equatable {
+        var micID: String
+        var separateOverlaps: Bool
+    }
+
+    private struct State {
+        var status: VoiceIsolationBundleStatus
+        var afterReload: VoiceIsolationBundleStatus?
+        var counts = Counts()
+        var sessions: [SessionRequest] = []
+        var queued: (report: VoiceIsolationReport, deferred: Bool)?
+        var held: [CheckedContinuation<Void, Never>] = []
+    }
+
+    private let state: Mutex<State>
     private let segmenter: any VoiceSegmenting
     let modelsDirectory: URL
 
     init(_ status: VoiceIsolationBundleStatus, afterReload: VoiceIsolationBundleStatus? = nil, directory: URL,
          segmenter: any VoiceSegmenting = FakeSegmenter()) {
-        state = Mutex((status, afterReload, Counts()))
+        state = Mutex(State(status: status, afterReload: afterReload))
         self.segmenter = segmenter
         modelsDirectory = directory.appendingPathComponent("VoiceIsolationModels", isDirectory: true)
     }
 
     var status: VoiceIsolationBundleStatus { state.withLock { $0.status } }
     var counts: Counts { state.withLock { $0.counts } }
+    /// The sessions made, one for each isolated dictation, in order.
+    var sessions: [SessionRequest] { state.withLock { $0.sessions } }
+    /// Deferred reports waiting for `sendHeld()`.
+    var held: Int { state.withLock { $0.held.count } }
+
+    /// What the next session reports when its dictation finishes; `deferred` holds it until `sendHeld()`, as one
+    /// whose embedding is still being made would be. The engine stamps it with its dictation's id.
+    func queue(_ report: VoiceIsolationReport, deferred: Bool = false) {
+        state.withLock { $0.queued = (report, deferred) }
+    }
+
+    /// Lets the deferred reports go, oldest first.
+    func sendHeld() {
+        let held = state.withLock { state in
+            defer { state.held = [] }
+            return state.held
+        }
+        for waiting in held { waiting.resume() }
+    }
 
     func reload() {
         state.withLock { state in
@@ -52,8 +87,27 @@ final class FakeVoiceRuntime: VoiceIsolationRuntimeProviding {
     func warmOverlapSeparatorInBackground() { state.withLock { $0.counts.warms += 1 } }
     func evictOverlapSeparatorNow() async { state.withLock { $0.counts.evictions += 1 } }
     func makeSession(micID: String, separateOverlaps: Bool, profile: VoiceProfile) -> (any VoiceIsolationChunkSession)? {
-        nil
+        let queued = state.withLock { state in
+            state.sessions.append(SessionRequest(micID: micID, separateOverlaps: separateOverlaps))
+            defer { state.queued = nil }
+            return state.queued
+        }
+        guard let queued else { return PassingSession(finish: VoiceIsolationFinish(decision: .passRaw, tailSamples: [])) }
+        let report: VoiceIsolationFinish.Report = !queued.deferred ? .immediate(queued.report) : .deferred { [self] in
+            await withCheckedContinuation { waiting in state.withLock { $0.held.append(waiting) } }
+            return queued.report
+        }
+        return PassingSession(finish: VoiceIsolationFinish(decision: queued.report.decision, tailSamples: [],
+                                                           report: report))
     }
+}
+
+/// Keeps every sample and finishes as it was told.
+private struct PassingSession: VoiceIsolationChunkSession {
+    let finish: VoiceIsolationFinish
+    func appendAndDrain(_ samples: [Float]) async -> [Float] { samples }
+    func finish() async -> VoiceIsolationFinish { finish }
+    func cancel() async {}
 }
 
 /// Hears one speaker throughout whatever it is given.
@@ -86,110 +140,16 @@ final class HeldSegmenter: VoiceSegmenting {
 
 struct FakeEmbedder: SpeakerEmbedding {
     static let voice: [Float] = [1, 0, 0, 0]
-    let embeddingDimension = 4
     func embed(_ samples: [Float]) throws -> [Float] { Self.voice }
-}
-
-/// Stands in for the isolating engine: records what the session opened through it, and sends the report the test
-/// queued when a dictation's stream finishes, carrying the dictation's id as the real one does. A deferred report is
-/// held until the test sends it, as one whose embedding is still being made would be.
-final class IsolationProbe: Sendable {
-    private struct State {
-        var opened: [DictationID?] = []
-        var activation: (@Sendable () -> VoiceIsolationActivation)?
-        var report: (@Sendable (VoiceIsolationReport) -> Void)?
-        var next: VoiceIsolationReport?
-        var defers = false
-        var held: [VoiceIsolationReport] = []
-    }
-
-    private let state = Mutex(State())
-    var opened: Int { state.withLock { $0.opened.count } }
-    /// The dictation each stream was opened for, in order.
-    var openedIDs: [DictationID?] { state.withLock { $0.opened } }
-    var activation: VoiceIsolationActivation? { state.withLock { $0.activation }?() }
-    var held: Int { state.withLock { $0.held.count } }
-
-    /// What the next dictation reports when it finishes; `deferred` holds it until `sendHeld()`.
-    func queue(_ report: VoiceIsolationReport, deferred: Bool = false) {
-        state.withLock {
-            $0.next = report
-            $0.defers = deferred
-        }
-    }
-
-    /// Reports now, as a dictation finishing would.
-    func send(_ report: VoiceIsolationReport) { state.withLock { $0.report }?(report) }
-
-    /// Sends the reports held back, oldest first.
-    func sendHeld() {
-        let held = state.withLock { state in
-            defer { state.held = [] }
-            return state.held
-        }
-        for report in held { send(report) }
-    }
-
-    func wrap(_ inner: any SpeechTranscribing, _ activation: @escaping @Sendable () -> VoiceIsolationActivation,
-              _ report: @escaping @Sendable (VoiceIsolationReport) -> Void) -> any SpeechTranscribing {
-        state.withLock {
-            $0.activation = activation
-            $0.report = report
-        }
-        return Wrapped(inner: inner, probe: self)
-    }
-
-    private final class Wrapped: SpeechTranscribing {
-        let inner: any SpeechTranscribing, probe: IsolationProbe
-        init(inner: any SpeechTranscribing, probe: IsolationProbe) {
-            self.inner = inner
-            self.probe = probe
-        }
-
-        func prepare() async { await inner.prepare() }
-        func readiness() -> AsyncStream<EngineReadiness> { inner.readiness() }
-        func openStream(_ options: SpeechStreamOptions) -> any SpeechStreaming {
-            let id = probe.activation?.dictationID
-            probe.state.withLock { $0.opened.append(id) }
-            return Stream(inner: inner.openStream(options), probe: probe, id: id)
-        }
-    }
-
-    private final class Stream: SpeechStreaming {
-        let inner: any SpeechStreaming, probe: IsolationProbe, id: DictationID?
-        init(inner: any SpeechStreaming, probe: IsolationProbe, id: DictationID?) {
-            self.inner = inner
-            self.probe = probe
-            self.id = id
-        }
-
-        func append(_ samples: [Float]) { inner.append(samples) }
-        func cancel() { inner.cancel() }
-        func finish() async throws -> SpeechResult {
-            let result = try await inner.finish()
-            let id = self.id
-            let now: VoiceIsolationReport? = probe.state.withLock { state in
-                guard var next = state.next else { return nil }
-                state.next = nil
-                next.dictationID = next.dictationID ?? id
-                guard state.defers else { return next }
-                state.held.append(next)
-                return nil
-            }
-            if let now { probe.send(now) }
-            return result
-        }
-    }
 }
 
 /// The app with "Only my voice" over fakes, its runtime and download as given.
 @MainActor
 private final class VoiceRig {
     let harness: Harness
-    let probe = IsolationProbe()
     let runtime: FakeVoiceRuntime
     let store: VoiceProfileStore
-    let corrupt: AsyncStream<VoiceRuntimeEvent>.Continuation
+    let corrupt: AsyncStream<Void>.Continuation
     /// The screen notes' fakes, when the rig has them.
     let notes: NoteFakes?
     var voice: VoiceIsolationCoordinator { harness.app.voiceIsolation! }
@@ -204,14 +164,14 @@ private final class VoiceRig {
             try store.save(VoiceProfileData(anchor: FakeEmbedder.voice, microphones: [
                 "built-in": .init(embeddings: [FakeEmbedder.voice], prototype: FakeEmbedder.voice)]))
         }
-        let (events, corrupt) = AsyncStream<VoiceRuntimeEvent>.makeStream()
+        let (bundleCorrupt, corrupt) = AsyncStream<Void>.makeStream()
         self.corrupt = corrupt
-        let probe = self.probe, clock = ManualClock()
+        let clock = ManualClock()
         notes = screenNotes ? NoteFakes(clock: clock) : nil
         harness = Harness(directory: directory, defaults: defaults, microphone: microphone,
                           screenNotes: notes?.platform, clock: clock, voiceIsolation:
             VoiceIsolationDependencies(profile: VoiceProfile(), store: store, runtime: runtime, download: download,
-                                       events: events, wrapSpeech: { probe.wrap($0, $1, $2) }))
+                                       bundleCorrupt: bundleCorrupt))
         harness.app.settings.onlyMyVoice = on
         harness.app.settings.screenNotes = screenNotes
         harness.app.start()
@@ -233,7 +193,7 @@ private final class VoiceRig {
 
     func offer(_ report: VoiceIsolationReport = suppressed()) async throws -> UInt64 {
         let before = voice.notice?.id
-        probe.send(report)
+        voice.handleReport(report)
         await eventually { voice.notice != nil && voice.notice?.id != before }
         return try #require(voice.notice?.id)
     }
@@ -305,7 +265,7 @@ private final class VoiceRig {
         let rig = try VoiceRig(directory.url, suite.defaults, status: .modelsMissing(directory: directory.url),
                                download: download)
         await eventually { download.refreshes == 1 }
-        rig.corrupt.yield(.bundleCorrupt)
+        rig.corrupt.yield()
         await eventually { download.refreshes == 2 }
         await eventually { if case .failed = rig.voice.labsUIState.models { true } else { false } }
 
@@ -339,7 +299,7 @@ private final class VoiceRig {
         await eventually { rig.voice.enrollment == .enrolled(micCount: 1, hasTemporaryShift: false) }
         await rig.voice.saved()
         #expect(rig.store.load() != nil)
-        #expect(rig.voice.labsUIState.hasProfile)
+        #expect(rig.voice.labsUIState.controls == [.reEnroll, .forgetVoice])
     }
 
     /// The passage to read appears only once the microphone records it.
@@ -425,8 +385,20 @@ private final class VoiceRig {
             await eventually { if case .failed = rig.voice.enrollment { true } else { false } }
             await rig.voice.saved()
             #expect(rig.store.load() == nil, "\(event)")
-            #expect(!rig.voice.labsUIState.hasProfile)
+            #expect(rig.voice.labsUIState.controls == [.enroll], "No profile was kept: \(event)")
         }
+    }
+
+    /// A re-enrollment that fails keeps the profile made before it, and Labs offers it again beside Forget.
+    @Test func aFailedReEnrollmentKeepsTheProfile() async throws {
+        let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
+        let rig = try VoiceRig(directory.url, suite.defaults, microphone: DeniedMicrophone(), enrolled: true)
+        rig.voice.startEnrollment()
+        await eventually { if case .failed(_, keptProfile: true) = rig.voice.enrollment { true } else { false } }
+        #expect(rig.voice.labsUIState.controls == [.reEnroll, .forgetVoice])
+        #expect(rig.voice.labsUIState.enrollmentStatus == "Enrolled \u{00B7} previous profile kept")
+        rig.harness.windows.main.labs.perform(.forgetVoice)
+        #expect(rig.voice.labsUIState.enrollment == .notEnrolled)
     }
 
     /// Forgetting the voice while the profile is being made wins: the profile that was being made is never kept.
@@ -447,7 +419,7 @@ private final class VoiceRig {
         await eventually { segmenter.left == 1 }
         for _ in 0..<20 { await Task.yield() }
         await rig.voice.saved()
-        #expect(rig.voice.enrollment == .notEnrolled && !rig.voice.labsUIState.hasProfile)
+        #expect(rig.voice.labsUIState.enrollment == .notEnrolled)
         #expect(!FileManager.default.fileExists(atPath: rig.store.fileURL.path))
     }
 
@@ -504,7 +476,8 @@ private final class VoiceRig {
         let rig = try VoiceRig(directory.url, suite.defaults, enrolled: true)
         let id = try await rig.offer()
         #expect(rig.voice.holdsRecoveryAudio)
-        #expect(rig.harness.pill.current == .notice(try #require(rig.voice.notice)))
+        let shown = try #require(rig.voice.notice)
+        await eventually { rig.harness.pill.current == .notice(shown) }
         #expect(rig.voice.notice?.text == "Filtered by Only my voice")
         #expect(rig.voice.notice?.actions.map(\.title) == ["Transcribe Anyway", "That Was Me (72 h)", "Dismiss"])
 
@@ -666,7 +639,7 @@ private final class VoiceRig {
         let rig = try VoiceRig(directory.url, suite.defaults, enrolled: true)
         await eventually { rig.harness.app.runtime.state.engine == .ready }
         rig.harness.speech.transcript = ""
-        rig.probe.queue(VoiceRig.suppressed())
+        rig.runtime.queue(VoiceRig.suppressed())
         await rig.harness.dictate()
         await eventually { rig.voice.notice != nil }
         await eventually { rig.harness.pill.current == .notice(rig.voice.notice!) }
@@ -679,7 +652,7 @@ private final class VoiceRig {
         let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
         let rig = try VoiceRig(directory.url, suite.defaults, enrolled: true)
         await eventually { rig.harness.app.runtime.state.engine == .ready }
-        rig.probe.queue(VoiceRig.isolated())
+        rig.runtime.queue(VoiceRig.isolated())
         await rig.harness.dictate()
         await eventually { rig.voice.enrollment == .enrolled(micCount: 2, hasTemporaryShift: false) }
         #expect(await rig.savedMicrophones() == ["built-in", "usb-mic"])
@@ -690,13 +663,13 @@ private final class VoiceRig {
         let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
         let rig = try VoiceRig(directory.url, suite.defaults, enrolled: true)
         await eventually { rig.harness.app.runtime.state.engine == .ready }
-        rig.probe.queue(VoiceRig.isolated(), deferred: true)
+        rig.runtime.queue(VoiceRig.isolated(), deferred: true)
         await rig.harness.dictate()
-        await eventually { rig.harness.inserter.composed.count == 1 && rig.probe.held == 1 }
+        await eventually { rig.harness.inserter.composed.count == 1 && rig.runtime.held == 1 }
         await eventually { rig.harness.app.runtime.state.dictationCount == 0 }
-        rig.probe.sendHeld()
+        rig.runtime.sendHeld()
         await eventually { rig.voice.enrollment == .enrolled(micCount: 2, hasTemporaryShift: false) }
-        #expect(rig.probe.openedIDs.count == 1 && rig.probe.openedIDs.first! != nil)
+        #expect(rig.runtime.sessions.count == 1)
     }
 
     @Test func aReportArrivingAfterADiscardTeachesNothing() async throws {
@@ -718,10 +691,10 @@ private final class VoiceRig {
         rig.voice.handleReport(VoiceRig.isolated(id))
         rig.voice.onDictationCompleted(id, pasted: false)
         rig.voice.onDictationCompleted(id, pasted: true)
-        // A report with no dictation's id waits for the next dictation's end, as a direct caller expects.
+        // A report that names no dictation teaches nothing, whichever dictation is pasted after it.
+        rig.voice.onDictationStarted(DictationID(2))
         rig.voice.handleReport(VoiceRig.isolated())
-        rig.voice.onDictationCompleted(DictationID(2), pasted: false)
-        rig.voice.onDictationCompleted(DictationID(3), pasted: true)
+        rig.voice.onDictationCompleted(DictationID(2), pasted: true)
         #expect(await rig.savedMicrophones() == ["built-in"])
         #expect(rig.voice.enrollment == .enrolled(micCount: 1, hasTemporaryShift: false))
     }
@@ -783,7 +756,7 @@ private final class VoiceRig {
         await eventually { app.runtime.state.engine == .ready }
         await rig.harness.dictate()
         await eventually { rig.harness.inserter.composed.count == 1 }
-        #expect(rig.probe.opened == 1 && rig.harness.speech.opened.count == 1)
+        #expect(rig.runtime.sessions.count == 1 && rig.harness.speech.opened.count == 1)
 
         #expect(app.speech as AnyObject === rig.harness.speech)
         #expect(app.files as AnyObject === rig.harness.speech.files)
@@ -791,7 +764,7 @@ private final class VoiceRig {
         let id = try #require(rig.harness.windows.main.runLog.items.first?.id)
         rig.harness.windows.main.runLog.actions.retry(id)
         await eventually { rig.harness.speech.retries == 1 }
-        #expect(rig.probe.opened == 1, "A retry did not open an isolated stream")
+        #expect(rig.runtime.sessions.count == 1, "A retry did not open an isolated stream")
     }
 
     @Test func aScreenNoteIsNotIsolated() async throws {
@@ -804,33 +777,45 @@ private final class VoiceRig {
         rig.harness.app.relay.handle(.screenNotePressed, at: rig.harness.clock.now)
         await eventually { notes.phase == .idle }
         #expect(rig.harness.speech.wordRequests == 1, "The engine itself heard the narration")
-        #expect(rig.probe.opened == 0)
+        #expect(rig.runtime.sessions.isEmpty)
     }
 
-    /// Each dictation's stream opens knowing which dictation it is, so its report can say.
+    /// Each dictation's stream opens knowing which dictation it is, so its report teaches only by its own ending.
     @Test func eachStreamCarriesItsDictationsID() async throws {
         let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
-        let rig = try VoiceRig(directory.url, suite.defaults)
+        let rig = try VoiceRig(directory.url, suite.defaults, enrolled: true)
         await eventually { rig.harness.app.runtime.state.engine == .ready }
+        rig.runtime.queue(VoiceRig.isolated(micID: "first-mic"))
         await rig.harness.dictate()
         await eventually { rig.harness.inserter.composed.count == 1 }
         rig.harness.clock.advance(by: 5)
+        rig.runtime.queue(VoiceRig.isolated(micID: "second-mic"))
         await rig.harness.dictate()
         await eventually { rig.harness.inserter.composed.count == 2 }
-        let ids = rig.probe.openedIDs.compactMap { $0 }
-        #expect(ids.count == 2 && ids[0] < ids[1])
+        await eventually { rig.voice.enrollment == .enrolled(micCount: 3, hasTemporaryShift: false) }
+        #expect(await rig.savedMicrophones() == ["built-in", "first-mic", "second-mic"])
     }
 
     /// The engine reads the experiment's settings and microphone when a stream opens.
     @Test func theEngineReadsTheSettingsAsTheyAre() async throws {
         let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
         let rig = try VoiceRig(directory.url, suite.defaults, on: false)
-        #expect(rig.probe.activation == VoiceIsolationActivation(isEnabled: false, separateOverlaps: true,
-                                                                  micID: "built-in"))
+        await eventually { rig.harness.app.runtime.state.engine == .ready }
+        await rig.harness.dictate()
+        await eventually { rig.harness.inserter.composed.count == 1 }
+        #expect(rig.runtime.sessions.isEmpty, "Off, the engine's own stream is used")
+
         rig.harness.windows.main.labs.set(LabsVoiceIsolationState.experimentID, true)
         rig.harness.windows.main.labs.perform(.separateOverlaps(false))
-        await eventually { rig.probe.activation?.isEnabled == true && rig.probe.activation?.separateOverlaps == false }
+        await eventually {
+            let now = rig.voice.activation.withLock { $0 }
+            return now.isEnabled && !now.separateOverlaps
+        }
         await eventually { rig.runtime.counts.evictions == 1 }
+        rig.harness.clock.advance(by: 5)
+        await rig.harness.dictate()
+        await eventually { rig.harness.inserter.composed.count == 2 }
+        #expect(rig.runtime.sessions == [.init(micID: "built-in", separateOverlaps: false)])
     }
 
     @Test func theExperimentIsOffAndOverlapSeparationOnUntilChanged() throws {

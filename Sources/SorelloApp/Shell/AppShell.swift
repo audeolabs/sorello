@@ -269,27 +269,20 @@ extension AppShell {
         let pinned = info.voiceIsolationPin.map {
             PinnedModel(pin: $0, storeDirectory: paths.voiceIsolationPinnedModelsDirectory)
         }
-        let (events, reported) = AsyncStream<VoiceRuntimeEvent>.makeStream()
+        let (bundleCorrupt, corrupted) = AsyncStream<Void>.makeStream()
+        // The runtime hands the profile each cohort it loads, in order and on its own thread, as it loads it.
+        let profile = VoiceProfile()
         let quick: (@Sendable () -> URL?)? = pinned.map { pinned in { @Sendable in pinned.storedDirectory } }
         let verify: (@Sendable () -> URL?)? = pinned.map { pinned in { @Sendable in pinned.verifiedStoredDirectory() } }
         let runtime = CoreMLVoiceIsolationRuntime(
             appModelsDirectory: paths.voiceIsolationModelsDirectory,
             environment: info.updateFeed == nil ? ProcessInfo.processInfo.environment : [:], quickPinnedDirectory: quick,
             verifyPinnedDirectory: verify,
-            onCohortReloaded: { @Sendable cohort in reported.yield(.cohortReloaded(cohort)) },
-            onPinnedBundleCorrupt: { @Sendable in reported.yield(.bundleCorrupt) })
-        let profile = VoiceProfile(cohort: runtime.cohort)
+            onCohortReloaded: { @Sendable cohort in profile.updateCohort(cohort) },
+            onPinnedBundleCorrupt: { @Sendable in corrupted.yield() })
         return VoiceIsolationDependencies(
             profile: profile, store: VoiceProfileStore(fileURL: paths.voiceProfileFile), runtime: runtime,
-            download: pinned.map { PinnedDownload(model: $0, version: info.version) }, events: events,
-            wrapSpeech: { inner, activation, report in
-                VoiceIsolatingSpeechEngine(
-                    inner: inner, activation: activation,
-                    sessionFactory: { @Sendable micID, separate in
-                        runtime.makeSession(micID: micID, separateOverlaps: separate, profile: profile)
-                    },
-                    onReport: report)
-            })
+            download: pinned.map { PinnedDownload(model: $0, version: info.version) }, bundleCorrupt: bundleCorrupt)
     }
 }
 

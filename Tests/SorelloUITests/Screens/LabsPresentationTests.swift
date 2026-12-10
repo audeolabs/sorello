@@ -35,9 +35,8 @@ struct LabsPresentationTests {
 @MainActor
 struct VoiceIsolationPresentationTests {
     private func state(_ models: LabsVoiceIsolationState.Models = .ready(overlapAvailable: true),
-                       _ enrollment: LabsVoiceIsolationState.Enrollment = .notEnrolled,
-                       hasProfile: Bool = false) -> LabsVoiceIsolationState {
-        LabsVoiceIsolationState(models: models, separateOverlaps: true, enrollment: enrollment, hasProfile: hasProfile)
+                       _ enrollment: LabsVoiceIsolationState.Enrollment = .notEnrolled) -> LabsVoiceIsolationState {
+        LabsVoiceIsolationState(models: models, separateOverlaps: true, enrollment: enrollment)
     }
 
     @Test func theCardIsShownOnlyWhileTheExperimentIsOn() {
@@ -80,8 +79,10 @@ struct VoiceIsolationPresentationTests {
         #expect(enrolled.enrollmentStatus == "Enrolled \u{00B7} 2 microphones")
         #expect(state(.ready(overlapAvailable: true), .enrolled(micCount: 1, hasTemporaryShift: false)).controls
                 == [.reEnroll, .forgetVoice])
-        let failedKept = state(.ready(overlapAvailable: true), .failed("Too short"), hasProfile: true)
+        let failedKept = state(.ready(overlapAvailable: true), .failed("Too short", keptProfile: true))
         #expect(failedKept.controls == [.reEnroll, .forgetVoice])
-        #expect(state(.ready(overlapAvailable: true), .failed("Too short")).controls == [.enroll])
+        #expect(failedKept.enrollmentStatus == "Enrolled \u{00B7} previous profile kept")
+        let failed = state(.ready(overlapAvailable: true), .failed("Too short"))
+        #expect(failed.controls == [.enroll] && failed.enrollmentStatus == "Not enrolled")
     }
 }
