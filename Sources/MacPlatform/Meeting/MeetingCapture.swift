@@ -82,13 +82,7 @@ private final class StreamReceiver: NSObject, SCStreamOutput, SCStreamDelegate, 
         case .screen: return  // never read
         @unknown default: return
         }
-        guard sampleBuffer.isValid, CMSampleBufferGetNumSamples(sampleBuffer) > 0 else { return }
-        guard let buffer = AVAudioPCMBuffer.copying(sampleBuffer) else {
-            Diagnostics.record("meeting.unreadableBuffer")
-            delivery.finish()
-            return
-        }
-        delivery.receive(buffer, from: speaker, at: sampleBuffer.presentationTimeStamp)
+        delivery.receive(sampleBuffer, from: speaker)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {

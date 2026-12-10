@@ -54,6 +54,22 @@ enum Tone {
     static func peak(of samples: [Float]) -> Float {
         samples.map(abs).max() ?? 0
     }
+
+    /// `source` in a sample buffer, as a capture output hands it over. Not ready leaves its data out, as a buffer whose
+    /// data is still to come.
+    static func sampleBuffer(_ source: AVAudioPCMBuffer, at time: CMTime = .zero, ready: Bool = true) -> CMSampleBuffer? {
+        var sampleBuffer: CMSampleBuffer?
+        guard CMAudioSampleBufferCreateWithPacketDescriptions(
+            allocator: nil, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil,
+            formatDescription: source.format.formatDescription, sampleCount: CMItemCount(source.frameLength),
+            presentationTimeStamp: time, packetDescriptions: nil, sampleBufferOut: &sampleBuffer) == noErr,
+            let sampleBuffer else { return nil }
+        guard ready else { return sampleBuffer }
+        let status = CMSampleBufferSetDataBufferFromAudioBufferList(
+            sampleBuffer, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0,
+            bufferList: source.audioBufferList)
+        return status == noErr ? sampleBuffer : nil
+    }
 }
 
 @Suite("Audio conversion")
@@ -110,25 +126,30 @@ struct AudioConversionTests {
         #expect(samples == original)
     }
 
-    @Test("A capture output's sample buffer is copied out in its own format")
+    @Test("A capture output's sample buffer is copied out in its own format, every channel of it")
     func copiesSampleBuffer() throws {
+        // Interleaved 16-bit stereo, mono Float32, and planar Float32 stereo, which ScreenCaptureKit's sound is.
         for source in [Tone.buffer(rate: 48_000, channels: 2, frames: 480, format: .pcmFormatInt16, interleaved: true),
-                       Tone.buffer(rate: 16_000, frames: 160)] {
-            var sampleBuffer: CMSampleBuffer?
-            #expect(CMAudioSampleBufferCreateWithPacketDescriptions(
-                allocator: nil, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil,
-                formatDescription: source.format.formatDescription, sampleCount: CMItemCount(source.frameLength),
-                presentationTimeStamp: .zero, packetDescriptions: nil, sampleBufferOut: &sampleBuffer) == noErr)
-            let made = try #require(sampleBuffer)
-            #expect(CMSampleBufferSetDataBufferFromAudioBufferList(
-                made, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0,
-                bufferList: source.audioBufferList) == noErr)
+                       Tone.buffer(rate: 16_000, frames: 160),
+                       Tone.buffer(rate: 48_000, channels: 2, frames: 480)] {
+            let made = try #require(Tone.sampleBuffer(source))
             let copy = try #require(AVAudioPCMBuffer.copying(made))
             #expect(copy.format == source.format)
             #expect(copy.frameLength == source.frameLength)
-            let bytes = Int(source.audioBufferList.pointee.mBuffers.mDataByteSize)
-            #expect(memcmp(copy.audioBufferList.pointee.mBuffers.mData, source.audioBufferList.pointee.mBuffers.mData,
-                           bytes) == 0)
+            let copied = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+            let original = UnsafeMutableAudioBufferListPointer(source.mutableAudioBufferList)
+            #expect(copied.count == original.count)
+            for (copied, original) in zip(copied, original) {
+                #expect(copied.mDataByteSize == original.mDataByteSize)
+                #expect(memcmp(copied.mData, original.mData, Int(original.mDataByteSize)) == 0)
+            }
         }
+    }
+
+    @Test("A sample buffer whose data is not ready is not copied")
+    func unreadySampleBuffer() throws {
+        let made = try #require(Tone.sampleBuffer(Tone.buffer(rate: 48_000, channels: 2, frames: 480), ready: false))
+        #expect(!CMSampleBufferDataIsReady(made))
+        #expect(AVAudioPCMBuffer.copying(made) == nil)
     }
 }

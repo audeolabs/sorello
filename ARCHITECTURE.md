@@ -2253,7 +2253,8 @@ written from this section; no code is taken from another app.
   only a live run can confirm: that ScreenCaptureKit stamps both sides'
   sound on one clock, and that neither side arrives more than a second
   behind the other.
-- **Sound that cannot be read.** A sound buffer that cannot be read or
+- **Sound that cannot be read.** A sound buffer whose data is not ready
+  yet is passed over. One that is ready and still cannot be read or
   converted ends the capture, as the stream stopping by itself does, so
   a side that can no longer be heard is never left silent unnoticed.
 - **Dictation meanwhile.** The meeting does not use the dictation's

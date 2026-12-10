@@ -30,6 +30,20 @@ final class MeetingAudioDelivery: Sendable {
         (audio, continuation) = AsyncStream.makeStream(of: MeetingAudio.self, bufferingPolicy: .unbounded)
     }
 
+    /// A capture output's sample buffer of `speaker`'s sound. One with no samples, or whose data is not ready yet (Core
+    /// Media copies nothing out of it then), is passed over; one that is ready and still cannot be read ends the
+    /// audio, as one that cannot be converted does.
+    func receive(_ sampleBuffer: CMSampleBuffer, from speaker: MeetingSpeaker) {
+        guard sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer),
+              CMSampleBufferGetNumSamples(sampleBuffer) > 0 else { return }
+        guard let buffer = AVAudioPCMBuffer.copying(sampleBuffer) else {
+            Diagnostics.record("meeting.unreadableBuffer")
+            finish()
+            return
+        }
+        receive(buffer, from: speaker, at: sampleBuffer.presentationTimeStamp)
+    }
+
     /// One buffer of `speaker`'s sound, presented at `presentation` on the stream's clock. A buffer that cannot be
     /// converted ends the audio, as the stream stopping by itself does: a side that can no longer be heard is not
     /// left silent unnoticed.

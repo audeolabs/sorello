@@ -119,6 +119,55 @@ struct MeetingAudioDeliveryTests {
         #expect(all.flatMap(\.samples).count == 1_600)
     }
 
+    @Test("The Mac's sound as ScreenCaptureKit sends it, planar 48 kHz stereo, becomes 16 kHz mono")
+    func planarSampleBuffers() async throws {
+        let delivery = MeetingAudioDelivery()
+        for (index, buffer) in Tone.buffers(rate: 48_000, channels: 2, seconds: 1).enumerated() {
+            #expect(!buffer.format.isInterleaved)
+            delivery.receive(try #require(Tone.sampleBuffer(buffer, at: at(7 + Double(index) * 0.01))), from: .them)
+        }
+        delivery.finish()
+        let all = await delivered(delivery)
+        let heard = all.flatMap(\.samples)
+        #expect(all.allSatisfy { $0.speaker == .them })
+        #expect(all.first?.time == 0)
+        #expect(abs(heard.count - 16_000) <= 2)
+        #expect(abs(Tone.frequency(of: heard) - 440) < 3)
+        #expect(abs(Tone.peak(of: heard) - 0.5) < 0.03)
+    }
+
+    @Test("A sample buffer whose data is not ready yet is passed over, and the capture goes on")
+    func unreadyIsPassedOver() async throws {
+        let delivery = MeetingAudioDelivery()
+        let tone = Tone.buffer(rate: 16_000, frames: 160)
+        delivery.receive(try #require(Tone.sampleBuffer(tone, at: at(1), ready: false)), from: .me)
+        delivery.receive(try #require(Tone.sampleBuffer(tone, at: at(1.5))), from: .me)
+        delivery.finish()
+        let all = await delivered(delivery)
+        #expect(all.map(\.time) == [0])
+        #expect(all.flatMap(\.samples).count == 160)
+    }
+
+    @Test("A sound buffer that cannot be converted ends the audio, and nothing is delivered after it")
+    func unconvertibleEnds() async throws {
+        // 16-bit float is linear PCM that no converter takes.
+        var description = AudioStreamBasicDescription(
+            mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, mBytesPerPacket: 2, mFramesPerPacket: 1,
+            mBytesPerFrame: 2, mChannelsPerFrame: 1, mBitsPerChannel: 16, mReserved: 0)
+        let format = try #require(AVAudioFormat(streamDescription: &description))
+        let odd = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480))
+        odd.frameLength = 480
+
+        let delivery = MeetingAudioDelivery()
+        delivery.receive(Tone.buffer(rate: 16_000, frames: 160), from: .me, at: at(2))
+        delivery.receive(odd, from: .them, at: at(2.01))
+        delivery.receive(Tone.buffer(rate: 16_000, frames: 160), from: .me, at: at(2.02))
+        let all = await delivered(delivery)  // returns only because `audio` finished, without `finish()`
+        #expect(all.map(\.speaker) == [.me])
+        #expect(all.flatMap(\.samples).count == 160)
+    }
+
     @Test("A refusal by the system is not permitted; any other failure failed")
     func failures() {
         let refused = NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userDeclined.rawValue)
