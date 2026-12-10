@@ -308,7 +308,8 @@ final class KeyboardInput: KeyAreaViewDelegate {
         return LoadedSoftKeyEdges(manifest: manifest, model: model)
     }
 
-    /// The key a soft tap types: the nearest key, unless `TapDecoder` re-decides it from the prior. The
+    /// The key a soft tap types: the nearest key, unless `TapDecoder` re-decides it from the prior (`SoftTap`: the
+    /// tap prior's rolling reading, mixed with autocorrect's word prior where it corrects the field). The
     /// context is the text before the cursor as the editor knows it, own edits the proxy has not shown yet
     /// included, plus the space owed after a swiped word (`KeyboardEditor.tapPriorContext`), under the bundle's
     /// rule. The prior's cache is bound to the current field first, and a tap bound to another identified field
@@ -321,22 +322,15 @@ final class KeyboardInput: KeyAreaViewDelegate {
         tapPrior?.bind(to: current)
         guard proxy?.isSecureTextEntry != true else { return action }
         if let field, let current, field != current { return action }
-        let keys = keyArea.letterKeys
+        // Taken out while it decides, so its cache is not copied.
+        guard var prior = tapPrior else { return action }
+        tapPrior = nil
+        defer { tapPrior = prior }
         let decoder = TapDecoder(touch: TapDecoder.TouchModel(softKeys.touch), rule: TapDecoder.Rule(softKeys.rule))
-        var prepared: TapPrior.PreparedContext?
-        return decoder.resolve(
-            action, x: x, y: y, keys: keys, pitch: keyArea.letterPitch,
-            logPrior: {
-                let context = editor.tapPriorContext(now: now)
-                let p = TapPrior.prepare(context: context)
-                prepared = p
-                return tapPrior?.logProbs(for: p)
-            },
-            surprise: {
-                guard let p = prepared else { return 0 }
-                return tapPrior?.surprise(for: p) ?? 0
-            }
-        )
+        // The word-aware prior only where autocorrect would correct the word.
+        return SoftTap.resolve(action, x: x, y: y, keys: keyArea.letterKeys, pitch: keyArea.letterPitch, decoder: decoder,
+                               prior: &prior, context: { editor.tapPriorContext(now: now) },
+                               words: { autocorrectSetup().flatMap { $0.corrects ? $0.corrector : nil } })
     }
 
     // MARK: Word autocorrect

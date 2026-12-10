@@ -33,8 +33,31 @@ struct TapDecoder: Equatable, Sendable {
         var maxSurprise: Double?
     }
 
+    /// The keyboard's tighter rule (ARCHITECTURE.md, "Soft key edges", Predictive keypress), on top of `rule`:
+    /// - the centre box is centred where a finger aiming at the key lands (its centre plus (0, `offsetY`)), kept
+    ///   inside the key's frame;
+    /// - only a physically plausible key may replace the nearest: a letter whose centre is within `reach` letter
+    ///   pitches of the nearest key's, or the space bar for a letter right above it;
+    /// - the best must also beat the runner-up (the best of the other plausible keys and the nearest) by
+    ///   `runnerUp`:1, so a tap between two rivals types its nearest key.
+    struct Predictive: Equatable, Sendable {
+        var reach = 1.65
+        var runnerUp = 2.0
+        var aimed = true
+
+        static let standard = Predictive()
+    }
+
     var touch: TouchModel
     var rule: Rule
+    /// Nil: the reference's rule alone, as `TapFixtures` pins it.
+    var predictive: Predictive?
+
+    init(touch: TouchModel, rule: Rule, predictive: Predictive? = nil) {
+        self.touch = touch
+        self.rule = rule
+        self.predictive = predictive
+    }
 
     /// The prior's columns: a–z, then the space bar (`TapPrior.output`).
     static let outputCount = 27
@@ -71,6 +94,29 @@ struct TapDecoder: Equatable, Sendable {
         return abs(x - frame.midX) <= halfWidth && abs(y - frame.midY) <= halfHeight
     }
 
+    /// `isInCentreBox` for `Predictive`: the same box centred at the aim point (the centre plus (0, `offsetY` × `pitch`)),
+    /// moved back inside `frame` where it would stick out.
+    func isInAimedBox(x: Double, y: Double, frame: KeyRect, pitch: Double) -> Bool {
+        let halfWidth = frame.width * rule.centre / 2, halfHeight = frame.height * rule.centre / 2
+        let aimed = frame.midY + touch.offsetY * pitch
+        let centreY = min(max(aimed, frame.y + halfHeight), frame.y + frame.height - halfHeight)
+        return abs(x - frame.midX) <= halfWidth && abs(y - centreY) <= halfHeight
+    }
+
+    /// Whether `Predictive` lets `candidate` replace `nearest`: a letter within `reach` pitches centre to centre, or the
+    /// space bar right below a letter (overlapping it across, its top within half a pitch of the letter's bottom).
+    static func isPlausible(_ candidate: PlacedKey, for nearest: PlacedKey, pitch: Double, reach: Double) -> Bool {
+        if candidate.action == .space {
+            guard nearest.action.letterIndex != nil else { return false }
+            let a = nearest.frame, b = candidate.frame
+            let overlaps = min(a.x + a.width, b.x + b.width) > max(a.x, b.x)
+            return overlaps && b.y >= a.y + a.height - 0.5 * pitch && b.y <= a.y + a.height + 0.5 * pitch
+        }
+        guard candidate.action.letterIndex != nil else { return false }
+        let dx = candidate.frame.midX - nearest.frame.midX, dy = candidate.frame.midY - nearest.frame.midY
+        return (dx * dx + dy * dy).squareRoot() <= reach * pitch
+    }
+
     /// The key a tap whose touch-down point is (x, y) types: `logPrior` over the OUTPUT columns
     /// (`outputCount` values) and `surprise` in bits (`TapPrior`). Nil only without keys; the nearest key
     /// when the prior has the wrong size or the keys have no letter pitch.
@@ -91,6 +137,10 @@ struct TapDecoder: Equatable, Sendable {
                         logPrior: () -> [Double]?, surprise: () -> Double) -> KeyAction {
         let nearest = keys[near]
         guard Self.outputIndex(of: nearest.action) != nil else { return nearest.action }
+        if let predictive {
+            return decidePredictive(predictive, near: near, x: x, y: y, keys: keys, pitch: pitch, logPrior: logPrior,
+                                    surprise: surprise)
+        }
         if isInCentreBox(x: x, y: y, frame: nearest.frame) { return nearest.action }
         guard let prior = logPrior(), prior.count == Self.outputCount else { return nearest.action }
         let likelihoods = logLikelihoods(x: x, y: y, keys: keys, pitch: pitch)
@@ -111,6 +161,37 @@ struct TapDecoder: Equatable, Sendable {
         if let maxSurprise = rule.maxSurprise, !(surprise() <= maxSurprise) { return nearest.action }
         return keys[best].action
     }
+
+    /// `decide` under `Predictive`: the aimed box, plausible keys only, and the runner-up's margin.
+    private func decidePredictive(_ predictive: Predictive, near: Int, x: Double, y: Double, keys: [PlacedKey], pitch: Double?,
+                                  logPrior: () -> [Double]?, surprise: () -> Double) -> KeyAction {
+        let nearest = keys[near]
+        guard let pitch = pitch ?? KeyboardLayout.letterPitch(in: keys) else { return nearest.action }
+        if predictive.aimed ? isInAimedBox(x: x, y: y, frame: nearest.frame, pitch: pitch)
+            : isInCentreBox(x: x, y: y, frame: nearest.frame) { return nearest.action }
+        guard let prior = logPrior(), prior.count == Self.outputCount else { return nearest.action }
+        let likelihoods = logLikelihoods(x: x, y: y, keys: keys, pitch: pitch)
+        guard likelihoods.count == keys.count else { return nearest.action }
+        // The plausible keys, the nearest included, scored; the best is the first of equal maxima, as `decide`'s.
+        var scores = [Double](repeating: -.infinity, count: keys.count)
+        for index in keys.indices where index == near
+            || Self.isPlausible(keys[index], for: nearest, pitch: pitch, reach: predictive.reach) {
+            guard let column = Self.outputIndex(of: keys[index].action) else { continue }
+            scores[index] = likelihoods[index] + prior[column]
+        }
+        var best = near
+        for index in keys.indices where scores[index] > scores[best] || (scores[index] == scores[best] && index < best) {
+            best = index
+        }
+        guard best != near, scores[best] - scores[near] >= log(rule.margin) else { return nearest.action }
+        // The runner-up: the best of the others, the nearest key included.
+        var runnerUp = near
+        for index in keys.indices where index != best && scores[index] > scores[runnerUp] { runnerUp = index }
+        guard scores[best] - scores[runnerUp] >= log(predictive.runnerUp) else { return nearest.action }
+        if let maxSurprise = rule.maxSurprise, !(surprise() <= maxSurprise) { return nearest.action }
+        return keys[best].action
+    }
+
 
     /// What a letter tap recorded as `recorded` (its nearest key at touch-down) types now: `decide`'s letter
     /// or space, but `recorded` itself whenever the keys have changed under the point since (a resize: the

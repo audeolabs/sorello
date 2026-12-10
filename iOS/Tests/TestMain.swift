@@ -84,6 +84,7 @@ struct SorelloIOSTests {
             ("SwipeEncoder", SwipeEncoderTests.tests),
             ("TapCore", TapCoreTests.tests),
             ("TapPriorRolling", TapPriorRollingTests.tests),
+            ("PredictiveTap", PredictiveTapTests.tests),
             ("AutocorrectSettings", AutocorrectSettingsTests.tests),
             ("AutocorrectEditor", AutocorrectEditorTests.tests),
             ("AutocorrectCore", AutocorrectCoreTests.tests),

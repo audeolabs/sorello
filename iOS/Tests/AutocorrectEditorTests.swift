@@ -1618,6 +1618,15 @@ final class FakeCorrector: WordCorrecting {
         return merges[previous + " " + word]
     }
 
+    /// The next letters of the word prior, by prefix; none for any other.
+    var letters: [String: [Double]] = [:]
+    private(set) var letterCalls: [(context: String, prefix: String)] = []
+
+    func nextLetterLogProbs(context: String, prefix: String) -> [Double]? {
+        letterCalls.append((context, prefix))
+        return letters[prefix]
+    }
+
     func forgetContext() {}
 }
 

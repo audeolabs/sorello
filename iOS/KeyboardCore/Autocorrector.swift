@@ -954,6 +954,52 @@ final class Autocorrector: WordCorrecting {
         return score.isFinite && kept.isFinite ? score - kept : 0
     }
 
+    // MARK: Next letters
+
+    /// The last `nextLetterLogProbs` result, by sentence words and prefix: one read per word so far.
+    private var nextLetters: (words: [String], prefix: String, logProbs: [Double]?)?
+
+    /// The next character's distribution from the lexicon forms that continue `prefix` (`WordCorrecting.nextLetterLogProbs`):
+    /// each letter's column is the log of the summed model probabilities (the completions' read-out) of the forms
+    /// starting with `prefix` and that letter (a range of form ids), the space's the probability of `prefix` itself as a
+    /// form; normalized over the 27 columns.
+    func nextLetterLogProbs(context: String, prefix: String) -> [Double]? {
+        guard prefix.utf8.allSatisfy({ (UInt8(ascii: "a") ... UInt8(ascii: "z")).contains($0) || $0 == Self.apostrophe }) else {
+            return nil
+        }
+        let words = Self.sentenceWords(context)
+        if let cached = nextLetters, cached.words == words, cached.prefix == prefix { return cached.logProbs }
+        readOut(words)
+        var result: [Double]?
+        if completion.formCount == lexicon.formCount {
+            var columns = [Double](repeating: -.infinity, count: TapDecoder.outputCount)
+            for c in 0 ..< 26 {
+                columns[c] = logSumExp(lexicon.formRange(prefix: prefix + String(UnicodeScalar(UInt8(ascii: "a") + UInt8(c)))))
+            }
+            if !prefix.isEmpty, let own = lexicon.formID(of: prefix) { columns[26] = completion[own] }
+            let total = Self.logSumExp(columns)
+            if total.isFinite { result = columns.map { $0 - total } }
+        }
+        nextLetters = (words, prefix, result)
+        return result
+    }
+
+    /// log Σ exp of the read-out's log probabilities of `forms` (a word's start reads every form), read in place.
+    private func logSumExp(_ forms: Range<Int>) -> Double {
+        guard !forms.isEmpty else { return -.infinity }
+        var top = -Double.infinity
+        completion.forEach(in: forms) { _, logProb in if logProb > top { top = logProb } }
+        guard top.isFinite else { return top }
+        var sum = 0.0
+        completion.forEach(in: forms) { _, logProb in sum += exp(logProb - top) }
+        return top + log(sum)
+    }
+
+    private static func logSumExp(_ values: [Double]) -> Double {
+        guard let top = values.max(), top.isFinite else { return values.max() ?? -.infinity }
+        return top + log(values.reduce(0) { $0 + exp($1 - top) })
+    }
+
     // MARK: Archaic forms
 
     /// Archaic poetic contractions (ARCHITECTURE.md, "Word autocorrect", Archaic forms): lexicon forms never offered or
@@ -1188,6 +1234,7 @@ final class Autocorrector: WordCorrecting {
     /// layout it last saw.
     func forgetContext() {
         model.forgetContext()
+        nextLetters = nil
         completionContext = nil
         completion.removeAll()
         completionUnknownLogProb = nil

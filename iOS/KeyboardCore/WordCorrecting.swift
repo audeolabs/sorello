@@ -54,6 +54,11 @@ protocol WordCorrecting: AnyObject {
     func merge(context: String, previous: String, points: [(x: Double, y: Double)?], shown: String?,
                space: (x: Double, y: Double), word: String, wordPoints: [(x: Double, y: Double)?], correction: String?,
                keys: [PlacedKey], params: AutocorrectParams) -> String?
+    /// The word-aware tap prior (ARCHITECTURE.md, "Soft key edges", Word-aware prior): given the normalized sentence before
+    /// the word being typed and the word so far (`prefix`, lowercase letters and apostrophes, empty at a word's start), the
+    /// log probabilities over `TapPrior.output` (a–z, then space: the word ends here) of the next character, from the word
+    /// model's probabilities of the lexicon forms that continue `prefix`. Nil when no form continues it.
+    func nextLetterLogProbs(context: String, prefix: String) -> [Double]?
     /// Drops every cache that holds context or words (the keyboard calls it when it hides). Results after it
     /// are the same as before.
     func forgetContext()
@@ -69,6 +74,7 @@ protocol WordCorrecting: AnyObject {
 extension WordCorrecting {
     /// None: a corrector without a lexicon knows no word.
     func isWord(_ word: String) -> Bool { false }
+    func nextLetterLogProbs(context: String, prefix: String) -> [Double]? { nil }
 
     func review(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
                 params: AutocorrectParams, limit: Int) -> WordReview {
