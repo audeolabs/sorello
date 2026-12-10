@@ -119,7 +119,7 @@ import TextRules
     // MARK: Scientific units (Labs)
 
     @Test func unitsFollowTheirSettingAndAreOffUnlessAskedFor() {
-        #expect(process("Add twenty milliliters.", numbers: true, units: true).text == "Add 20 ml.")
+        #expect(process("Add twenty milliliters.", numbers: true, units: true).text == "Add 20 mL.")
         #expect(process("Add twenty milliliters.", numbers: true).text == "Add 20 milliliters.")
         #expect(TextRuleOptions(pressEnterCommand: true, spokenNumbers: true, spokenDelimiters: true, promptTag: "")
             .spokenUnits == false)
@@ -127,19 +127,19 @@ import TextRules
 
     /// Small number words are digits before a symbol only while numbers are written as digits.
     @Test func unitsAfterNumberWordsFollowTheNumbersSetting() {
-        #expect(process("five milliliters", numbers: true, units: true).text == "5 ml")
+        #expect(process("five milliliters", numbers: true, units: true).text == "5 mL")
         #expect(process("five milliliters", numbers: false, units: true).text == "five milliliters")
-        #expect(process("5 milliliters", numbers: false, units: true).text == "5 ml")
+        #expect(process("5 milliliters", numbers: false, units: true).text == "5 mL")
     }
 
     @Test func unitsComposeWithTheOtherRules() {
         let result = process("Quote two point five milligrams per milliliter end quote, press enter.", numbers: true,
                              units: true, promptTag: "[dictated]")
-        #expect(result.text == "[dictated] \"2.5 mg ml⁻¹\"")
+        #expect(result.text == "[dictated] \"2.5 mg mL⁻¹\"")
         #expect(result.spoken == "Quote two point five milligrams per milliliter end quote")
         #expect(result.pressEnter && result.addedPromptTag)
         #expect(process("Add five grams and five milliliters.", numbers: true, units: true).text
-            == "Add 5 g and 5 ml.")
+            == "Add 5 g and 5 mL.")
         let macro = VoiceMacro(command: "five meters", text: "Synthetic text.")
         #expect(process("Five meters.", macros: [macro], numbers: true, units: true).text == "Synthetic text.")
     }
