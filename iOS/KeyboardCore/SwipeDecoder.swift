@@ -5,7 +5,8 @@ import Foundation
 ///
 /// Label keys never repeat a letter, so a prefix grows only to a different letter and staying on
 /// its last letter keeps the prefix. After each frame the `beam` prefixes with the highest total
-/// probability survive; equal totals keep the smaller key (byte order). Each complete key scores
+/// probability survive; equal totals keep the smaller key (byte order: a key before its extensions). The beam's
+/// keys are carried as bytes beside it, a few kilobytes reused from frame to frame. Each complete key scores
 /// its words: `ctc / len(key)^lengthPower + freqWeight × freq + lengthBonus × len(key)`. Words come
 /// back best first, unique ignoring case (the higher-scoring spelling wins), equal scores ordered by
 /// Unicode scalar values. Float64 throughout.
@@ -20,9 +21,9 @@ enum SwipeDecoder {
         // The beam holds distinct nodes, so a wider beam than the lexicon has nodes changes nothing;
         // bounding it keeps every allocation sized by the lexicon, not by the settings.
         let beam = min(config.beam, lexicon.nodeCount)
-        return lexicon.withView { view, rank in
+        return lexicon.withView { view in
             logProbs.withUnsafeBufferPointer { lp -> [SwipeCandidate] in
-                let beams = search(lp, frames: frames, view: view, rank: rank, beam: beam)
+                let beams = search(lp, frames: frames, view: view, beam: beam)
                 return rankWords(beams, view: view, config: config)
             }
         }
@@ -44,13 +45,34 @@ enum SwipeDecoder {
         var depth: Int
         /// The column of the key's last letter (0 for the root).
         var last: Int
+        /// Where its key starts in the frame's key bytes: a beam's own key (`depth` bytes); a candidate's beam's, which
+        /// it extends by `added`.
+        var key: Int
+        var added: UInt8?
         var total = -Double.infinity
-        var rank: UInt32 = 0
+    }
+
+    /// Whether `a`'s key precedes `b`'s in byte order (a key before its extensions), reading `keys` as `Prefix.key`
+    /// says. Distinct nodes of a valid lexicon have distinct keys; the node breaks a tie in any other.
+    private static func keyPrecedes(_ a: Prefix, _ b: Prefix, _ keys: UnsafeBufferPointer<UInt8>) -> Bool {
+        let aStored = a.added == nil ? a.depth : a.depth - 1, bStored = b.added == nil ? b.depth : b.depth - 1
+        var i = 0
+        while i < a.depth, i < b.depth {
+            let x = i < aStored ? keys[a.key + i] : a.added!
+            let y = i < bStored ? keys[b.key + i] : b.added!
+            if x != y { return x < y }
+            i += 1
+        }
+        if a.depth != b.depth { return a.depth < b.depth }
+        return a.node < b.node
     }
 
     private static func search(_ lp: UnsafeBufferPointer<Double>, frames: Int, view: SwipeLexicon.View,
-                               rank: UnsafeBufferPointer<UInt32>, beam: Int) -> [Prefix] {
-        var beams = [Prefix(node: 0, blank: 0, letter: -.infinity, depth: 0, last: 0)]
+                               beam: Int) -> [Prefix] {
+        var beams = [Prefix(node: 0, blank: 0, letter: -.infinity, depth: 0, last: 0, key: 0)]
+        // The beams' keys back to back, and the next frame's.
+        var keys: [UInt8] = []
+        var nextKeys: [UInt8] = []
         var next: [Prefix] = []
         var slot: [Int: Int] = [:]
         slot.reserveCapacity(beam)
@@ -64,7 +86,7 @@ enum SwipeDecoder {
             for prefix in beams {
                 slot[prefix.node] = next.count
                 next.append(Prefix(node: prefix.node, blank: -.infinity, letter: -.infinity, depth: prefix.depth,
-                                   last: prefix.last))
+                                   last: prefix.last, key: prefix.key))
             }
             for (index, prefix) in beams.enumerated() {
                 let total = logAddExp(prefix.blank, prefix.letter)
@@ -81,17 +103,37 @@ enum SwipeDecoder {
                     } else {
                         // A node has one parent, so no other prefix reaches this child.
                         next.append(Prefix(node: child, blank: -.infinity, letter: value, depth: prefix.depth + 1,
-                                           last: column))
+                                           last: column, key: prefix.key, added: view.letter(edge)))
                     }
                 }
             }
             for index in next.indices {
                 next[index].total = logAddExp(next[index].blank, next[index].letter)
-                next[index].rank = rank[next[index].node]
             }
-            next.sort { $0.total > $1.total || ($0.total == $1.total && $0.rank < $1.rank) }
+            next.sort { $0.total > $1.total }
+            // Equal totals keep the smaller key: each run of them (the same probability to the bit, so rare), in
+            // key order. Sorting by total first keeps the comparator free of captures, which the hot sort needs.
+            var start = 0
+            while start < min(beam, next.count) {
+                var end = start + 1
+                while end < next.count, next[end].total == next[start].total { end += 1 }
+                if end - start > 1 {
+                    keys.withUnsafeBufferPointer { keys in next[start ..< end].sort { keyPrecedes($0, $1, keys) } }
+                }
+                start = end
+            }
             beams.removeAll(keepingCapacity: true)
-            beams.append(contentsOf: next.prefix(beam))
+            nextKeys.removeAll(keepingCapacity: true)
+            for var prefix in next.prefix(beam) {
+                let start = nextKeys.count
+                let stored = prefix.added == nil ? prefix.depth : prefix.depth - 1
+                nextKeys.append(contentsOf: keys[prefix.key ..< prefix.key + stored])
+                if let added = prefix.added { nextKeys.append(added) }
+                prefix.key = start
+                prefix.added = nil
+                beams.append(prefix)
+            }
+            swap(&keys, &nextKeys)
         }
         return beams
     }

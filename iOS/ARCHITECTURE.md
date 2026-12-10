@@ -4115,7 +4115,10 @@ generated from it.
    lowercased, apostrophes removed and repeated letters collapsed.
 5. **Decoder** (`SwipeDecoder`, `swipe/decode.py`): CTC prefix beam search
    over the trie in Float64, with `logaddexp(a, b) = max + log1p(exp(−|a −
-   b|))`. Each frame keeps the `beam` best prefixes (ties: the smaller key).
+   b|))`. Each frame keeps the `beam` best prefixes (ties: the smaller key in
+   byte order, a key before its extensions). The beam's keys are carried as
+   bytes beside it, so the decoder needs no table of the lexicon and works for
+   any numbering of a valid trie.
    Final score = ctc / len(key)^length_power + freq_weight × freq +
    length_bonus × len(key). Words are unique ignoring case, best first, and
    ties order by Unicode scalar values.
@@ -4157,7 +4160,7 @@ each file's SHA-256 before the extension was signed, so its files are loaded
 `trustedBundle`, which checks the header (magic, version, sizes, header
 values, the lexicon a model was made for), the data's length and the end
 points of a lexicon's offset tables but reads no entry, except the swipe
-lexicon's edges, which it walks to rank the keys.
+lexicon's edges, which it checks form a tree under the root.
 The mapped pages of a word list or model are then read only when used, and
 stay clean and evictable. Any other directory, and every caller that names no level,
 gets full validation. The encoder's output shape is checked from the model's

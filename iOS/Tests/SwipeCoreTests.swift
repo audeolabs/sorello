@@ -18,6 +18,8 @@ enum SwipeCoreTests {
             ("lexiconRejectsBadWords", testLexiconRejectsBadWords),
             ("trustedLexiconDecodesAsAValidatedOne", testTrustedLexiconDecodesAsAValidatedOne),
             ("trustedLexiconStillChecksHeaderSizeAndTree", testTrustedLexiconStillChecksHeaderSizeAndTree),
+            ("equalTotalsKeepTheSmallerKey", testEqualTotalsKeepTheSmallerKey),
+            ("lexiconNumberedAnyWayDecodesTheSame", testLexiconNumberedAnyWayDecodesTheSame),
             ("frameMatchesTrainingLayout", testFrameMatchesTrainingLayout),
             ("frameNeedsEveryLetter", testFrameNeedsEveryLetter),
         ]
@@ -357,6 +359,103 @@ enum SwipeCoreTests {
             data[layout.blobStart + end - 1] = 0xC3
             data[layout.blobStart + end] = 0xA9
         }, .invalidUTF8, "character split across words")
+    }
+
+    // MARK: - Ties and node numbering
+
+    /// An LFLX lexicon of `words` (frequency 100 each) whose nodes other than the root are numbered in reverse of a
+    /// depth-first walk (`reversed`) or in its order: any numbering of a tree is valid.
+    private static func swipeLexicon(_ words: [String], reversed: Bool) -> Data {
+        // The trie: children by letter, in letter order.
+        var children: [[UInt8: Int]] = [[:]]
+        var wordsAt: [[String]] = [[]]
+        for word in words {
+            var node = 0
+            for byte in word.utf8 {
+                if let child = children[node][byte] {
+                    node = child
+                } else {
+                    children.append([:])
+                    wordsAt.append([])
+                    children[node][byte] = children.count - 1
+                    node = children.count - 1
+                }
+            }
+            wordsAt[node].append(word)
+        }
+        var order: [Int] = []
+        func walk(_ node: Int) {
+            order.append(node)
+            for byte in children[node].keys.sorted() { walk(children[node][byte]!) }
+        }
+        walk(0)
+        let n = order.count
+        var id = [Int](repeating: 0, count: n)
+        for (position, node) in order.enumerated() where position > 0 { id[node] = reversed ? n - position : position }
+        let byID = (0 ..< n).map { want in order.first { id[$0] == want }! }
+        var edgeStart: [UInt32] = [0], letters: [UInt8] = [], childIDs: [UInt32] = []
+        var wordStart: [UInt32] = [0], freqs: [UInt8] = [], textStart: [UInt32] = [0], blob: [UInt8] = []
+        for node in byID {
+            for byte in children[node].keys.sorted() {
+                letters.append(byte)
+                childIDs.append(UInt32(id[children[node][byte]!]))
+            }
+            edgeStart.append(UInt32(letters.count))
+            for word in wordsAt[node] {
+                freqs.append(100)
+                blob += Array(word.utf8)
+                textStart.append(UInt32(blob.count))
+            }
+            wordStart.append(UInt32(freqs.count))
+        }
+        var data = Data("LFLX".utf8)
+        func u32(_ value: UInt32) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
+        for value in [1, n, letters.count, freqs.count, blob.count] { u32(UInt32(value)) }
+        edgeStart.forEach(u32)
+        data.append(contentsOf: letters)
+        childIDs.forEach(u32)
+        wordStart.forEach(u32)
+        data.append(contentsOf: freqs)
+        textStart.forEach(u32)
+        data.append(contentsOf: blob)
+        return data
+    }
+
+    private static func uniformFrames(_ frames: Int) -> [Double] {
+        [Double](repeating: log(1.0 / 27), count: frames * SwipeDecoder.columns)
+    }
+
+    private static func decodeWords(_ words: [String], frames: Int, beam: Int, reversed: Bool,
+                                    validation: LFBinaryFile.Validation) -> [String] {
+        let lexicon = try! SwipeLexicon(data: swipeLexicon(words, reversed: reversed), validation: validation)
+        return SwipeDecoder.decode(logProbs: uniformFrames(frames), frames: frames, lexicon: lexicon,
+                                   config: SwipeDecodeConfig(beam: beam, topK: 5)).map(\.word)
+    }
+
+    /// Uniform frames tie every prefix of a frame's step to the bit; the beam keeps the smaller keys (a key before its
+    /// extensions), whatever the nodes' numbers. One frame: "", "a" and "b" tie, so a beam of 2 keeps "" and "a". Two
+    /// frames, a beam of 2: "a" leads, then "", "ab" and "b" tie and "" stays, so no word. A beam of 3: "a" and "b" tie
+    /// first, then "" and "ab", and "" stays, so "b" alone.
+    private static func testEqualTotalsKeepTheSmallerKey() {
+        for validation in [LFBinaryFile.Validation.full, .trustedBundle] {
+            for reversed in [true, false] {
+                TestSupport.expectEqual(decodeWords(["a", "b"], frames: 1, beam: 2, reversed: reversed, validation: validation), ["a"])
+                TestSupport.expectEqual(decodeWords(["b", "ab"], frames: 2, beam: 3, reversed: reversed, validation: validation),
+                                        ["b"])
+                TestSupport.expectEqual(decodeWords(["b", "ab"], frames: 2, beam: 2, reversed: reversed, validation: validation), [])
+            }
+        }
+    }
+
+    /// A lexicon decodes the same whichever way its nodes are numbered: the decoder reads keys, not node numbers.
+    private static func testLexiconNumberedAnyWayDecodesTheSame() {
+        let words = ["the", "then", "they", "hello", "help", "held", "a", "an", "and", "ant", "b", "be", "bee", "zoo"]
+        for frames in 1 ... 4 {
+            for beam in [1, 2, 3, 5, 64] {
+                TestSupport.expectEqual(decodeWords(words, frames: frames, beam: beam, reversed: true, validation: .full),
+                                        decodeWords(words, frames: frames, beam: beam, reversed: false, validation: .trustedBundle))
+            }
+        }
     }
 
     // MARK: - Frame

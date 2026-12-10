@@ -21,9 +21,9 @@ enum LFBinaryFile {
         case full
         /// A file in the keyboard extension's code-signed bundle, whose SHA-256 the build checked against its
         /// `bundle.json`: the header (magic, version, sizes, header values, the lexicon a model was made for), the
-        /// data's length and the end points of a lexicon's offset tables only. No entry is read except in tables a
-        /// reader derives at load (the swipe lexicon's key order), so a mapped file's pages stay unread until used,
-        /// clean and evictable. A file that passes these checks but is corrupt inside may trap later.
+        /// data's length and the end points of a lexicon's offset tables only. No entry is read except the swipe
+        /// lexicon's edges, checked to form a tree, so a mapped file's pages stay unread until used, clean and
+        /// evictable. A file that passes these checks but is corrupt inside may trap later.
         case trustedBundle
     }
 
