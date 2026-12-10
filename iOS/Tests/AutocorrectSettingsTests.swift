@@ -312,6 +312,9 @@ enum AutocorrectSettingsTests {
             // Not named: a motor-only corrector, the file ignored.
             let plain = load(unnamed, url)
             TestSupport.expect(plain != nil && plain?.spelling == nil, "motor-only corrector")
+            // The keyboard's corrector has the false-positive guards on (ARCHITECTURE.md, "Word autocorrect").
+            TestSupport.expectEqual(plain?.guards, .standard)
+            TestSupport.expectEqual(corrector?.guards, .standard)
         }
         // Named but missing or invalid: no corrector, as for any other file it needs.
         withBundle(spelling: nil) { url in

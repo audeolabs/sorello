@@ -199,6 +199,8 @@ enum AutocorrectEditorTests {
 
     private static func testCorrectorGetsContextWordPointsLayoutAndParams() {
         let rig = AutocorrectRig.typingASpace(after: "Well, I \u{2019}said\u{2019}\nNo WAY 42")
+        // A field that capitalizes every word: the capital is the field's, not a name's (Intent guards).
+        rig.autocapitalization = .words
         rig.params.lmWeight = 1.7
         rig.tap("Teh", from: 20)
         rig.press(.space)
@@ -216,8 +218,12 @@ enum AutocorrectEditorTests {
 
     private static func testCorrectionKeepsTheTypedCase() {
         let rig = AutocorrectRig("", corrections: ["teh": "the", "wrld": "world"])
+        // Capitals the field puts in (every character, then every word's first letter) are no acronym or name (Intent
+        // guards), so the corrections are made, in the typed case.
+        rig.autocapitalization = .allCharacters
         rig.tap("TEH")
         rig.press(.space)
+        rig.autocapitalization = .words
         rig.tap("Wrld")
         rig.press(.character("!"))
         TestSupport.expectEqual(rig.text, "THE World!")
@@ -1406,9 +1412,11 @@ enum AutocorrectEditorTests {
 
     private static func testChoosingTheTypedWordRevertsTheCorrection() {
         let rig = AutocorrectRig.typingASpace(after: "so", alternatives: ["teh": ["the"]])
+        rig.autocapitalization = .words
         rig.tap("Teh")
         rig.press(.space)
         TestSupport.expectEqual(rig.text, "so The ")
+        rig.autocapitalization = .none
         rig.choose(0)
         TestSupport.expectEqual(rig.text, "so Teh ")
         TestSupport.expectEqual(rig.strip, SwipeStrip(candidates: ["Teh", "The"], inserted: 0))
@@ -1537,6 +1545,10 @@ final class FakeCorrector: WordCorrecting {
     private(set) var rivalCalls: [(context: String, word: String, correction: String)] = []
     /// The words kept over their apostrophe twin; every other is corrected as the corrections say.
     var keptOverTwin: Set<String> = []
+    /// The corrector's words (`isWord`); none by default.
+    var words: Set<String> = []
+
+    func isWord(_ word: String) -> Bool { words.contains(word) }
     private(set) var twinCalls: [(context: String, word: String, correction: String)] = []
 
     init(_ corrections: [String: String], alternatives: [String: [String]] = [:]) {

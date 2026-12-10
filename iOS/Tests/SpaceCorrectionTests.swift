@@ -294,13 +294,15 @@ enum SpaceCorrectionTests {
     private static func testASplitIsACorrectionInTheWordsCase() {
         let corrector = FakeCorrector(["seehow": "seahow"], alternatives: ["seehow": ["seahorse"]])
         corrector.splits = ["seehow": "see how", "iam": "i am", "alot": "al ot", "imfine": "i'm fine"]
-        func review(_ word: String) -> WordAutocorrect.Review? {
-            WordAutocorrect.review(before: "x " + word, record: record(word), reverted: [], setup: setup(corrector))
+        func review(_ word: String, autocapitalization: AutocapitalizationMode = .sentences) -> WordAutocorrect.Review? {
+            WordAutocorrect.review(before: "x " + word, record: record(word), reverted: [], autocapitalization: autocapitalization,
+                                   setup: setup(corrector))
         }
         TestSupport.expectEqual(review("seehow")?.correction?.replacement, "see how")
         TestSupport.expectEqual(review("seehow")?.choices, ["seehow", "see how", "seahorse"])
-        TestSupport.expectEqual(review("Seehow")?.correction?.replacement, "See how")
-        TestSupport.expectEqual(review("SEEHOW")?.correction?.replacement, "SEE HOW")
+        // Capitals the field puts in (Intent guards: a name or an acronym typed by hand is held).
+        TestSupport.expectEqual(review("Seehow", autocapitalization: .words)?.correction?.replacement, "See how")
+        TestSupport.expectEqual(review("SEEHOW", autocapitalization: .allCharacters)?.correction?.replacement, "SEE HOW")
         TestSupport.expectEqual(review("iam")?.correction?.replacement, "I am")
         TestSupport.expectEqual(review("imfine")?.correction?.replacement, "I'm fine")
         TestSupport.expectEqual(review("alot")?.correction?.replacement, "a lot")
@@ -331,9 +333,11 @@ enum SpaceCorrectionTests {
         corrector.merges = ["deli ate": "delicate", "deli atw": "delicate", "a out": "about", "lol ok": "lolook",
                             "deli cant": "delicant"]
         func review(_ word: String, after previous: String, space: TapPoint? = TapPoint(x: 150, y: 170), merges: Bool = true,
-                    reverted: Set<String> = [], never: Set<String> = []) -> WordAutocorrect.Review? {
+                    reverted: Set<String> = [], never: Set<String> = [],
+                    autocapitalization: AutocapitalizationMode = .sentences) -> WordAutocorrect.Review? {
             WordAutocorrect.review(before: "x " + previous + " " + word, record: record(word, after: previous, space: space),
-                                   reverted: reverted, neverCorrect: never, merges: merges, setup: setup(corrector))
+                                   reverted: reverted, neverCorrect: never, merges: merges,
+                                   autocapitalization: autocapitalization, setup: setup(corrector))
         }
         let merged = review("ate", after: "deli")
         TestSupport.expectEqual(merged?.correction?.replacement, "delicate")
@@ -346,8 +350,8 @@ enum SpaceCorrectionTests {
         TestSupport.expectEqual(corrector.mergeCalls.last?.correction, nil)
         TestSupport.expectEqual(review("atw", after: "deli")?.correction?.replacement, "delicate")
         TestSupport.expectEqual(corrector.mergeCalls.last?.correction, "ate")
-        TestSupport.expectEqual(review("out", after: "A")?.correction?.replacement, "About")
-        TestSupport.expectEqual(review("ATE", after: "DELI")?.correction?.replacement, "DELICATE")
+        TestSupport.expectEqual(review("out", after: "A", autocapitalization: .words)?.correction?.replacement, "About")
+        TestSupport.expectEqual(review("ATE", after: "DELI", autocapitalization: .allCharacters)?.correction?.replacement, "DELICATE")
         // Not without the editor's leave, a point, letters only, or for words kept as typed or a reverted pair.
         let calls = corrector.mergeCalls.count
         TestSupport.expectEqual(review("ate", after: "deli", merges: false)?.correction, nil)
@@ -389,6 +393,7 @@ enum SpaceCorrectionTests {
         // Before punctuation too, which goes after the second word.
         let marked = AutocorrectRig.typingASpace(after: "x", corrections: [:])
         marked.corrector.splits = ["seehow": "see how"]
+        marked.autocapitalization = .words
         marked.tap("Seehow")
         marked.press(.character("?"))
         TestSupport.expectEqual(marked.text, "x See how?")

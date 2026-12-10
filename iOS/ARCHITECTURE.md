@@ -4665,7 +4665,9 @@ or a lexicon form.
   rule trades silent meaning changes for one-tap choices, not accuracy.
 - **Case.** The result is lowercased, then takes the typed word's case: all
   capitals (two letters or more) → all capitals; a capital first letter →
-  capital first letter; otherwise lowercase.
+  capital first letter; otherwise lowercase. Capitals typed by hand (an
+  acronym, a capital inside the word, a name's capital within a sentence)
+  hold the word as typed instead ("Intent guards" below).
 - **The pronoun I.** A result that is "i", "i'm", "i'll", "i've" or "i'd"
   (`WordAutocorrect.pronounForms`) takes a capital first letter even when
   typed lowercase. Kept as typed (one letter is below `minLength`, so the
@@ -4681,7 +4683,97 @@ or a lexicon form.
 - **Two words** (a missed space split, a run-together word): the first takes
   the typed word's case as above, each later one its own capital if it
   always takes one ("iam" → "I am", "Seehow" → "See how", "SEEHOW" → "SEE
-  HOW").
+  HOW", where the field put the capitals).
+
+**Intent guards** (`CorrectionHold`, `WordAutocorrect.review` and
+`typingStrip`; Sorello's own). Signs in the word as typed, and in the field's
+text before it, that the word was meant. The commit still asks the corrector;
+a held word stays as typed and its correction is offered right after it on
+the strip, as for a vowel rival; while the word is typed no correction is
+pending. Read in memory from the record and the editor's text before the
+caret, never stored, logged or sent. Fixed corrections are made regardless,
+and no hold stops an apostrophe being put back ("DONT" → "DON'T").
+
+- **Acronym:** all capitals, two letters or more ("API", "SQL", "JSON"), unless
+  Caps Lock is on or the field capitalizes every character.
+- **A capital inside the word** ("iPhone", "macOS", "SwiftUI", "GitHub"), with
+  the same exception.
+- **A name's capital:** a capital first letter within a sentence (where
+  `AutoCapitalization` would not capitalize in a `.sentences` field: not at
+  the field's start, a new line, or after ".", "!" or "?"), in a field that does
+  not capitalize every word: Shift was pressed for a name ("i met Kieran").
+  A correction to a day or month name is made ("Firday" → "Friday").
+- **A stretched word:** three or more of one letter at the end, or four or
+  more anywhere, where the word with the stretch cut to one or two letters is
+  a lexicon word (`WordCorrecting.isWord`) or a chat word ("sooo", "yesss",
+  "heyyy", "lmaooo", "loooove"). A correction that only takes one letter out
+  of the stretch is made: a double tap ("threee" → "three"). Three of a letter
+  inside a word ("sunnny") is no stretch.
+- **Primed:** the same word, of four letters or more, ignoring case and outer
+  apostrophes, is already a word of its own in the field's text before it: a
+  name or term used in this message ("Sonder ... the sonder"). Shorter words
+  are not: a short typo is typed the same way again ("teh ... teh").
+- **Profanity** (`WordAutocorrect.profanity`): a commit never puts a profane
+  word in for a word that is not one ("i was ducking" stays), as a
+  correction, a split or a merge, and the strip never offers one for it. A
+  profane word typed is corrected as any other ("fuckin" → "fucking").
+- **Merges** need both words free of a hold other than "primed", and never
+  merge into profanity.
+
+**False-positive guards** (`AutocorrectGuards`; Sorello's own). Checks on the
+corrector's choice that only ever keep a word the reference would change.
+`AutocorrectGuards.reference` turns every one off and is the reference's
+choice bit for bit: `Autocorrector` defaults to it, and the generated
+fixtures and the brute-force transcription of the contract run against it.
+The keyboard's corrector (`AutocorrectLoader`) uses
+`AutocorrectGuards.standard`. A guard never applies to a form of the typed
+word's own letters (an apostrophe put back).
+
+- **Monotone keep** (`monotoneKeep`). Keeping a lexicon word scores at least
+  what keeping a word outside the lexicon would: its weighted model log
+  probability is floored at `lmWeight` × log P("<unk>") + `logOOV`. The LSTM
+  gives a rare form "<unk>"'s class times its frequency's share, which for
+  bundle b34's lexicon (u = 0.809, log Z_rare = 16.98, beta = 0.0722) is below
+  log P("<unk>") + `logOOV` (−16.12) for every rare form of frequency 31 or
+  less (55,326 of its 141,373 rare forms): a valid rare word was easier to
+  replace than gibberish.
+- **Crisp taps** (`crispReach`, `crispMargin`). When every tap of the word is
+  within `crispReach` letter pitches of its key's centre, a correction that
+  reads one of them as a slip needs `crispMargin` more: a letter typed for a
+  neighbour's of the same position ("sonder" → "wonder", "tine" → "time") or a
+  typed letter left out that repeats neither letter beside it ("xcode" →
+  "code"). Spelling's edits are left alone: two letters swapped, a letter
+  left out or doubled, a vowel far from the one meant. A tap at its key's
+  centre is rarely a slip onto the next key; the suggestion is still
+  offered.
+- **Runner-up** (`rivalMargin`): the best correction needs these odds over
+  the best form of another key (each worth `crispMargin` less where it
+  reads a crisp tap as a slip, so "Thanks for the halp" still makes "help"
+  over "halo"), or the word stays as typed with both offered.
+- **A run of words outside the lexicon** (`oovRunMargin`): a correction of a
+  word outside the lexicon right after another (not a chat word) needs these
+  odds more: foreign phrases, names and terms come in runs.
+- **Values** (`standard`): `monotoneKeep` on, `crispReach` 0.25,
+  `crispMargin` 3, `rivalMargin` 4, `oovRunMargin` 3. Chosen on the
+  development half of an autocorrect benchmark of generated typing (bundle
+  b34, invented and public misspelling data, iPhone 402-point letters layer;
+  the held-out half never tuned on). `rivalMargin` 4 is the largest that
+  keeps the correction evaluation's 36 cases (5 keeps "halp"); beyond it,
+  each wrong correction avoided costs about one right one. `crispMargin` 3
+  is the least that keeps "try xcode" and "the sonder"; the benchmark taps
+  most typos at key centres, which a person rarely does, so it overstates the
+  cost. On the development half, against the reference's choice: wrong
+  corrections of words that needed one 477 → 314, words typed as meant
+  changed 5 → 3, right corrections 3,140 → 3,084 of 7,139 (the rest kept,
+  most with the word meant offered). Monotone keep changes one case there
+  and `oovRunMargin` none (the benchmark has few rare lexicon words typed as
+  meant and no runs of foreign words); both are kept for the contract
+  above.
+- **One numeric path.** A commit's review scores every form from the
+  context's read-out (`WordModel.readOut`), as `predictions` does,
+  computing it when it is not cached, so what is cached never changes a
+  decision: the read-out's Float32 logits and a single word's Float64 dot
+  product differ in the last bits.
 
 **Missed spaces** (`Autocorrector.split`, reported with the review as
 `WordReview.split` and while typing as `WordPredictions.split`; Sorello's own,
@@ -4814,7 +4906,14 @@ no pair merged at any of them.
 
 **Word models** (`WordModel`; reference: `tap/wordlm.py`, `tap/wordlstm.py`).
 All give log P(word | the sentence's previous words) over the lexicon's forms
-plus "<unk>" and "</s>", and cache by sentence context:
+plus "<unk>" and "</s>", and cache by sentence context. The sentence's words
+(`Autocorrector.sentenceWords`) are the word tokens of the normalized context
+after its last "." that ends a sentence. Unlike the reference's, a "." between
+two digits ("3.5", "v2.0") or right after an abbreviation
+(`Autocorrector.abbreviations`: "dr.", "mr.", "mrs.", "ms.", "st.", "vs.",
+"etc.", "e.g.", "i.e.", "jr.", "sr.", "prof.") does not end one, so the word
+after "Dr." is no sentence's first word. The generated fixtures hold no such
+context.
 
 - `unigram` (W0): the lexicon's AOSP frequencies; no file.
 - `ngram` (W1): an interpolated Kneser-Ney word trigram, pruned to a size

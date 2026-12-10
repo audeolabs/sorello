@@ -962,7 +962,9 @@ final class KeyboardEditor {
             let merges = wordTaps.finishedIsShown(before: document.contextBefore)
                 && Self.digest(before: nil, after: document.contextAfter) == finishedWordAfter
             let review = WordAutocorrect.review(before: text, record: wordTaps, reverted: revertedWords,
-                                                neverCorrect: neverCorrectWords, merges: merges, setup: setup)
+                                                neverCorrect: neverCorrectWords, merges: merges,
+                                                allCapitals: typing.shift == .capsLock || autocapitalization() == .allCharacters,
+                                                autocapitalization: autocapitalization(), setup: setup)
             guard let review, let correction = review.correction else {
                 let edit = resolve(action, before: before, at: timestamp)
                 // A key that deletes (a double space's period) follows a space, never a word; kept for safety.
@@ -1155,6 +1157,7 @@ final class KeyboardEditor {
         let allCapitals = typing.shift == .capsLock || autocapitalization() == .allCharacters
         typingSuggestions = WordAutocorrect.typingStrip(before: before, record: wordTaps, reverted: revertedWords,
                                                         neverCorrect: neverCorrectWords, allCapitals: allCapitals,
+                                                        autocapitalization: autocapitalization(),
                                                         setup: autocorrect())
     }
 

@@ -94,6 +94,7 @@ struct SorelloIOSTests {
             ("SpaceCorrection", SpaceCorrectionTests.tests),
             ("CompletionEvaluation", CompletionEvaluation.tests),
             ("CorrectionEvaluation", CorrectionEvaluation.tests),
+            ("CorrectionGuards", CorrectionGuardsTests.tests),
             ("SpaceEvaluation", SpaceEvaluation.tests),
             ("EmojiSearch", EmojiSearchTests.tests),
             ("EmojiSearchEvaluation", EmojiSearchEvaluation.tests),

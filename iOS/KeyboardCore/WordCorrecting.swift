@@ -54,6 +54,9 @@ protocol WordCorrecting: AnyObject {
     /// Drops every cache that holds context or words (the keyboard calls it when it hides). Results after it
     /// are the same as before.
     func forgetContext()
+    /// Whether `word` (lowercase) is one of the corrector's words: what tells a stretched word ("sooo") from a run of
+    /// letters (ARCHITECTURE.md, "Word autocorrect", Intent guards).
+    func isWord(_ word: String) -> Bool
     /// Combined commit-key review: `correct`, `suggestions`, and `spellingMatches` in one call so implementations
     /// can share one trie walk, scoring pass, or matching `predictions` result from the just-typed letter.
     func review(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
@@ -61,6 +64,9 @@ protocol WordCorrecting: AnyObject {
 }
 
 extension WordCorrecting {
+    /// None: a corrector without a lexicon knows no word.
+    func isWord(_ word: String) -> Bool { false }
+
     func review(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
                 params: AutocorrectParams, limit: Int) -> WordReview {
         WordReview(

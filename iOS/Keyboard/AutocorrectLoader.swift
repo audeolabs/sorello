@@ -34,6 +34,8 @@ enum AutocorrectLoader {
             spelling = loaded
         }
         let touch = manifest.touch.map(TapDecoder.TouchModel.init) ?? .standard
-        return Autocorrector(lexicon: lexicon, model: wordModel, touch: touch, spelling: spelling)
+        // The keyboard's corrector keeps what the reference would wrongly change (ARCHITECTURE.md, "Word autocorrect",
+        // False-positive guards).
+        return Autocorrector(lexicon: lexicon, model: wordModel, touch: touch, spelling: spelling, guards: .standard)
     }
 }
