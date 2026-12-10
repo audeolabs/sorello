@@ -1007,6 +1007,13 @@ final class Autocorrector: WordCorrecting {
     /// ("th ecar" → "the car"), needs against keeping both words when both are lexicon words; `mergeRatio` when either is
     /// not.
     static let knownPairRatio = 100.0
+    /// The odds a merge across a space that stands for no letter needs when both words are lexicon words of at least
+    /// `commonPairLength` letters and AOSP frequency `commonPairFrequency` each ("earth quakes", "break fast"): two such
+    /// words were most likely typed as two, however much likelier the word model finds the compound. 10,000: on the
+    /// benchmarks' development halves, real taps of "earth quakes" merged at 100 and 1,000.
+    static let commonPairRatio = 10_000.0
+    static let commonPairLength = 4
+    static let commonPairFrequency = 60
     /// Two lexicon words often written apart, never merged across a space that stands for no letter ("every day", "may be").
     static let keptPairs: Set<String> = [
         "a lot", "a while", "a part", "a way", "a head", "a round", "a long", "a cross", "a side", "a gain", "a live", "a bout",
@@ -1043,8 +1050,9 @@ final class Autocorrector: WordCorrecting {
     /// words as if typed exactly, which only favours them). The best candidate
     /// (ties: one word before two, higher frequency, then the first form) replaces them when it beats the best reading by
     /// `mergeRatio`, or by `knownPairRatio` for a space typed for nothing or moved when both words are lexicon words (or the
-    /// first is a single letter before a lexicon word, for a space typed for nothing). Nil
-    /// otherwise, or for keys without a space bar.
+    /// first is a single letter before a lexicon word, for a space typed for nothing), and by `commonPairRatio` for a space
+    /// typed for nothing between two common words (`commonPairLength`, `commonPairFrequency`). Nil otherwise, or for keys
+    /// without a space bar.
     func merge(context: String, previous: String, points: [(x: Double, y: Double)?], shown: String?,
                space: (x: Double, y: Double), word: String, wordPoints: [(x: Double, y: Double)?], correction: String?,
                keys: [PlacedKey], params p: AutocorrectParams) -> String? {
@@ -1073,11 +1081,15 @@ final class Autocorrector: WordCorrecting {
         // A second word of one letter only after one outside the lexicon ("agai n", not "than k": "k" was more likely "i"
         // mistyped); a first word of one letter before a lexicon word as if both were lexicon words ("d inner").
         let loneFirst = first.codes.count == 1 && tailKnown
+        // Two common words of `commonPairLength` letters or more need `commonPairRatio`.
+        let commonPair = bothKnown && min(first.codes.count, tail.codes.count) >= Self.commonPairLength
+            && [previous, word].allSatisfy { (lexicon.frequency(of: $0) ?? 0) >= Self.commonPairFrequency }
         if first.codes.count + tail.codes.count >= shortest, !(tail.codes.count == 1 && headKnown), constants.insert.isFinite,
            !(bothKnown || loneFirst) || (!Self.keptPairs.contains(previous + " " + word) && !Self.singleLetterWords.contains(previous)),
            let node = lexicon.node(ofKey: previous + word) {
+            let threshold = commonPair ? log(Self.commonPairRatio) : bothKnown || loneFirst ? known : log(Self.mergeRatio)
             for id in mergedForms(node) {
-                candidates.append(([id], likelihoods[bar] + constants.insert, bothKnown || loneFirst ? known : log(Self.mergeRatio)))
+                candidates.append(([id], likelihoods[bar] + constants.insert, threshold))
             }
         }
         if constants.transpose.isFinite, first.codes.count > 1, tail.codes.count > 1 {

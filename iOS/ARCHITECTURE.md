@@ -4981,8 +4981,13 @@ bottom-row letter's tap landing on the space bar ("deli ate", "a out" →
   the first form) replaces the words only if it beats the likelier reading
   by `mergeRatio` (20), or `knownPairRatio` (100) for a space typed for
   nothing or moved between two lexicon words (or a first word of one letter
-  before a lexicon word, "d inner"). Otherwise the commit goes on as for the
-  second word alone.
+  before a lexicon word, "d inner"), or `commonPairRatio` (10,000) for a
+  space typed for nothing between two common words: lexicon words of
+  `commonPairLength` (4) letters or more and AOSP frequency
+  `commonPairFrequency` (60) or more each ("earth quakes", "break fast"),
+  most likely typed as two however much likelier the word model finds the
+  compound (real taps of "earth quakes" merged at 100 and 1,000). Otherwise
+  the commit goes on as for the second word alone.
 - **Owned and shown.** A merge deletes across the space, so besides the
   second word being shown (above) the proxy's text before the caret must end
   with exactly the separator the first word began after, the first word, the

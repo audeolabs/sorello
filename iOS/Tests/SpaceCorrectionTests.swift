@@ -30,6 +30,7 @@ enum SpaceCorrectionTests {
             ("aRunWithATypoInOneWordSplits", testARunWithATypoInOneWordSplits),
             ("threeLetterRunsSplitOnlyIntoShortFunctionWords", testThreeLetterRunsSplitOnlyIntoShortFunctionWords),
             ("aSpaceForNoLetterMerges", testASpaceForNoLetterMerges),
+            ("twoCommonWordsMergeOnlyAtTheCommonPairRatio", testTwoCommonWordsMergeOnlyAtTheCommonPairRatio),
             ("aSpaceOneLetterOffMoves", testASpaceOneLetterOffMoves),
             ("aWordCorrectedAtItsSpaceMergesAsTyped", testAWordCorrectedAtItsSpaceMergesAsTyped),
             ("theRecordKeepsAWordCorrectedAtItsSpace", testTheRecordKeepsAWordCorrectedAtItsSpace),
@@ -719,6 +720,25 @@ enum SpaceCorrectionTests {
         TestSupport.expect(Autocorrector.keptPairs.contains("every day"), "every day is kept")
         TestSupport.expectEqual(merge(corrector(morrow: 1e-7), "", "every", centreSpace, "day"), nil)
         TestSupport.expectEqual(merge(corrector(morrow: 1e-7), "", "a", centreSpace, "bout"), nil)
+    }
+
+    /// Two common words of four letters or more ("earth quakes") were typed as two: merged across a space that stands for
+    /// no letter only at `commonPairRatio`, however much likelier the word model finds the compound. A rarer word, or a
+    /// shorter one, merges at `knownPairRatio` as before.
+    private static func testTwoCommonWordsMergeOnlyAtTheCommonPairRatio() {
+        TestSupport.expectEqual(Autocorrector.commonPairRatio, 10_000)
+        TestSupport.expectEqual(Autocorrector.commonPairLength, 4)
+        TestSupport.expectEqual(Autocorrector.commonPairFrequency, 60)
+        let centreSpace = (spaceBar.midX, spaceBar.midY)
+        // Odds of the compound: pInsert (0.01) × P(earthquakes) / (P(earth) × P(quakes | earth)) = 1e-4 / quakes.
+        func corrector(quakes: Double, frequency: Int = 67) -> Autocorrector {
+            AutocorrectCoreTests.make([("earth", 129), ("quakes", frequency), ("earthquakes", 104)],
+                                      ["earth": 0.01, "quakes": 1e-4, "earthquakes": 0.01], byPrevious: ["earth": ["quakes": quakes]])
+        }
+        TestSupport.expectEqual(merge(corrector(quakes: 2e-6), "", "earth", centreSpace, "quakes"), nil)
+        TestSupport.expectEqual(merge(corrector(quakes: 5e-9), "", "earth", centreSpace, "quakes"), "earthquakes")
+        // Not common: 100 to 1.
+        TestSupport.expectEqual(merge(corrector(quakes: 2e-6, frequency: 59), "", "earth", centreSpace, "quakes"), "earthquakes")
     }
 
     /// The space typed one letter early or late ("th ecar", "thec ar"): the two words with the space moved, paying log
