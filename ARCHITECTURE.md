@@ -49,10 +49,11 @@ two apps share and what keeps them apart.
   `SpokenUnitFormatter` says exactly what it changes. All of these are
   small deterministic rules.
 - **Dictionary.** Names and terms bias the recognizer, each with its own
-  strength, optionally limited to chosen apps. A word can list what it
-  sounds like: the wrong spellings the recognizer writes for it, which are
-  boosted with it and replaced by it. When the user corrects a word right
-  after a dictation, Sorello can offer to add it.
+  strength, optionally limited to chosen apps. When the user corrects a
+  word right after a dictation, Sorello can offer to add it. An experiment
+  in Labs (section 8, "Windows") lets a word list what it sounds like: the
+  wrong spellings the recognizer writes for it, which are boosted with it
+  and replaced by it.
 - **Run Log.** The last 20 dictations are kept locally with their audio for
   playback and retry.
 - **Transcribe a file.** An audio or video file on the Mac becomes text, on
@@ -921,7 +922,8 @@ moved or written over, and its store works without it until it opens.
   `SettingsStore`.
 - **Dictionary**: `dictionary.json`. Entries with their sounds-like
   spellings, per-app limits, the ignore list for suggestions. 1000 entries
-  at most. A file from 0.0.1 loads unchanged.
+  at most. A file from 0.0.1 loads unchanged. Spellings are kept, and
+  written back unchanged, whether or not their experiment is on.
 - **Macros**: `macros.json`.
 - **Run Log**: `history/index.json` and one 16 kHz WAV per entry. Twenty
   entries; older ones and their audio are deleted. It stores no app names.
@@ -1128,6 +1130,16 @@ which `SorelloSnapshots` writes.
   - *Scientific units as symbols* (`spokenUnits`): section 1, "Rules, not
     a language model". Like every text rule it applies to dictations, a
     Run Log retry, a transcribed file and the `sorello` command.
+  - *Sounds-like spellings* (`soundsLike`): docs/dictionary/DESIGN.md,
+    §3.7. On, the Dictionary screen lets each word list what it sounds
+    like, and the engine boosts those spellings and writes the word in
+    their place, in dictations, a Run Log retry, a transcribed file, a
+    screen note's words and the `sorello` command, which reads the switch
+    from the app's preferences. Off, the screen shows no spellings and no
+    way to enter them, and every transcript is what it would be with no
+    spellings at all. Spellings already saved stay in `dictionary.json`,
+    kept by every edit but deleting their word, for when the experiment is
+    on again.
 - **Setup**: welcome, the speech model, microphone, Accessibility,
   shortcut, and a live test. The model's step is there only when the
   model is not on the Mac as setup opens, or when setup, already open,
@@ -1387,9 +1399,10 @@ the model the app has downloaded, whether the app is running or not.
   standard error, that it is preparing the speech model.
 - **Its rules.** The app's text rules and dictionary words that apply
   everywhere, read from that app's preferences, `macros.json` and
-  `dictionary.json` (section 7), only read: the command never writes,
-  moves or repairs them. One that cannot be read counts as empty, and the
-  command says so on standard error and goes on. `--no-dictionary`
+  `dictionary.json` (section 7), with the words' spellings only while the
+  app's Sounds-like spellings experiment is on. They are only read: the
+  command never writes, moves or repairs them. One that cannot be read
+  counts as empty, and the command says so on standard error and goes on. `--no-dictionary`
   transcribes without the dictionary, and `--no-rules` gives the
   transcript without the text rules.
 - **Arguments.** `sorello transcribe [--no-dictionary] [--no-rules]

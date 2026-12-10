@@ -103,10 +103,6 @@ Add names and terms that get misheard in Settings, on the Dictionary screen. Eac
 the harder Sorello pulls toward that spelling. A word can be used everywhere or only in apps you choose. The
 dictionary holds up to 1000 words, and can be changed only once the speech model is downloaded.
 
-If Sorello keeps writing a word wrong in the same way, add what it writes under "Sounds like", separated by
-commas: "Sarello, so rello" for Sorello. Sorello then listens for those too and writes the word in their place,
-up to four per word. Don't list an ordinary word there, since it would be replaced wherever you say it.
-
 When you fix a word right after dictating it, Sorello may offer to add it: the pill asks "Add … to your
 dictionary?", with Add (or Add to the app and Add Everywhere), Not Now and Don't Suggest. The offer goes away by
 itself after 12 seconds. It needs Accessibility, and "Suggest dictionary words" on the General screen turns it
@@ -136,6 +132,11 @@ in a later version. Each is off until you turn it on, and turning it off puts th
   word, as does "degrees" on its own. "Moles", "molar", "hours", "minutes" and "seconds" after a number said as a
   word also stay, because they are everyday words too ("give me one minute"); after digits ("2 hours") they become
   symbols. With "Numbers as digits" off, only numbers already in digits count.
+- **Sounds-like spellings.** If Sorello keeps writing a dictionary word wrong in the same way, the Dictionary
+  screen lets you add what it writes under "Sounds like", separated by commas: "Sarello, so rello" for Sorello.
+  Sorello then listens for those too and writes the word in their place, up to four per word. Don't list an
+  ordinary word there, since it would be replaced wherever you say it. Turning the experiment off hides the
+  spellings and stops using them, but keeps them, so they are back when you turn it on again.
 
 ### Other settings
 

@@ -866,6 +866,27 @@ entry is written instead. iOS and Linux entries have no spellings, so §1 is
 unchanged for them; for an entry without spellings, nothing here changes
 anything.
 
+**Labs.** Spellings are a Labs experiment (ARCHITECTURE.md, section 8,
+"Windows"), off until the user turns it on. The store has one switch for
+it, which the app sets from the experiment's setting:
+
+- Off, the store's snapshots carry no spellings, so the bias graph,
+  writing the entry, progress and timed words below are exactly those of
+  a dictionary with none, and the Dictionary screen shows none of them.
+  The dictionary itself keeps them: they are loaded, validated, kept by
+  every edit (strength, apps, a suggestion's Add, adding the word again)
+  and written back unchanged. They still reserve their keys, so a word
+  that is another word's spelling is still not suggested and cannot be
+  added, which keeps the file one that loads.
+  (`DictionaryStore.usesSpellings`, `DictionaryStore.swift`;
+  `SoundsLikeTests.offTheStoreKeepsSpellingsButDecodesWithout`)
+- Turning it on or off raises the store's revision, as any change does, so
+  no graph or table made for the other state is used again, and a
+  suggestion in progress is withdrawn.
+- The `sorello` command reads the switch from the app's preferences, and
+  takes it as off when they cannot be read.
+  (`SorelloCommand`; `SorelloCommandTests.spellingsFollowTheAppsExperiment`)
+
 **Spellings**
 
 - A spelling is text validated as §1.1's steps 1 to 3 validate an entry,
@@ -933,13 +954,14 @@ is not offered, as if it were ignored: adding it would be refused.
 (`DictionaryLibrary.keysNeverSuggested`, `Sources/SorelloApp/Composition/DictionaryLibrary.swift`;
 `CorrectionCoordinatorTests.aWordThatIsASpellingIsNotSuggested`)
 
-**Settings.** The add card has a "Sounds like" field, and each word's row
-shows its spellings under it and has a button that opens them for editing
-in its place, with Cancel and Save. Spellings are typed separated by
-commas; empty pieces are dropped. What is typed is checked as the
-dictionary would check it, including against the other words, before it
-can be saved. In the add card, a blank field keeps the spellings of a word
-that is there already; in a row's editor, it removes them.
+**Settings.** While the experiment is on, the add card has a "Sounds like"
+field, and each word's row shows its spellings under it and has a button
+that opens them for editing in its place, with Cancel and Save. Spellings
+are typed separated by commas; empty pieces are dropped. What is typed is
+checked as the dictionary would check it, including against the other
+words, before it can be saved. In the add card, a blank field keeps the
+spellings of a word that is there already; in a row's editor, it removes
+them. Turning the experiment off closes an open editor without saving it.
 (`SoundsLike.parse`; `DictionaryScreen`, `DictionaryBinding.swift`;
 `CompositionTests.theDictionaryScreenAddsAndEditsSpellings`)
 
