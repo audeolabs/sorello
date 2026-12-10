@@ -23,7 +23,7 @@ import Foundation
 ///   "between two and five".
 /// - The unit follows the number after spaces or tabs, which become one space; "°C" may follow it directly. A
 ///   spoken unit is matched in either spelling, singular or plural, in any case; a written symbol only as it is
-///   written ("ml", "µL", "uL", "mcg", "hrs"), so "MG" is not one. It ends where its word ends: "5 metersticks",
+///   written ("ml", "µL", "uL", "mcg", "hrs", "mv"), so "MG" is not one. It ends where its word ends: "5 metersticks",
 ///   "5 meter-long", "2 L.A. trips" and "two M&Ms" stay. "degrees" alone is an angle and stays.
 /// - The units are length (m, "microns", Å), volume (L), mass (g), amount (mol), concentration (M), temperature
 ///   (°C, °F, K), time (h, min, s), frequency (Hz), energy (J, eV), power (W), electricity (A, V, Ω, C, F, S),
@@ -128,6 +128,7 @@ public enum SpokenUnitFormatter {
              written: ["eV"]),
         Unit(["watt", "watts"], "W", prefixes: "pn\u{3BC}mkMG"),
         Unit(["volt", "volts"], "V", prefixes: "n\u{3BC}mkM"),
+        Unit([], "mV", written: ["mv"]),
         Unit(["ampere", "amperes"], "A", prefixes: "pn\u{3BC}mk"),
         Unit(["amp", "amps"], "A", prefixes: "pn\u{3BC}mk", bare: false),
         Unit(["ohm", "ohms"], "\u{3A9}", prefixes: "mkMG", written: ["\u{3A9}", "\u{2126}"]),

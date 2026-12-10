@@ -130,9 +130,9 @@ import TextRules
         check([
             ("20 uA", "20 μA"), ("5 µF", "5 μF"), ("10 uV", "10 μV"), ("3 \u{2126}", "3 Ω"),
             ("10 k\u{2126}", "10 kΩ"), ("5 kHz", "5 kHz"), ("2 MPa", "2 MPa"), ("50 kDa", "50 kDa"),
-            ("3 mSv", "3 mSv"), ("5 dl", "5 dL"),
+            ("3 mSv", "3 mSv"), ("5 dl", "5 dL"), ("at 70 mv", "at 70 mV"),
         ])
-        unchanged(["5 V", "2 A", "grade 5 A/B", "a 5 S/N ratio", "5 J/g", "5 um", "the 3 us", "at 5 pm"])
+        unchanged(["5 V", "2 A", "grade 5 A/B", "a 5 S/N ratio", "5 J/g", "5 um", "the 3 us", "at 5 pm", "two mv"])
     }
 
     /// A written symbol with a prefix is a unit after a number said in words too; one without stays.
