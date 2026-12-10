@@ -7,17 +7,19 @@ import Synchronization
 /// Otherwise the audio goes through the session while it is recorded, and the inner engine hears only what the
 /// session keeps. A suppressed dictation returns empty text without running speech recognition. `onReport` hears
 /// every isolated dictation that returns text, suppressed ones included, stamped with the activation's dictation; it
-/// hears none that is cancelled or whose speech recognition fails.
+/// hears none that is cancelled or whose speech recognition fails. Without `onReport` no report is delivered, and a
+/// deferred one is never made.
 public final class VoiceIsolatingSpeechEngine: SpeechTranscribing {
     private let inner: any SpeechTranscribing
     private let activation: @Sendable () -> VoiceIsolationActivation
     private let sessionFactory: @Sendable (String, Bool) -> (any VoiceIsolationChunkSession)?
-    private let onReport: @Sendable (VoiceIsolationReport) -> Void
+    private let onReport: (@Sendable (VoiceIsolationReport) -> Void)?
 
-    /// `sessionFactory(micID, separateOverlaps)` returns nil when isolation cannot run for this dictation.
+    /// `sessionFactory(micID, separateOverlaps)` returns nil when isolation cannot run for this dictation. `onReport`
+    /// nil wants no reports at all.
     public init(inner: any SpeechTranscribing, activation: @escaping @Sendable () -> VoiceIsolationActivation,
                 sessionFactory: @escaping @Sendable (String, Bool) -> (any VoiceIsolationChunkSession)?,
-                onReport: @escaping @Sendable (VoiceIsolationReport) -> Void) {
+                onReport: (@Sendable (VoiceIsolationReport) -> Void)?) {
         self.inner = inner
         self.activation = activation
         self.sessionFactory = sessionFactory
@@ -44,7 +46,7 @@ final class IsolatingStream: SpeechStreaming {
     private let inner: any SpeechStreaming
     private let session: any VoiceIsolationChunkSession
     private let dictationID: DictationID?
-    private let onReport: @Sendable (VoiceIsolationReport) -> Void
+    private let onReport: (@Sendable (VoiceIsolationReport) -> Void)?
     private let audio: AsyncStream<[Float]>.Continuation
     private let pump: Task<Void, Never>
 
@@ -53,7 +55,7 @@ final class IsolatingStream: SpeechStreaming {
     private let phase = Mutex(Phase.recording)
 
     init(inner: any SpeechStreaming, session: any VoiceIsolationChunkSession, dictationID: DictationID?,
-         onReport: @escaping @Sendable (VoiceIsolationReport) -> Void) {
+         onReport: (@Sendable (VoiceIsolationReport) -> Void)?) {
         self.inner = inner
         self.session = session
         self.dictationID = dictationID
@@ -136,7 +138,8 @@ final class IsolatingStream: SpeechStreaming {
             return true
         }
         guard completed else { throw SpeechFailure.cancelled }
-        let dictationID = dictationID, onReport = onReport
+        guard let onReport else { return result }
+        let dictationID = dictationID
         let deliver: @Sendable (VoiceIsolationReport) -> Void = { report in
             var report = report
             report.dictationID = dictationID

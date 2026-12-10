@@ -57,7 +57,9 @@ form below. The second command draws every window and every setup step as the ap
 rows.
 `--self-test --cpu` runs the speech model on the processor, as on a Mac without a Neural Engine. `--no-setup` opens
 the app without its setup window. `--self-test --transcribe talk.m4a` runs the Transcribe screen's own model off
-screen and prints each state it passes through and the text it ends with.
+screen and prints each state it passes through and the text it ends with. `--self-test --meeting me.wav them.wav`
+plays the two recordings as a meeting's two sides, Me and Them, through the Meeting screen's own model, and prints
+each line as it is written and the transcript; it needs no permission.
 
 The model's download is proved the same way, without touching the app's own copy of the model. The first command
 makes the packaged app download its model with its own pin into a temporary store, then dictate; the second fetches

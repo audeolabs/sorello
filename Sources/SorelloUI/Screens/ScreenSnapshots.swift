@@ -12,7 +12,7 @@ public enum ScreenSnapshots {
 
     /// Every window scene, in the order the tool writes them.
     public static var scenes: [SnapshotScene] {
-        mainWindow + transcribe + setup
+        mainWindow + transcribe + meeting + setup
     }
 
     // MARK: Main window
@@ -64,6 +64,12 @@ public enum ScreenSnapshots {
             main("runlog-off", height: 640, window(.runLog) { $0.runLogReplaced(RunLogModel(items: [], isEnabled: false)) }),
             main("labs", height: 640, .sample(section: .labs)),
             main("labs-empty", height: 640, window(.labs) { $0.labsReplaced(LabsModel()) }),
+            // Meeting transcripts on: the switch in Labs, and the section in the sidebar.
+            main("labs-meeting", height: 640, window(.labs) { window in
+                let labs = window.labsReplaced(.sampleMeeting())
+                labs.showsMeeting = true
+                return labs
+            }),
             main("labs-voice-download", height: 760,
                  window(.labs) { $0.labsReplaced(.sampleVoiceIsolation(.download(.notStarted(size: 137_384_470)))) }),
             main("labs-voice-downloading", height: 760, window(.labs) {
@@ -237,10 +243,44 @@ private extension MainSection {
         case .dictionary: "dictionary"
         case .macros: "macros"
         case .transcribe: "transcribe"
+        case .meeting: "meeting"
         case .runLog: "runlog"
         case .labs: "labs"
         case .about: "about"
         }
+    }
+}
+
+extension ScreenSnapshots {
+    // MARK: Meeting
+
+    /// Every stage of the Meeting screen in the main window at its default size: empty, with a problem that has a
+    /// remedy and one that has none, starting, listening with a line waiting for its text, stopped, stopped by
+    /// itself with its notice, resuming, and a long transcript; then the empty screen with a problem at the window's minimum
+    /// size. The loop over the sections draws the stopped screen at the minimum size too.
+    static var meeting: [SnapshotScene] {
+        let scenes: [(String, MeetingModel)] = [
+            ("empty", .sample()),
+            ("empty-screen-recording", .sample(problem: .screenRecording)),
+            ("empty-no-model", .sample(problem: .noModelForThisMac)),
+            ("starting", .sample(.starting)),
+            ("listening", .sample(.listening, rows: MeetingRow.sampleWaiting)),
+            ("stopped", .sample(.stopped)),
+            ("stopped-interrupted", .sample(.stopped, problem: .interrupted)),
+            ("resuming", .sample(.starting, rows: MeetingRow.sampleConversation)),
+            ("long", .sample(.listening, rows: MeetingRow.sampleLong)),
+        ]
+        var all = scenes.map { name, meeting in
+            SnapshotScene(name: "main-meeting-\(name)", size: WindowChrome.Kind.main.defaultSize) {
+                MainWindowView(model: .sample(section: .meeting, meeting: meeting))
+                    .environment(\.frozenAnimationPhase, frozenPhase)
+            }
+        }
+        all.append(SnapshotScene(name: "main-minimum-meeting-empty", size: WindowChrome.Kind.main.minimumSize) {
+            MainWindowView(model: .sample(section: .meeting, meeting: .sample(problem: .screenRecording)))
+                .environment(\.frozenAnimationPhase, frozenPhase)
+        })
+        return all
     }
 }
 

@@ -28,7 +28,14 @@ struct Lab {
                 title: String(localized: "Only my voice"),
                 detail: String(localized: "Leaves out the TV and other voices, using a voice profile kept on this Mac."),
                 symbol: "person.wave.2"),
-             setting: \.onlyMyVoice)]
+             setting: \.onlyMyVoice),
+         Lab(experiment: LabExperiment(
+                id: "meetingTranscripts",
+                title: String(localized: "Meeting transcripts"),
+                detail: String(localized:
+                    "Writes down a call live, as you and the other side. Nothing leaves this Mac, and no audio is kept."),
+                symbol: MainSection.meeting.symbol),
+             setting: \.meetingTranscripts)]
     }
 }
 

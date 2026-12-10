@@ -14,6 +14,8 @@ nonisolated public enum StatusMenuCommand: Hashable, Sendable {
     /// Bring the main window forward at Transcribe, opening it if it is closed, with the file picker unless a file is
     /// being transcribed there.
     case transcribeFile
+    /// Bring the main window forward at Meeting, opening it if it is closed.
+    case openMeeting
     /// Open the main window at Dictionary.
     case openDictionary
     /// Open the main window at the Run Log.
@@ -43,6 +45,8 @@ public struct StatusMenuActions {
     /// Bring the main window forward at Transcribe, opening it, with the file picker unless a file is being
     /// transcribed.
     public var transcribeFile: () -> Void
+    /// Bring the main window forward at Meeting, opening it if it is closed.
+    public var openMeeting: () -> Void
     /// Load the speech model again after a failure.
     public var retryModel: () -> Void
     /// Open the main window's General screen, where a missing permission is fixed and the model is downloaded.
@@ -62,13 +66,14 @@ public struct StatusMenuActions {
 
     /// Actions that each do nothing unless given.
     public init(copyLastDictation: @escaping () -> Void = {}, transcribeFile: @escaping () -> Void = {},
-                retryModel: @escaping () -> Void = {},
+                openMeeting: @escaping () -> Void = {}, retryModel: @escaping () -> Void = {},
                 openGeneral: @escaping () -> Void = {}, openShortcuts: @escaping () -> Void = {},
                 openDictionary: @escaping () -> Void = {}, openRunLog: @escaping () -> Void = {},
                 openSettings: @escaping () -> Void = {}, checkForUpdates: @escaping () -> Void = {},
                 quit: @escaping () -> Void = {}) {
         self.copyLastDictation = copyLastDictation
         self.transcribeFile = transcribeFile
+        self.openMeeting = openMeeting
         self.retryModel = retryModel
         self.openGeneral = openGeneral
         self.openShortcuts = openShortcuts
@@ -87,6 +92,7 @@ public struct StatusMenuActions {
         case .openShortcuts: openShortcuts()
         case .copyLastDictation: copyLastDictation()
         case .transcribeFile: transcribeFile()
+        case .openMeeting: openMeeting()
         case .openDictionary: openDictionary()
         case .openRunLog: openRunLog()
         case .openSettings: openSettings()
@@ -111,23 +117,28 @@ public final class StatusMenuModel {
     public var hasLastDictation: Bool
     /// The update row, or nil in a build that cannot update itself.
     public var updates: UpdateRowState?
+    /// Meeting Transcript…'s row: nil while meeting transcripts are off, so there is none; otherwise whether a meeting
+    /// is being heard. The menu is never told what was said.
+    public var meetingListening: Bool?
     /// What the menu's commands ask of the app layer.
     public var actions: StatusMenuActions
 
     /// The menu's values.
     public init(appName: String, status: AppStatus, shortcuts: [ShortcutKind: KeyCombo], hasLastDictation: Bool,
-                updates: UpdateRowState? = nil, actions: StatusMenuActions = StatusMenuActions()) {
+                updates: UpdateRowState? = nil, meetingListening: Bool? = nil,
+                actions: StatusMenuActions = StatusMenuActions()) {
         self.appName = appName
         self.status = status
         self.shortcuts = shortcuts
         self.hasLastDictation = hasLastDictation
         self.updates = updates
+        self.meetingListening = meetingListening
         self.actions = actions
     }
 
     /// The menu's rows, from the top, for the values as they are now.
     public var rows: [StatusMenuRow] {
         StatusMenuRow.rows(appName: appName, status: status, shortcuts: shortcuts, hasLastDictation: hasLastDictation,
-                           updates: updates)
+                           updates: updates, meetingListening: meetingListening)
     }
 }

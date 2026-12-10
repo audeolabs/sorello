@@ -3,11 +3,13 @@ import DictionaryKit
 import FileTranscription
 import Foundation
 import MacPlatform
+import MeetingTranscription
 import Observation
 import Persistence
 import SorelloUI
 import SpeechEngine
 import Synchronization
+import TextRules
 import VoiceIsolation
 
 /// Where the app keeps its data: the directory and the settings' defaults. The app's are under its bundle
@@ -99,6 +101,10 @@ final class AppComposition {
     let screenNotes: ScreenNotePlatform?
     /// Labs' "Only my voice"; nil in a graph given no dependencies for it, and then dictation is not wrapped.
     let voiceIsolation: VoiceIsolationCoordinator?
+    /// Meeting transcripts' adapters; nil in a graph given none, which then has no meeting at all.
+    let meetingPlatform: MeetingPlatform?
+    /// The meeting; nil exactly when `meetingPlatform` is.
+    private(set) var meeting: MeetingRuntime?
     /// What the windows ask of the shell; the shell fills it in.
     var navigation = Navigation()
 
@@ -114,11 +120,12 @@ final class AppComposition {
     /// - `modelFitsThisMac`: whether the app's pin has a build for this Mac, so a file's transcription can tell a model
     ///   not yet downloaded from none at all. A copy without a pin, given its model directly, has one.
     /// - `pill`: where the pill is drawn; `levels` is the feed it draws the voice from.
-    /// - `voiceIsolation`: Labs' "Only my voice", which wraps only the session's speech.
+    /// - `voiceIsolation`: Labs' "Only my voice", which wraps only the session's speech, and a meeting's Me.
+    /// - `meeting`: meeting transcripts' adapters; without them there is no meeting at all.
     init(info: AppInfo, storage: AppStorage, platform: AppPlatform,
          speech makeSpeech: (DictionaryStore) -> any AppSpeech, download: (any ModelDownloading)? = nil,
          updater: (any Updating)? = nil, modelFitsThisMac: Bool = true, pill: any PillPresenting,
-         levels: LevelFeed, screenNotes: ScreenNotePlatform? = nil,
+         levels: LevelFeed, screenNotes: ScreenNotePlatform? = nil, meeting meetingPlatform: MeetingPlatform? = nil,
          voiceIsolation voiceDeps: VoiceIsolationDependencies? = nil) {
         self.info = info
         self.updater = updater
@@ -202,6 +209,7 @@ final class AppComposition {
             if trigger == .cancelPressed || trigger == .systemInterrupted { voice?.cancelEnrollment() }
         }
         self.screenNotes = screenNotes
+        self.meetingPlatform = meetingPlatform
         let noteStore = ScreenNoteStore(directory: storage.paths.screenNotesDirectory), noteClock = platform.clock
         let notes = screenNotes.map { notePlatform in
             ScreenNoteCoordinator(
@@ -216,10 +224,6 @@ final class AppComposition {
         }
         self.notes = notes
         relay.notes = notes
-        // An enrollment waits while a dictation or a screen note has the microphone.
-        voice?.isDictating = { [weak runtime, weak notes] in
-            (runtime.map { $0.state.capture != CaptureState.idle } ?? false) || (notes.map { $0.phase != .idle } ?? false)
-        }
 
         runtime.onStart = { [weak corrections, weak voice] id, app in
             // Before the session opens the dictation's stream, so the stream carries its id.
@@ -246,6 +250,45 @@ final class AppComposition {
             case .voice: voice?.noticeAction(notice, action: action)
             case nil: break
             }
+        }
+
+        // Last, since a meeting's readiness asks the shell, through `navigation`, to bring the main window back. As
+        // General's Allow does, the window comes back once the microphone's prompt is answered, and the session reads
+        // the answer.
+        let meeting = meetingPlatform.map { meetingPlatform in
+            let microphone = platform.microphone, screen = meetingPlatform.permission
+            return MeetingRuntime(
+                ports: MeetingPorts(
+                    capture: meetingPlatform.capture,
+                    speech: MeetingVoices(speech: speech, isolation: voiceDeps, activation: {
+                        voice?.activation.withLock { $0 }
+                            ?? VoiceIsolationActivation(isEnabled: false, separateOverlaps: false, micID: "")
+                    }),
+                    readiness: { [weak self, weak runtime] in
+                        await MeetingNeeds.check(engine: runtime?.engine ?? .preparing,
+                                                 modelFitsThisMac: modelFitsThisMac, microphone: microphone,
+                                                 screenRecording: screen,
+                                                 microphoneAnswered: {
+                                                     runtime?.refreshMicrophoneAccess()
+                                                     self?.navigation.bringBack(.main)
+                                                 })
+                    },
+                    clock: platform.clock, date: { Date() }),
+                // The microphone a dictation started now would record from, and the user's rules.
+                request: {
+                    MeetingCaptureRequest(microphoneID: MicrophoneChoice.resolve(
+                        live.microphones, chosenID: settings.microphoneID,
+                        avoidBluetooth: settings.avoidBluetoothMicrophone)?.device.id)
+                },
+                rules: { TextRuleOptions(settings: settings, macros: macros.macros) })
+        }
+        self.meeting = meeting
+        relay.meeting = meeting
+        // An enrollment waits while a dictation, a screen note or a meeting has the microphone.
+        voice?.isDictating = { [weak runtime, weak notes, weak meeting] in
+            (runtime.map { $0.state.capture != CaptureState.idle } ?? false)
+                || (notes.map { $0.phase != .idle } ?? false)
+                || (meeting.map { $0.state.capture != MeetingState.Capture.idle } ?? false)
         }
     }
 
@@ -304,7 +347,8 @@ final class AppComposition {
 
     /// Lets go of everything before the app quits: no more shortcuts, any recording and any dictation not yet being
     /// pasted thrown away (which releases the microphone and the streams), the correction watch and its audio
-    /// dropped, and a clipboard waiting to be put back put back. Returns within `limit` seconds whatever happens.
+    /// dropped, a meeting's capture released, and a clipboard waiting to be put back put back. Returns within `limit`
+    /// seconds whatever happens.
     func shutdown(limit: TimeInterval = 3) async {
         for loop in following { loop.stop() }
         following = []
@@ -317,10 +361,10 @@ final class AppComposition {
         // way is never retracted; it finishes, and its clipboard is restored, before the wait below returns.
         runtime.handle(.cancelPressed, at: platform.clock.now)
         runtime.handle(.cancelPressed, at: platform.clock.now)
-        // Whichever comes first: the inserter idle, a screen note still recording stopped and deleted (one being
-        // made finishes if it can before the app is gone) and the voice profile's saves written, or the limit. None of
-        // the waits can be cancelled, so they are left behind rather than waited for.
-        let inserter = platform.inserter, notes = self.notes, voice = voiceIsolation
+        // Whichever comes first: the inserter idle, a meeting's capture released, a screen note still recording stopped
+        // and deleted (one being made finishes if it can before the app is gone) and the voice profile's saves written,
+        // or the limit. None of the waits can be cancelled, so they are left behind rather than waited for.
+        let inserter = platform.inserter, notes = self.notes, voice = voiceIsolation, meeting = self.meeting
         // At once, whatever the inserter is doing: the screen stops being recorded now.
         notes?.cancel()
         let clock = platform.clock
@@ -331,9 +375,10 @@ final class AppComposition {
             }
             Task {
                 async let idle: Void = inserter.waitUntilIdle()
-                await notes?.quitting()
-                await voice?.saved()
-                await idle
+                async let released: Void? = meeting?.shutdown()
+                async let quit: Void? = notes?.quitting()
+                async let saved: Void? = voice?.saved()
+                _ = await (idle, released, quit, saved)
                 finish()
             }
             Task {
@@ -347,7 +392,7 @@ final class AppComposition {
 
     private func follow() {
         let runtime = self.runtime, corrections = self.corrections, pill = self.pill, settings = self.settings
-        let notes = self.notes, voice = voiceIsolation
+        let notes = self.notes, voice = voiceIsolation, meeting = self.meeting
         // The pill: the session's content first; the app's own notices only when the session shows nothing, a
         // suggestion before "Only my voice"'s offer, and that before a screen note's. The offer replaces the
         // session's "Nothing heard", which is what a suppressed dictation would otherwise say.
@@ -361,10 +406,28 @@ final class AppComposition {
             if choice.preemptsSuggestion { corrections.preempt() }
             pill.show(choice.display)
         })
-        // A screen note starting takes the microphone from an enrollment.
+        // A screen note or a meeting starting takes the microphone from an enrollment.
         if let notes, let voice {
             following.append(Following {
                 if notes.phase != .idle { voice.cancelEnrollment() }
+            })
+        }
+        if let meeting, let voice {
+            following.append(Following {
+                if meeting.state.capture != .idle { voice.cancelEnrollment() }
+            })
+        }
+        // Turning meeting transcripts off stops hearing and forgets the transcript at once (ARCHITECTURE.md, section 15).
+        // Nothing waits for the release, which the runtime finishes by itself, so a late step can never reach a meeting
+        // started after it. Turning them on starts nothing.
+        if let meeting {
+            var meetingsOn = settings.meetingTranscripts
+            following.append(Following {
+                let on = settings.meetingTranscripts
+                defer { meetingsOn = on }
+                guard meetingsOn && !on else { return }
+                meeting.stop()
+                meeting.clear()
             })
         }
         // The shortcuts the monitor matches follow the settings.

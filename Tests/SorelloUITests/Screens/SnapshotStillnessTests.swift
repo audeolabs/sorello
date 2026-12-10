@@ -8,7 +8,7 @@ import Testing
 @MainActor
 struct SnapshotStillnessTests {
     @Test(arguments: ["main-runlog", "main-general-preparing", "setup-test-preparing", "main-transcribe-preparing",
-                      "main-transcribe-transcribing-starting"])
+                      "main-transcribe-transcribing-starting", "main-meeting-starting"])
     func aSceneRendersTheSameAtAnyMoment(name: String) async throws {
         // As the snapshot tool does, so another test registering the fonts between the two renders changes nothing.
         Resources.registerFonts()

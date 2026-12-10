@@ -69,8 +69,9 @@ struct ScientificUnitsLabTests {
     }
 
     @Test func onlyMyVoiceIsTheThirdExperiment() {
-        #expect(Lab.all.map(\.experiment.id) == ["spokenUnits", "soundsLike", LabsVoiceIsolationState.experimentID])
-        #expect(Lab.all.last?.setting == \SettingsStore.onlyMyVoice)
+        #expect(Lab.all.map(\.experiment.id)
+                == ["spokenUnits", "soundsLike", LabsVoiceIsolationState.experimentID, "meetingTranscripts"])
+        #expect(Lab.all.dropFirst(2).first?.setting == \SettingsStore.onlyMyVoice)
     }
 
     @Test func aDictationWritesUnitsAsSymbolsOnlyWhileTheExperimentIsOn() throws {

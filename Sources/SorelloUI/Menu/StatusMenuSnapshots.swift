@@ -32,6 +32,12 @@ public enum StatusMenuSnapshots {
             model.updates = updates
             texts.append(("menu-\(name)", StatusMenuController(model: model).text))
         }
+        // Meeting transcripts on: the row with no meeting heard, and while one is. The states above have no row.
+        for (name, listening) in [("meeting", false), ("meeting-listening", true)] {
+            let model = StatusMenuModel.sample(hasLastDictation: true)
+            model.meetingListening = listening
+            texts.append(("menu-\(name)", StatusMenuController(model: model).text))
+        }
         return texts
     }
 }

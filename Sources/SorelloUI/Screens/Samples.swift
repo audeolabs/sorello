@@ -179,6 +179,17 @@ public extension LabsModel {
         ], switches: ["sample-tidy": true])
     }
 
+    /// The sample Labs screen with meeting transcripts listed after the others, on, as the app words its row.
+    static func sampleMeeting() -> LabsModel {
+        let labs = sample()
+        labs.experiments.append(LabExperiment(
+            id: "meetingTranscripts", title: "Meeting transcripts",
+            detail: "Writes down a call live, as you and the other side. Nothing leaves this Mac, and no audio is kept.",
+            symbol: MainSection.meeting.symbol))
+        labs.switches["meetingTranscripts"] = true
+        return labs
+    }
+
     /// A sample Labs screen with "Only my voice" on, its models and enrollment as given.
     static func sampleVoiceIsolation(_ models: LabsVoiceIsolationState.Models,
                                      enrollment: LabsVoiceIsolationState.Enrollment = .notEnrolled) -> LabsModel {
@@ -209,13 +220,15 @@ public extension AboutModel {
     }
 }
 
-/// A sample main window at `section`, with Transcribe in `transcribe`.
+/// A sample main window at `section`, with Transcribe in `transcribe` and Meeting showing `meeting`. The sidebar
+/// lists Meeting only when the window opens at it.
 public extension MainWindowModel {
     static func sample(section: MainSection = .general, status: AppStatus = .sampleReady,
-                       transcribe: TranscribeState = .empty) -> MainWindowModel {
-        MainWindowModel(section: section, general: .sample(status: status), shortcuts: .sample(),
-                        dictionary: .sample(), macros: .sample(), transcribe: .sample(transcribe), runLog: .sample(),
-                        labs: .sample(), about: .sample())
+                       transcribe: TranscribeState = .empty,
+                       meeting: MeetingModel = .sample(.stopped, problem: .screenRecording)) -> MainWindowModel {
+        MainWindowModel(section: section, showsMeeting: section == .meeting, general: .sample(status: status),
+                        shortcuts: .sample(), dictionary: .sample(), macros: .sample(), transcribe: .sample(transcribe),
+                        meeting: meeting, runLog: .sample(), labs: .sample(), about: .sample())
     }
 }
 
@@ -249,4 +262,52 @@ public extension TranscribeModel {
          "How vexingly quick daft zebras jump when the wind turns over the long field."]
             .joined(separator: " ")
     }.joined(separator: "\n\n")
+}
+
+/// Sample Meeting screens: an invented call about a harbour's ferry timetable, between no one in particular.
+public extension MeetingModel {
+    /// The screen at `stage`, with the conversation's lines once there is a meeting, and `problem` if given.
+    static func sample(_ stage: MeetingStage = .empty, rows: [MeetingRow]? = nil,
+                       problem: MeetingProblem? = nil) -> MeetingModel {
+        let lines = rows ?? (stage == .empty || stage == .starting ? [] : MeetingRow.sampleConversation)
+        return MeetingModel(appName: "Sorello", stage: stage, rows: lines, problem: problem)
+    }
+}
+
+public extension MeetingRow {
+    /// Six lines of an invented call, every one with its text.
+    static let sampleConversation: [MeetingRow] = [
+        MeetingRow(id: 1, time: "0:04", voice: .me, text: "Morning. Can you hear me all right?"),
+        MeetingRow(id: 2, time: "0:07", voice: .them, text: "Loud and clear. Shall we start with the ferry timetable?"),
+        MeetingRow(id: 3, time: "0:15", voice: .me, text: "Yes. The early boat moves to 6:40 from next month."),
+        MeetingRow(id: 4, time: "0:24", voice: .them,
+                   text: "That suits the north gate crew, but the bakery deliveries will need a later slot."),
+        MeetingRow(id: 5, time: "0:38", voice: .me, text: "Let’s give them the 7:15 and look again in two weeks."),
+        MeetingRow(id: 6, time: "0:46", voice: .them, text: "Agreed. I’ll send the new sheet round by Friday."),
+    ]
+
+    /// The conversation with Them still speaking: a last line waiting for its text.
+    static let sampleWaiting = sampleConversation + [MeetingRow(id: 7, time: "0:58", voice: .them, text: nil)]
+
+    /// A call past the hour, far longer than the field, with one very long line near its end, and Me still speaking.
+    static let sampleLong: [MeetingRow] = {
+        var rows: [MeetingRow] = []
+        for (index, row) in (0..<12).flatMap({ _ in sampleConversation }).enumerated() {
+            let seconds = 3_600 + index * 9
+            rows.append(MeetingRow(id: UInt64(index + 1), time: clock(seconds), voice: row.voice, text: row.text))
+        }
+        rows.append(MeetingRow(id: 100, time: clock(4_300), voice: .them, text: """
+            Before we finish, one more thing about the harbour: the crane on the east quay is out until the spring, \
+            so anything heavier than a pallet has to come in on the afternoon tide, which means the bakery, the \
+            chandlery and the school’s book order all land between three and five, and someone needs to be on the \
+            gate for all of it, so if you can spare two people on Thursdays that would settle it.
+            """))
+        rows.append(MeetingRow(id: 101, time: clock(4_352), voice: .me, text: nil))
+        return rows
+    }()
+
+    private static func clock(_ seconds: Int) -> String {
+        seconds >= 3_600 ? String(format: "%d:%02d:%02d", seconds / 3_600, seconds / 60 % 60, seconds % 60)
+            : String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
 }

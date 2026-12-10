@@ -16,6 +16,8 @@ final class WindowModels {
     let setup: SetupModel
     /// The Transcribe screen's model, which runs its transcriptions.
     let transcribe: TranscribeBinding
+    /// The Meeting screen's binding; nil when the app has no meeting.
+    let meeting: MeetingBinding?
 
     enum BindingScope {
         case menu, main, setup
@@ -50,6 +52,13 @@ final class WindowModels {
                                    copy: { app.platform.system.copy($0) },
                                    openGeneral: { app.navigation.openMain(.general) },
                                    prepareModel: { await speech.prepare() }))
+        meeting = app.meeting.map { runtime in
+            MeetingBinding(appName: app.info.name, runtime: runtime, ports: MeetingScreenPorts(
+                copy: { app.platform.system.copy($0) }, save: { app.navigation.saveText($0, $1) },
+                openScreenRecordingSettings: { app.meetingPlatform?.permission.openSettings() },
+                openMicrophoneSettings: { app.platform.system.openMicrophoneSettings() },
+                openGeneral: { app.navigation.openMain(.general) }, retryModel: { app.runtime.retryPreparation() }))
+        }
         main = MainWindowModel(
             general: GeneralModel(modelName: "", status: status, microphones: [], selectedMicrophoneID: nil,
                                   defaultMicrophoneName: nil, toggles: [:]),
@@ -57,6 +66,7 @@ final class WindowModels {
             dictionary: DictionaryModel(words: [], ignored: [], knownApps: []),
             macros: MacrosModel(macros: []),
             transcribe: transcribe.model,
+            meeting: meeting?.model,
             runLog: RunLogModel(items: []),
             about: AboutModel(appName: app.info.name, version: app.info.version, build: app.info.build,
                               copyright: app.info.copyright, modelNotice: Self.modelNotice(app.info),
@@ -71,6 +81,7 @@ final class WindowModels {
         connectMacros()
         connectRunLog()
         connectLabs()
+        connectMeeting()
         connectAbout()
         connectSetup()
         player.onStop = { [weak self] in self?.app.live.playingID = nil }
@@ -172,6 +183,7 @@ final class WindowModels {
         menu.actions = StatusMenuActions(
             copyLastDictation: { if let text = app.runtime.state.lastText { app.platform.system.copy(text) } },
             transcribeFile: { transcribe.open() },
+            openMeeting: { app.navigation.openMain(.meeting) },
             retryModel: { app.runtime.retryPreparation() },
             openGeneral: { app.navigation.openMain(.general) },
             openShortcuts: { app.navigation.openMain(.shortcuts) },
@@ -180,6 +192,20 @@ final class WindowModels {
             openSettings: { app.navigation.openMain(nil) },
             checkForUpdates: { app.updater?.checkForUpdates() },
             quit: { app.navigation.quit() })
+    }
+
+    // MARK: - Meeting
+
+    /// Meeting, while the app has a meeting and the experiment is on: the section, the menu's row, and the screen,
+    /// which follows the meeting. Closing the main window leaves the meeting as it is.
+    private func connectMeeting() {
+        let main = self.main, menu = self.menu, app = self.app
+        follow(for: .main) { main.showsMeeting = app.meeting != nil && app.settings.meetingTranscripts }
+        follow(for: .menu) {
+            guard let meeting = app.meeting, app.settings.meetingTranscripts else { return menu.meetingListening = nil }
+            if case .live = meeting.state.capture { menu.meetingListening = true } else { menu.meetingListening = false }
+        }
+        if let meeting { follow(for: .main) { meeting.refresh() } }
     }
 
     // MARK: - About

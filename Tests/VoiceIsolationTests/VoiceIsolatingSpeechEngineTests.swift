@@ -61,6 +61,8 @@ import Testing
         private let deferReport: Bool
         private let holdFinish: Bool
         private var released = false
+        /// How many times a deferred report was made.
+        nonisolated let reportsMade = Mutex(0)
         nonisolated let finishing: AsyncStream<Void>
         private let finishingContinuation: AsyncStream<Void>.Continuation
 
@@ -84,7 +86,10 @@ import Testing
             while holdFinish && !released { try? await Task.sleep(for: .milliseconds(2)) }
             let report = VoiceIsolationReport(rawSamples: heard.flatMap { $0 }, micID: "builtin", decision: decision)
             if deferReport {
-                return VoiceIsolationFinish(decision: decision, tailSamples: [9], report: .deferred { report })
+                return VoiceIsolationFinish(decision: decision, tailSamples: [9], report: .deferred { [self] in
+                    reportsMade.withLock { $0 += 1 }
+                    return report
+                })
             }
             return VoiceIsolationFinish(decision: decision, tailSamples: [9], report: .immediate(report))
         }
@@ -104,12 +109,15 @@ import Testing
         let reports: AsyncStream<VoiceIsolationReport>
         private let reported: AsyncStream<VoiceIsolationReport>.Continuation
 
+        /// `listens`: false gives the engine no report listener.
         init(enabled: Bool = true, session: FakeSession? = FakeSession(), inner: FakeInner = FakeInner(),
-             dictationID: DictationID? = nil) {
+             dictationID: DictationID? = nil, listens: Bool = true) {
             self.session = session
             self.inner = inner
             (reports, reported) = AsyncStream.makeStream()
             let calls = calls, reported = reported
+            let listener: (@Sendable (VoiceIsolationReport) -> Void)? = listens
+                ? { @Sendable report in _ = reported.yield(report) } : nil
             engine = VoiceIsolatingSpeechEngine(
                 inner: inner,
                 activation: {
@@ -120,7 +128,7 @@ import Testing
                     calls.list.withLock { $0.append("\(micID) \(separate)") }
                     return session
                 },
-                onReport: { reported.yield($0) })
+                onReport: listener)
         }
 
         var factoryCalls: [String] { calls.list.withLock { $0 } }
@@ -175,6 +183,20 @@ import Testing
         #expect(try await stream.finish().text == "heard 4")
         var reports = harness.reports.makeAsyncIterator()
         #expect(await reports.next()?.decision == .filtered)
+    }
+
+    /// A caller that wants no reports, as a meeting, gets the text alone: a deferred report is never made, so the
+    /// turn's audio is not kept and worked on after it.
+    @Test func withoutAListenerNoReportIsMade() async throws {
+        for listens in [true, false] {
+            let session = FakeSession(decision: .filtered, deferReport: true)
+            let harness = Harness(session: session, listens: listens)
+            let stream = harness.engine.openStream(SpeechStreamOptions())
+            stream.append([1, 2, 3])
+            #expect(try await stream.finish().text == "heard 4")
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(session.reportsMade.withLock { $0 } == (listens ? 1 : 0), "listens: \(listens)")
+        }
     }
 
     @Test func cancellingStopsEverythingAndReportsNothing() async throws {

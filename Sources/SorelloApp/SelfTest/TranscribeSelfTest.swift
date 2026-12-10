@@ -142,9 +142,9 @@ private final class TranscribeSelfTestRun {
     }
 }
 
-/// No pill: this self-test dictates nothing.
+/// No pill: these self-tests dictate nothing.
 @MainActor
-private final class NoPillShown: PillPresenting {
+final class NoPillShown: PillPresenting {
     var onStop: () -> Void = {}
     var onCancel: () -> Void = {}
     var onNoticeAction: (UInt64, String) -> Void = { _, _ in }
