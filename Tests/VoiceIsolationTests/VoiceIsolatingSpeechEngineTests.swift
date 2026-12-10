@@ -1,0 +1,169 @@
+import DictationCore
+import Foundation
+import Synchronization
+import Testing
+@testable import VoiceIsolation
+
+/// The decorator in front of the dictation engine, observed through fakes of the inner engine and of the session.
+@Suite(.timeLimit(.minutes(1))) struct VoiceIsolatingSpeechEngineTests {
+    final class FakeInnerStream: SpeechStreaming {
+        private let state = Mutex<(appended: [[Float]], cancelled: Bool, finished: Bool)>(([], false, false))
+
+        func append(_ samples: [Float]) {
+            state.withLock { if !$0.cancelled && !$0.finished { $0.appended.append(samples) } }
+        }
+
+        func finish() async throws -> SpeechResult {
+            let (cancelled, count) = state.withLock { state in
+                state.finished = true
+                return (state.cancelled, state.appended.joined().count)
+            }
+            if cancelled { throw SpeechFailure.cancelled }
+            return SpeechResult(text: "heard \(count)")
+        }
+
+        func cancel() { state.withLock { $0.cancelled = true } }
+
+        var appended: [[Float]] { state.withLock { $0.appended } }
+        var isCancelled: Bool { state.withLock { $0.cancelled } }
+        var isFinished: Bool { state.withLock { $0.finished } }
+    }
+
+    final class FakeInner: SpeechTranscribing {
+        private let opened = Mutex<[FakeInnerStream]>([])
+
+        func prepare() async {}
+        func readiness() -> AsyncStream<EngineReadiness> { AsyncStream { $0.finish() } }
+
+        func openStream(_ options: SpeechStreamOptions) -> any SpeechStreaming {
+            let stream = FakeInnerStream()
+            opened.withLock { $0.append(stream) }
+            return stream
+        }
+
+        var streams: [FakeInnerStream] { opened.withLock { $0 } }
+    }
+
+    /// Passes every chunk straight back, slowly, and ends with `decision`; its report is immediate or deferred.
+    actor FakeSession: VoiceIsolationChunkSession {
+        private(set) var heard: [[Float]] = []
+        private(set) var cancelled = false
+        private let decision: VoiceIsolationDecision
+        private let deferReport: Bool
+
+        init(decision: VoiceIsolationDecision = .passRaw, deferReport: Bool = false) {
+            self.decision = decision
+            self.deferReport = deferReport
+        }
+
+        func appendAndDrain(_ samples: [Float]) async -> [Float] {
+            heard.append(samples)
+            try? await Task.sleep(for: .milliseconds(samples.count % 3))
+            return samples
+        }
+
+        func finish() async -> VoiceIsolationFinish {
+            let report = VoiceIsolationReport(rawSamples: heard.flatMap { $0 }, micID: "builtin", decision: decision)
+            if deferReport {
+                return VoiceIsolationFinish(decision: decision, tailSamples: [9], deferredReport: { report })
+            }
+            return VoiceIsolationFinish(decision: decision, tailSamples: [9], immediateReport: report)
+        }
+
+        func cancel() async { cancelled = true }
+    }
+
+    final class Calls: Sendable {
+        let list = Mutex<[String]>([])
+    }
+
+    final class Harness: Sendable {
+        let inner = FakeInner()
+        let session: FakeSession?
+        let engine: VoiceIsolatingSpeechEngine
+        private let calls = Calls()
+        let reports: AsyncStream<VoiceIsolationReport>
+        private let reported: AsyncStream<VoiceIsolationReport>.Continuation
+
+        init(enabled: Bool = true, session: FakeSession? = FakeSession()) {
+            self.session = session
+            (reports, reported) = AsyncStream.makeStream()
+            let calls = calls, reported = reported, inner = inner
+            engine = VoiceIsolatingSpeechEngine(
+                inner: inner,
+                activation: { VoiceIsolationActivation(isEnabled: enabled, separateOverlaps: false, micID: "builtin") },
+                sessionFactory: { micID, separate in
+                    calls.list.withLock { $0.append("\(micID) \(separate)") }
+                    return session
+                },
+                onReport: { reported.yield($0) })
+        }
+
+        var factoryCalls: [String] { calls.list.withLock { $0 } }
+
+        /// Every report so far, once no more can come.
+        func allReports() async -> [VoiceIsolationReport] {
+            reported.finish()
+            return await reports.reduce(into: []) { $0.append($1) }
+        }
+    }
+
+    @Test func whenOffOrUnavailableTheInnerStreamIsReturnedItself() {
+        let off = Harness(enabled: false)
+        let stream = off.engine.openStream(SpeechStreamOptions())
+        #expect(stream as AnyObject === off.inner.streams.first)
+        #expect(off.factoryCalls.isEmpty)
+
+        let unavailable = Harness(session: nil)
+        let passthrough = unavailable.engine.openStream(SpeechStreamOptions())
+        #expect(passthrough as AnyObject === unavailable.inner.streams.first)
+        #expect(unavailable.factoryCalls == ["builtin false"])
+    }
+
+    @Test func audioReachesTheSessionAndTheInnerEngineInOrder() async throws {
+        let harness = Harness()
+        let stream = harness.engine.openStream(SpeechStreamOptions())
+        let chunks = (0..<40).map { [Float](repeating: Float($0), count: 1 + $0) }
+        for chunk in chunks { stream.append(chunk) }
+        let result = try await stream.finish()
+        let inner = try #require(harness.inner.streams.first)
+        #expect(await harness.session?.heard == chunks)
+        #expect(inner.appended == chunks + [[9]])
+        #expect(result.text == "heard \(chunks.joined().count + 1)")
+        let reports = await harness.allReports()
+        #expect(reports.map(\.decision) == [.passRaw])
+    }
+
+    @Test func aSuppressedDictationIsEmptyAndNeverTranscribed() async throws {
+        let harness = Harness(session: FakeSession(decision: .suppressed(rawSpeechSeconds: 2)))
+        let stream = harness.engine.openStream(SpeechStreamOptions())
+        stream.append([0.5, 0.5])
+        #expect(try await stream.finish().text == "")
+        let inner = try #require(harness.inner.streams.first)
+        #expect(inner.isCancelled && !inner.isFinished)
+        #expect(await harness.allReports().map(\.decision) == [.suppressed(rawSpeechSeconds: 2)])
+    }
+
+    @Test func aDeferredReportArrivesAfterTheText() async throws {
+        let harness = Harness(session: FakeSession(decision: .filtered([1]), deferReport: true))
+        let stream = harness.engine.openStream(SpeechStreamOptions())
+        stream.append([1, 2, 3])
+        #expect(try await stream.finish().text == "heard 4")
+        var reports = harness.reports.makeAsyncIterator()
+        #expect(await reports.next()?.decision == .filtered([1]))
+    }
+
+    @Test func cancellingStopsEverythingAndReportsNothing() async throws {
+        let harness = Harness()
+        let stream = harness.engine.openStream(SpeechStreamOptions())
+        stream.append([1, 2])
+        stream.cancel()
+        stream.append([3])
+        await #expect(throws: SpeechFailure.cancelled) { try await stream.finish() }
+        let inner = try #require(harness.inner.streams.first)
+        #expect(inner.isCancelled && !inner.isFinished)
+        let session = try #require(harness.session)
+        while await !session.cancelled { await Task.yield() }
+        #expect(await harness.allReports().isEmpty)
+    }
+}
