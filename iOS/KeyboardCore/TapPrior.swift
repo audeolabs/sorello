@@ -12,7 +12,8 @@ import Foundation
 /// Gates are PyTorch's, in r, z, n order: r = σ(W_ir x + b_ir + W_hr h + b_hr), z likewise,
 /// n = tanh(W_in x + b_in + r ⊙ (W_hn h + b_hn)), h' = (1 − z) ⊙ n + z ⊙ h, from h = 0. Inputs are symbol
 /// ids 1...31 (`TapPrior.symbols`) and BOS (32); output j is the logit of symbol id j + 1. Float32 as in
-/// the reference. Immutable after loading, so it is shared unchecked.
+/// the reference. Read in place from its file, which `load` maps: only the input projections are computed into memory
+/// (50 KB for the bundled model). Immutable after loading, so it is shared unchecked.
 final class TapModel: @unchecked Sendable {
     enum FormatError: LFBinaryFileError, Equatable {
         case badMagic
@@ -38,19 +39,19 @@ final class TapModel: @unchecked Sendable {
     let contextLength: Int
     let temperature: Float
 
-    /// W_ih · E[id] + b_ih for every input id, [inputs][3 hidden].
+    /// W_ih · E[id] + b_ih for every input id, [inputs][3 hidden]: the only weights copied out of the file.
     private let inputProjections: [Float]
-    private let wHH: [Float]
-    private let bHH: [Float]
-    /// The read-out rows of the OUTPUT symbols only (ids 1...27, a–z and space), [27][hidden].
-    private let wOut: [Float]
-    private let bOut: [Float]
+    /// The file, 8-aligned (mapped by `load`): w_hh, b_hh and the read-out rows of the OUTPUT symbols (ids 1...27, a–z
+    /// and space) are read in place from it, at these byte offsets.
+    private let data: Data
+    private let wHH: Int
+    private let bHH: Int
+    private let wOut: Int
+    private let bOut: Int
 
-    init(data: Data) throws {
-        try LFBinaryFile.checkHeader(data, magic: "LFTP", version: Self.version, header: 32, as: FormatError.self)
-        let floats: [Float] = data.withUnsafeBytes { raw in
-            stride(from: 28, to: raw.count - raw.count % 4, by: 4).map { LFBinaryFile.f32(raw, $0) }
-        }
+    init(data input: Data) throws {
+        try LFBinaryFile.checkHeader(input, magic: "LFTP", version: Self.version, header: 32, as: FormatError.self)
+        let data = LFBinaryFile.aligned(input)
         // embed, hidden, context_length, inputs, outputs.
         let header: [Int] = data.withUnsafeBytes { raw in (2 ..< 7).map { Int(LFBinaryFile.u32(raw, 4 * $0)) } }
         let embed = header[0], hidden = header[1], contextLength = header[2]
@@ -61,39 +62,43 @@ final class TapModel: @unchecked Sendable {
         let gates = 3 * hidden
         let sizes = [Self.inputs * embed, gates * embed, gates * hidden, gates, gates, Self.outputs * hidden, Self.outputs]
         guard data.count == 32 + 4 * sizes.reduce(0, +) else { throw FormatError.wrongSize }
-        // floats[0] is the temperature; the arrays follow.
-        guard floats.allSatisfy(\.isFinite), floats[0] > 0 else { throw FormatError.invalidValues }
-        var offset = 1
-        func take(_ count: Int) -> ArraySlice<Float> {
-            defer { offset += count }
-            return floats[offset ..< offset + count]
+        // The temperature at 28, then the arrays, each at its byte offset.
+        var starts: [Int] = []
+        var at = 32
+        for size in sizes {
+            starts.append(at)
+            at += 4 * size
         }
-        let embedding = Array(take(sizes[0])), wIH = Array(take(sizes[1]))
-        let wHH = Array(take(sizes[2])), bIH = Array(take(sizes[3])), bHH = Array(take(sizes[4]))
-        let wOut = Array(take(sizes[5])), bOut = Array(take(sizes[6]))
-
+        let (temperature, finite) = data.withUnsafeBytes { raw in
+            (LFBinaryFile.f32(raw, 28), stride(from: 28, to: raw.count, by: 4).allSatisfy { LFBinaryFile.f32(raw, $0).isFinite })
+        }
+        guard finite, temperature > 0 else { throw FormatError.invalidValues }
         var projections = [Float](repeating: 0, count: Self.inputs * gates)
-        for id in 0 ..< Self.inputs {
-            for row in 0 ..< gates {
-                var sum: Float = 0
-                for column in 0 ..< embed { sum += wIH[row * embed + column] * embedding[id * embed + column] }
-                projections[id * gates + row] = sum + bIH[row]
+        data.withUnsafeBytes { raw in
+            func weight(_ section: Int, _ index: Int) -> Float { LFBinaryFile.f32(raw, starts[section] + 4 * index) }
+            for id in 0 ..< Self.inputs {
+                for row in 0 ..< gates {
+                    var sum: Float = 0
+                    for column in 0 ..< embed { sum += weight(1, row * embed + column) * weight(0, id * embed + column) }
+                    projections[id * gates + row] = sum + weight(3, row)
+                }
             }
         }
         self.embed = embed
         self.hidden = hidden
         self.contextLength = contextLength
-        temperature = floats[0]
+        self.temperature = temperature
         inputProjections = projections
-        self.wHH = wHH
-        self.bHH = bHH
-        self.wOut = Array(wOut[0 ..< TapPrior.output.count * hidden])
-        self.bOut = Array(bOut[0 ..< TapPrior.output.count])
+        self.data = data
+        wHH = starts[2]
+        bHH = starts[4]
+        wOut = starts[5]
+        bOut = starts[6]
     }
 
-    /// Reads a model file. Call off the main thread.
+    /// Maps a model file. Call off the main thread.
     static func load(from url: URL) throws -> TapModel {
-        try TapModel(data: Data(contentsOf: url))
+        try TapModel(data: Data(contentsOf: url, options: .alwaysMapped))
     }
 
     /// A zero state.
@@ -102,17 +107,21 @@ final class TapModel: @unchecked Sendable {
     /// One GRU step on input id `symbol` (1...32), in place. `scratch` holds W_hh · h.
     func step(_ state: inout [Float], symbol: Int, scratch: inout [Float]) {
         let h = hidden
-        state.withUnsafeBufferPointer { hPointer in
-            scratch.withUnsafeMutableBufferPointer { out in
-                vDSP_mmul(wHH, 1, hPointer.baseAddress!, 1, out.baseAddress!, 1, vDSP_Length(3 * h), 1, vDSP_Length(h))
+        data.withUnsafeBytes { raw in
+            let wHH = raw.baseAddress!.advanced(by: self.wHH).assumingMemoryBound(to: Float.self)
+            let bHH = raw.baseAddress!.advanced(by: self.bHH).assumingMemoryBound(to: Float.self)
+            state.withUnsafeBufferPointer { hPointer in
+                scratch.withUnsafeMutableBufferPointer { out in
+                    vDSP_mmul(wHH, 1, hPointer.baseAddress!, 1, out.baseAddress!, 1, vDSP_Length(3 * h), 1, vDSP_Length(h))
+                }
             }
-        }
-        let x = symbol * 3 * h
-        for i in 0 ..< h {
-            let r = Self.sigmoid(inputProjections[x + i] + (scratch[i] + bHH[i]))
-            let z = Self.sigmoid(inputProjections[x + h + i] + (scratch[h + i] + bHH[h + i]))
-            let n = tanh(inputProjections[x + 2 * h + i] + r * (scratch[2 * h + i] + bHH[2 * h + i]))
-            state[i] = (1 - z) * n + z * state[i]
+            let x = symbol * 3 * h
+            for i in 0 ..< h {
+                let r = Self.sigmoid(inputProjections[x + i] + (scratch[i] + bHH[i]))
+                let z = Self.sigmoid(inputProjections[x + h + i] + (scratch[h + i] + bHH[h + i]))
+                let n = tanh(inputProjections[x + 2 * h + i] + r * (scratch[2 * h + i] + bHH[2 * h + i]))
+                state[i] = (1 - z) * n + z * state[i]
+            }
         }
     }
 
@@ -120,12 +129,16 @@ final class TapModel: @unchecked Sendable {
     func logProbs(_ state: [Float]) -> [Double] {
         let count = TapPrior.output.count
         var logits = [Float](repeating: 0, count: count)
-        state.withUnsafeBufferPointer { hPointer in
-            logits.withUnsafeMutableBufferPointer { out in
-                vDSP_mmul(wOut, 1, hPointer.baseAddress!, 1, out.baseAddress!, 1, vDSP_Length(count), 1, vDSP_Length(hidden))
+        let scaled: [Double] = data.withUnsafeBytes { raw in
+            let wOut = raw.baseAddress!.advanced(by: self.wOut).assumingMemoryBound(to: Float.self)
+            let bOut = raw.baseAddress!.advanced(by: self.bOut).assumingMemoryBound(to: Float.self)
+            state.withUnsafeBufferPointer { hPointer in
+                logits.withUnsafeMutableBufferPointer { out in
+                    vDSP_mmul(wOut, 1, hPointer.baseAddress!, 1, out.baseAddress!, 1, vDSP_Length(count), 1, vDSP_Length(hidden))
+                }
             }
+            return (0 ..< count).map { Double((logits[$0] + bOut[$0]) / temperature) }
         }
-        let scaled = (0 ..< count).map { Double((logits[$0] + bOut[$0]) / temperature) }
         let top = scaled.max() ?? 0
         let logSum = top + log(scaled.reduce(0) { $0 + exp($1 - top) })
         return scaled.map { $0 - logSum }
@@ -151,7 +164,7 @@ struct TapPrior {
     static let symbols = Array("abcdefghijklmnopqrstuvwxyz '0.#".unicodeScalars)
     /// The prior's columns: a–z and space.
     static let output = Array("abcdefghijklmnopqrstuvwxyz ".unicodeScalars)
-    static let cacheLimit = 64
+    static let cacheLimit = 16
 
     let model: TapModel
     /// How many of the context's last letters and spaces the recent surprise averages.
