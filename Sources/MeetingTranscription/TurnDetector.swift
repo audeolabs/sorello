@@ -48,7 +48,7 @@ public struct TurnDetector: Sendable {
             return hear(samples)
         }
         let gap = Self.samples(time - origin) - count
-        return (gap > Self.samples(Self.margin) ? hear(Array(repeating: 0, count: gap)) : []) + hear(samples)
+        return (gap > Self.samples(Self.margin) ? silence(gap) : []) + hear(samples)
     }
 
     /// Nothing was heard up to `time`: the stretch from the end of the audio so far is silence. Does nothing before
@@ -56,7 +56,7 @@ public struct TurnDetector: Sendable {
     public mutating func advance(to time: TimeInterval) -> [TurnEvent] {
         guard let origin else { return [] }
         let gap = Self.samples(time - origin) - count
-        return gap > 0 ? hear(Array(repeating: 0, count: gap)) : []
+        return gap > 0 ? silence(gap) : []
     }
 
     /// The audio has ended: a turn in progress ends with the audio it has, and a sound too short to be a turn is
@@ -94,6 +94,14 @@ public struct TurnDetector: Sendable {
     private var turn: (first: Int, lastSpeech: Int, silence: Int)?
     /// Samples before this belong to an earlier turn.
     private var taken = 0
+
+    /// Hears `gap` samples of silence. Past a second, silence changes nothing more: a second of it ends any turn and
+    /// drops any sound not yet one. So only that second is heard, and the origin moves on by the rest.
+    private mutating func silence(_ gap: Int) -> [TurnEvent] {
+        let heard = min(gap, Self.samples(1))
+        defer { origin? += Double(gap - heard) / Self.rate }
+        return hear(Array(repeating: 0, count: heard))
+    }
 
     private mutating func hear(_ samples: [Float]) -> [TurnEvent] {
         kept += samples

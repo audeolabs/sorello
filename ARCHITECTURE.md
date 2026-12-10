@@ -2267,7 +2267,9 @@ Each side is cut into turns on its own, by `TurnDetector`:
 - **Time.** A side's audio begins at the time of its first sound, and
   nothing comes before it, so no margin reaches back past it. Later
   sound continues what was heard before it, unless it starts more than
-  0.3 s after that ended: then the gap is silence. A side whose
+  0.3 s after that ended: then the gap is silence. Silence longer than
+  a second changes nothing more than a second of it does, so a gap of
+  any length costs no more than a short one. A side whose
   sound stops arriving is taken to have been silent up to one second
   before the end of the other side's latest sound, so its turn still
   ends.

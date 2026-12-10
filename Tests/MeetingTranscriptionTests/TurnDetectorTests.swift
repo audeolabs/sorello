@@ -172,6 +172,36 @@ struct TurnDetectorTests {
         expectEvents(events, [.began(1), .ended(start: 1, from: 0.7, to: 2.3)], in: heard)
     }
 
+    @Test func aGapOfADayCostsNoMoreThanASecondOfSilence() {
+        var first = Signal()
+        first.silence(1)
+        first.tone(1)
+        var second = Signal()
+        second.tone(1)
+        second.silence(2)
+        let day = 86_400.0
+        // What is heard: the first chunk, one second of the gap, the second chunk.
+        var heard = first
+        heard.silence(1)
+        heard.append(second)
+
+        var short = TurnDetector()
+        let shortGap = short.append(first.samples, at: 0) + short.append(second.samples, at: 4)
+        var long = TurnDetector()
+        let longGap = long.append(first.samples, at: 0) + long.append(second.samples, at: 2 + day)
+        expectEvents(longGap, [.began(1), .ended(start: 1, from: 0.7, to: 2.3),
+                               .began(2 + day), .ended(start: 2 + day, from: 2.7, to: 4.3)], in: heard)
+        let sameEnd = Array(shortGap.prefix(2)) == Array(longGap.prefix(2))
+        #expect(sameEnd, "the turn in progress ends as a 2 s gap ends it")
+
+        var stepped = TurnDetector()
+        var steps = stepped.append(first.samples, at: 0)
+        for hour in 1...24 { steps += stepped.advance(to: 2 + Double(hour) * 3600) }
+        steps += stepped.append(second.samples, at: 2 + day)
+        let same = steps == longGap
+        #expect(same, "advanced in steps: \(describe(steps))")
+    }
+
     @Test(arguments: [1.3, 1.5, 1.75])
     func aChunkThatStartsSoonEnoughContinuesTheAudio(time: Double) {
         var first = Signal()
