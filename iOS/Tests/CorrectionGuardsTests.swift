@@ -93,7 +93,8 @@ enum CorrectionGuardsTests {
         TestSupport.expectEqual(Autocorrector(lexicon: Core.lexicon([("the", 1)]), model: Core.FakeModel([:])).guards, .reference)
         let reference = AutocorrectGuards.reference
         TestSupport.expect(!reference.monotoneKeep && reference.crispReach == 0 && reference.crispMargin == 1
-                           && reference.rivalMargin == 1 && reference.oovRunMargin == 1, "\(reference)")
+                           && reference.rivalMargin == 1 && reference.unknownRivalMargin == 1
+                           && reference.rivalModelLead == .infinity && reference.oovRunMargin == 1, "\(reference)")
         // The same choices as a corrector built without guards, on the brute-force contract's random cases.
         var random = SplitMix64(seed: 41)
         let alphabet = Array("aeinst")
@@ -206,7 +207,8 @@ enum CorrectionGuardsTests {
     private static func testGuardsHoldWhileTypingAsAtTheCommit() {
         let entries: [(String, Int)] = [("bad", 100), ("bag", 100), ("tine", 50), ("time", 250)]
         let probs: [String: Double] = ["bad": 0.010, "bag": 0.012, "tine": 1e-9, "time": 0.05]
-        let all = AutocorrectGuards(monotoneKeep: true, crispReach: 0.25, crispMargin: 1e9, rivalMargin: 2, oovRunMargin: 1e6)
+        let all = AutocorrectGuards(monotoneKeep: true, crispReach: 0.25, crispMargin: 1e9, rivalMargin: 2, unknownRivalMargin: 1,
+                                    rivalModelLead: .infinity, oovRunMargin: 1e6)
         let guarded = corrector(entries, probs, guards: all)
         for (context, word, params) in [("a ", "baf", AutocorrectParams.standard), ("a ", "tine", knownTen), ("zorp ", "bsg", .standard)] {
             let points = Core.centreTaps(word)

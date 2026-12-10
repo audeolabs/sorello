@@ -88,6 +88,7 @@ struct SorelloIOSTests {
             ("AutocorrectSettings", AutocorrectSettingsTests.tests),
             ("AutocorrectEditor", AutocorrectEditorTests.tests),
             ("AutocorrectCore", AutocorrectCoreTests.tests),
+            ("AutocorrectRefinements", AutocorrectRefinementsTests.tests),
             ("TypingSuggestions", TypingSuggestionsTests.tests),
             ("NextWord", NextWordTests.tests),
             ("WordChoice", WordChoiceTests.tests),

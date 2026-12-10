@@ -15,20 +15,30 @@ struct AutocorrectGuards: Equatable, Sendable {
     /// slip: a letter typed for a neighbour's ("sonder" → "wonder", "tine" → "time") or a letter typed in that is not
     /// a repeat ("xcode" → "code"). A tap at the centre of its key is rarely a slip. 1 turns it off.
     var crispMargin: Double
-    /// The odds the best correction needs over the best form of another key, each worth `crispMargin` less where it
-    /// reads a crisp tap as a slip; less, and the word stays as typed with both offered. 1 turns it off.
+    /// The runner-up gate, the one check between corrections: the odds the best correction of a lexicon word needs over
+    /// the best other form that may be put in (`AutocorrectRefinements` decides which may), each worth `crispMargin` less
+    /// where it reads a crisp tap as a slip; less, and the word stays as typed with both offered. Forms of the best's key
+    /// or of the typed word's own key ("its", "it's") are no rivals. 1 turns it off.
     var rivalMargin: Double
+    /// The least runner-up margin for a word outside the lexicon or a tail word (`AutocorrectRefinements.tailFrequency`),
+    /// the larger of the two applying: no word typed as meant stands against the corrections, so they need to be further
+    /// apart. 1 adds nothing.
+    var unknownRivalMargin: Double
+    /// No runner-up keeps the word when the word model alone favours the best over it by these odds: the sentence has
+    /// decided between them ("Thanks for the halp" is "help", though the touch model favours "halo"). Infinite for none.
+    var rivalModelLead: Double
     /// The extra odds a correction of a word outside the lexicon needs when the sentence's previous word is outside it
     /// too (not a chat word): a run of foreign words, names or terms. 1 turns it off.
     var oovRunMargin: Double
 
     /// Off: the reference's choice.
-    static let reference = AutocorrectGuards(monotoneKeep: false, crispReach: 0, crispMargin: 1, rivalMargin: 1, oovRunMargin: 1)
+    static let reference = AutocorrectGuards(monotoneKeep: false, crispReach: 0, crispMargin: 1, rivalMargin: 1,
+                                             unknownRivalMargin: 1, rivalModelLead: .infinity, oovRunMargin: 1)
 
-    /// The keyboard's, chosen on the development half of the autocorrect benchmark (ARCHITECTURE.md, "Word autocorrect",
-    /// False-positive guards): the strongest runner-up margin that keeps the correction evaluation's 36 cases, and the
-    /// least crisp margin that keeps the benchmark's "try xcode" and "the sonder".
-    static let standard = AutocorrectGuards(monotoneKeep: true, crispReach: 0.25, crispMargin: 3, rivalMargin: 4, oovRunMargin: 3)
+    /// The keyboard's, chosen on the development half of the autocorrect benchmarks (ARCHITECTURE.md, "Word autocorrect",
+    /// False-positive guards).
+    static let standard = AutocorrectGuards(monotoneKeep: true, crispReach: 0.25, crispMargin: 3, rivalMargin: 4,
+                                            unknownRivalMargin: 6, rivalModelLead: 300, oovRunMargin: 3)
 }
 
 /// Why a commit leaves a word as typed that the corrector would change, offering the change instead

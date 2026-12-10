@@ -53,6 +53,10 @@ final class Autocorrector: WordCorrecting {
     let spelling: SpellingTables?
     /// The false-positive guards on the choice (`AutocorrectGuards`); `.reference` is the reference's choice.
     let guards: AutocorrectGuards
+    /// What is scored and may be put in (`AutocorrectRefinements`); `.none` is the reference's.
+    let refinements: AutocorrectRefinements
+    /// Whether any refinement is on: otherwise every path scores as the reference's.
+    private let refined: Bool
 
     private var layout: Layout?
     private var spellingConstants: SpellingConstants?
@@ -104,44 +108,43 @@ final class Autocorrector: WordCorrecting {
     private let spareChannel = Channel()
     /// The rivals of the last word analyzed (`predictions` or a cold `review`), for `retroactiveRivals` at its commit key.
     private var lastRivals: (key: WordCacheKey, rivals: [RetroactiveCandidate])?
+    /// The forms scored for the word being decided (`scoreForms`), refilled in place word to word, released by
+    /// `forgetContext`.
+    private var scored = Scored()
 
     init(lexicon: WordLexicon, model: WordModel, touch: TapDecoder.TouchModel = .standard, spelling: SpellingTables? = nil,
-         guards: AutocorrectGuards = .reference) {
+         guards: AutocorrectGuards = .reference, refinements: AutocorrectRefinements = .none) {
         self.lexicon = lexicon
         self.model = model
         self.touch = touch
         self.spelling = spelling
         self.guards = guards
+        self.refinements = refinements
+        refined = refinements != .none
     }
 
     // MARK: Correcting
 
     func correct(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
                  params: AutocorrectParams) -> String {
+        // The refinements decide in one place, the review's.
+        if refined { return review(context: context, word: word, points: points, keys: keys, params: params, limit: 0).correction }
         guard let typed = Typed(word), points.count == typed.bytes.count else { return word }
         let p = params
         let n = typed.codes.count
         guard n >= p.minLength else { return word }
         guard n > 0, let constants = Constants(p) else { return word }
-        let known = lexicon.contains(word)
-        let lowest: Double
-        if !known {
-            lowest = constants.thresholdOOV
-        } else if lexicon.forms(ofKey: typed.key).contains(where: { $0 != word }) {
-            lowest = min(constants.thresholdKnown, constants.thresholdApostrophe)
-        } else {
-            lowest = constants.thresholdKnown
-        }
+        let own = lexicon.formID(of: word)
+        let known = own != nil
+        let lowest = lowestThreshold(typed, word: word, own: own, constants: constants)
         guard lowest != .infinity else { return word }
-        guard let search = search(typed, points: points, keys: keys, params: p, constants: constants) else { return word }
+        guard let search = search(typed, points: points, keys: keys, params: p, known: known, constants: constants) else { return word }
         let words = Self.sentenceWords(context)
         let keep = keepScore(typed, word: word, known: known, search: search, words: words, params: p, constants: constants)
 
         // A model log probability is at most 0, so a channel below keep + the lowest threshold cannot win.
-        guard let scored = scoredForms(search, words: words, params: p, bar: p.lmWeight >= 0 ? keep + lowest : nil)
-        else { return word }
-        return choice(ids: scored.ids, scores: scored.scores, keep: keep, own: known ? lexicon.formID(of: word) : nil,
-                      typed: typed, known: known, constants: constants, search: search, words: words) ?? word
+        guard scoreForms(search, words: words, params: p, bar: p.lmWeight >= 0 ? keep + lowest : nil) else { return word }
+        return choice(keep: keep, own: own, typed: typed, known: known, constants: constants, search: search, words: words) ?? word
     }
 
     /// Combined commit-key review (`WordCorrecting.review`): reuses a matching `predictions` analysis from
@@ -183,34 +186,34 @@ final class Autocorrector: WordCorrecting {
             return WordReview(correction: word, suggestions: [], spellingMatches: spelled)
         }
         let candidates = candidateKeys(within: edits, of: typed.codes)
-        let search = buildSearch(typed, candidates: candidates, points: points, layout: layout, edits: edits, constants: constants)
+        let search = buildSearch(typed, candidates: candidates, points: points, layout: layout, edits: edits, known: known,
+                                 constants: constants)
         let words = Self.sentenceWords(context)
         // One numeric path whatever is cached: the context's read-out (as `predictions` reads it), so a commit right after
         // a keystroke and one without it score every form the same, bit for bit.
         readOut(words)
         let keep = keepScore(typed, word: word, own: own, search: search, words: words, params: p, constants: constants)
-        let scored = completion.formCount == lexicon.formCount
-            ? scoredFormsFromReadOut(search, params: p, bar: nil)
-            : scoredForms(search, words: words, params: p, bar: nil)
-        let lowest = !known ? constants.thresholdOOV
-            : lexicon.forms(ofKey: typed.key).contains(where: { $0 != word })
-            ? min(constants.thresholdKnown, constants.thresholdApostrophe) : constants.thresholdKnown
+        var hasScored = completion.formCount == lexicon.formCount
+            ? scoreFormsFromReadOut(search, params: p, bar: nil)
+            : scoreForms(search, words: words, params: p, bar: nil)
+        if refined { hasScored = addRefinedCandidates(typed, known: known, search: search, words: words, params: p, constants: constants) }
+        let lowest = lowestThreshold(typed, word: word, own: own, constants: constants)
         var correction = word
         var suggested: [String] = []
-        lastRivals = (key, scored.map { retroactiveRivals(ids: $0.ids, scores: $0.scores, keep: keep, own: own, typedKey: typed.key) }
-            ?? [])
-        if let scored {
+        lastRivals = (key, hasScored ? retroactiveRivals(keep: keep, own: own, typedKey: typed.key) : [])
+        if hasScored {
             if lowest != .infinity,
-               let chosen = choice(ids: scored.ids, scores: scored.scores, keep: keep, own: own,
-                                   typed: typed, known: known, constants: constants, search: search, words: words) {
+               let chosen = choice(keep: keep, own: own, typed: typed, known: known, constants: constants, search: search,
+                                   words: words) {
                 correction = chosen
             }
             if limit > 0 {
-                suggested = rankedSuggestions(ids: scored.ids, scores: scored.scores, keep: keep, own: own, limit: limit)
+                suggested = rankedSuggestions(keep: keep, own: own, limit: limit)
             }
         }
-        let split = bestSplit(typed, known: known, search: search, words: words, params: p, constants: constants,
-                              keep: keep, single: scored.map { Self.best($0.scores, except: $0.ids, own: own) } ?? -.infinity)
+        let split = bestSplit(typed, known: known, search: search, words: words, params: p, constants: constants, keep: keep,
+                              single: { hasScored ? self.splitRival(search: search, typed: typed, own: own, constants: constants)
+                                  : -.infinity })
         let spelled: [String]
         if known || limit <= 0 {
             spelled = []
@@ -220,59 +223,242 @@ final class Autocorrector: WordCorrecting {
         return WordReview(correction: correction, suggestions: suggested, spellingMatches: spelled, split: split)
     }
 
-    /// The best of the scored forms (ties: higher frequency, then the first form in code-point order, which is
-    /// form id order) when it beats keeping the word by its margin, and the guards (`AutocorrectGuards`) let it; nil to
-    /// keep the word.
-    private func choice(ids: [Int], scores: [Double], keep: Double, own: Int?, typed: Typed,
-                        known: Bool, constants: Constants, search: Search, words: [String]) -> String? {
+    /// What a commit key puts in for the scored forms (`scored`), or nil to keep the word (ARCHITECTURE.md, "Word
+    /// autocorrect": Correction, False-positive guards, Refinements). The best form that may be put in (the word's own, or
+    /// a target: `isTarget`; ties: higher frequency, then the first form in code-point order, which is form id order)
+    /// replaces the word when it beats keeping it by its margin (`marginOOV` for a word outside the lexicon; for a lexicon
+    /// word `marginApostrophe` for a form of its own key, `tailMargin` for a tail word and a target `tailLead` more
+    /// frequent, else `marginKnown`) and by its own floor (the refinements' extra candidates), and the guards let it: never
+    /// for a British spelling; for a form of another key, the run margin, the crisp margin and the runner-up gate.
+    private func choice(keep: Double, own: Int?, typed: Typed, known: Bool, constants: Constants, search: Search,
+                        words: [String]) -> String? {
+        let ids = scored.ids, scores = scored.scores
         var best = -1
         var bestFrequency = 0
         for index in ids.indices {
             let frequency = lexicon.frequency(ofFormAt: ids[index])
-            if best < 0 || Self.precedes(scores[index], frequency, ids[index], scores[best], bestFrequency, ids[best]) {
-                best = index
-                bestFrequency = frequency
-            }
+            guard best < 0 || Self.precedes(scores[index], frequency, ids[index], scores[best], bestFrequency, ids[best]),
+                  ids[index] == own || isTarget(ids[index]) else { continue }
+            best = index
+            bestFrequency = frequency
         }
         guard best >= 0 else { return nil }
         guard ids[best] != own, scores[best].isFinite else { return nil }
+        if !known, refinements.keepsBritishSpellings, isBritishSpelling(typed.key) { return nil }
         let bestForm = lexicon.form(at: ids[best])
         let bestKey = Self.key(of: bestForm)
+        let twin = bestKey == typed.key
+        let tail = own.map { !twin && isTail($0, letters: typed.codes.count)
+            && bestFrequency >= lexicon.frequency(ofFormAt: $0) + refinements.tailLead } ?? false
         var threshold: Double
         if !known {
             threshold = constants.thresholdOOV
-        } else if bestKey == typed.key {
+        } else if twin {
             threshold = constants.thresholdApostrophe
+        } else if tail {
+            threshold = min(constants.thresholdKnown, Constants.log0(refinements.tailMargin))
         } else {
             threshold = constants.thresholdKnown
         }
+        threshold = max(threshold, scored.floors[best])
         guard scores[best] - keep >= threshold else { return nil }
         // The guards: each only raises the bar, and only for a form of another key than the word's.
-        guard bestKey != typed.key else { return bestForm }
+        guard !twin else { return bestForm }
         if guards.oovRunMargin > 1, !known, let previous = words.last, !lexicon.contains(previous),
            !WordAutocorrect.chatWords.contains(previous) {
             threshold += log(guards.oovRunMargin)
         }
         // With crisp taps, a form that reads one as a slip is worth log(crispMargin) less, against keeping the word and
         // against the runner-up alike.
-        let crisp = guards.crispMargin > 1 && search.crisp ? layout : nil
-        func penalty(_ key: String) -> Double {
+        let crisp = guards.crispMargin > 1 && search.crisp ? search.layout : nil
+        func penalty(_ id: Int) -> Double {
             guard let crisp else { return 0 }
-            let codes = key.utf8.map { Int($0) - Int(UInt8(ascii: "a")) }
+            let codes = Self.key(of: lexicon.form(at: id)).utf8.map { Int($0) - Int(UInt8(ascii: "a")) }
             return Self.readsASlip(typed.codes, as: codes, slip: crisp.slip) ? log(guards.crispMargin) : 0
         }
-        let guarded = scores[best] - penalty(bestKey)
+        let guarded = scores[best] - penalty(ids[best])
         guard guarded - keep >= threshold else { return nil }
-        if guards.rivalMargin > 1 {
+        // The runner-up gate: the best other form that may be put in, of neither the best's key nor the word's own.
+        let margin = !known || tail ? max(guards.rivalMargin, guards.unknownRivalMargin) : guards.rivalMargin
+        if margin > 1 {
+            let bestNode = scored.nodes[best], typedNode = lexicon.node(ofKey: typed.key)
             var rival = -Double.infinity
-            for index in ids.indices where ids[index] != own && scores[index] > rival {
-                let key = Self.key(of: lexicon.form(at: ids[index]))
-                guard key != bestKey else { continue }
-                rival = max(rival, scores[index] - penalty(key))
+            var rivalModel = 0.0
+            // A key's forms come together: its crisp penalty is read once.
+            var penaltyNode = -1, nodePenalty = 0.0
+            for index in ids.indices where scores[index] > rival {
+                let node = scored.nodes[index]
+                guard node != bestNode, node != typedNode, isTarget(ids[index]) else { continue }
+                if node != penaltyNode {
+                    penaltyNode = node
+                    nodePenalty = penalty(ids[index])
+                }
+                if scores[index] - nodePenalty > rival {
+                    rival = scores[index] - nodePenalty
+                    rivalModel = scores[index] - scored.channels[index]
+                }
             }
-            guard guarded - rival >= log(guards.rivalMargin) else { return nil }
+            // A close rival keeps the word, unless the word model alone favours the best by `rivalModelLead`.
+            if guarded - rival < log(margin) {
+                let lead = (scores[best] - scored.channels[best]) - rivalModel
+                guard lead >= log(guards.rivalModelLead) else { return nil }
+            }
         }
         return bestForm
+    }
+
+    // MARK: Refinements
+
+    /// The least log odds against keeping the word at which any form could replace it: `marginOOV` for a word outside the
+    /// lexicon, else `marginKnown` (or `marginApostrophe` when another form has its key), and for a tail word (`isTail`)
+    /// `tailMargin` when lower.
+    private func lowestThreshold(_ typed: Typed, word: String, own: Int?, constants: Constants) -> Double {
+        guard let own else { return constants.thresholdOOV }
+        let reference = lexicon.forms(ofKey: typed.key).contains(where: { $0 != word })
+            ? min(constants.thresholdKnown, constants.thresholdApostrophe) : constants.thresholdKnown
+        guard refined, isTail(own, letters: typed.codes.count) else { return reference }
+        return min(reference, Constants.log0(refinements.tailMargin))
+    }
+
+    /// A lexicon word in the tail tier when typed: its frequency below `tailFrequency` (`shortTailFrequency` up to three
+    /// letters).
+    private func isTail(_ id: Int, letters: Int) -> Bool {
+        lexicon.frequency(ofFormAt: id) < (letters <= 3 ? refinements.shortTailFrequency : refinements.tailFrequency)
+    }
+
+    /// Whether a commit key may put in form `id`: its frequency at least `targetFloor` (`shortTargetFloor` for a key of at
+    /// most two letters). Every form without refinements.
+    private func isTarget(_ id: Int) -> Bool {
+        let frequency = lexicon.frequency(ofFormAt: id)
+        if frequency >= max(refinements.targetFloor, refinements.shortTargetFloor) { return true }
+        guard frequency >= refinements.targetFloor else { return false }
+        return Self.key(of: lexicon.form(at: id)).utf8.count > 2
+    }
+
+    /// Adds the refinements' extra candidates of a word outside the lexicon to `scored`, and whether it then has any: two
+    /// neighbour slips of a short word (`shortSlipLength`), scored by the motor channel with two edits and needing
+    /// `shortSlipMargin` against keeping the word; grapheme rewrites (`graphemeLength`), scored keeping's channel plus log
+    /// `graphemeCost`, an extra candidate beyond the edit limit and a candidate's channel raised to it within. Keys already
+    /// candidates are not added again. Each plus `lmWeight` × the form's model log probability.
+    private func addRefinedCandidates(_ typed: Typed, known: Bool, search: Search, words: [String], params p: AutocorrectParams,
+                                      constants: Constants) -> Bool {
+        let n = typed.codes.count
+        guard !known, typed.bytes.count == n, constants.match.isFinite else { return !scored.isEmpty }
+        func isCandidate(_ node: Int) -> Bool { search.candidates.matches.contains { $0.node == node } }
+        // The keys found beyond the candidates, and those of them added with their channel and floor.
+        var taken: [Int] = []
+        var extras: [(node: Int, channel: Double, floor: Double)] = []
+        if refinements.shortSlipLength > 0, n == refinements.shortSlipLength, limit(n, p) < 2 {
+            var found: [(node: Int, codes: [Int])] = []
+            var codes = typed.codes
+            for i in 0 ..< n {
+                for j in i + 1 ..< n {
+                    for a in search.layout.slip[typed.codes[i]] {
+                        for b in search.layout.slip[typed.codes[j]] {
+                            codes[i] = a.letter
+                            codes[j] = b.letter
+                            let key = String(decoding: codes.map { UInt8(ascii: "a") + UInt8($0) }, as: UTF8.self)
+                            if let node = formNode(key), !isCandidate(node), !taken.contains(node) {
+                                taken.append(node)
+                                found.append((node, codes))
+                            }
+                        }
+                    }
+                    codes[j] = typed.codes[j]
+                }
+                codes[i] = typed.codes[i]
+            }
+            if !found.isEmpty {
+                let inserted = search.inserted.isEmpty
+                    ? insertions(table: search.table, rows: n, layout: search.layout, constants: constants) : search.inserted
+                spareChannel.prepare(typed: typed.codes, edits: 3, longest: n, table: search.table, inserted: inserted, spelled: nil,
+                                     constants: constants)
+                let floor = Constants.log0(refinements.shortSlipMargin)
+                for item in found {
+                    let score = item.codes.withUnsafeBufferPointer { spareChannel.score($0) }
+                    if score.isFinite { extras.append((item.node, score, floor)) }
+                }
+            }
+        }
+        // Grapheme rewrites, part of the built-in spelling model (none for a bundle with its own tables).
+        var raised: [(node: Int, channel: Double)] = []
+        if spelling == nil, refinements.graphemeLength > 0, n >= refinements.graphemeLength, refinements.graphemeCost > 0,
+           refinements.graphemeCost.isFinite {
+            let rewritten = keepChannel(typed, search: search, constants: constants) + log(refinements.graphemeCost)
+            if rewritten.isFinite {
+                var found = 0
+                for variant in GraphemeRewrites.variants(of: typed.key) where found < refinements.graphemeVariants {
+                    guard let node = formNode(variant) else { continue }
+                    found += 1
+                    if isCandidate(node) {
+                        raised.append((node, rewritten))
+                    } else if !taken.contains(node) {
+                        taken.append(node)
+                        extras.append((node, rewritten, -.infinity))
+                    }
+                }
+            }
+        }
+        for item in raised {
+            for index in scored.ids.indices where scored.nodes[index] == item.node && item.channel > scored.channels[index] {
+                scored.scores[index] += item.channel - scored.channels[index]
+                scored.channels[index] = item.channel
+            }
+        }
+        guard !extras.isEmpty else { return !scored.isEmpty }
+        var ids: [Int] = []
+        var items: [Int] = []
+        let archaic = archaicIDs
+        for (index, extra) in extras.enumerated() {
+            lexicon.forEachFormID(ofNode: extra.node) { id in
+                guard !archaic.contains(id) else { return }
+                ids.append(id)
+                items.append(index)
+            }
+        }
+        if !ids.isEmpty {
+            let logProbs = completionContext == words && completion.formCount == lexicon.formCount
+                ? ids.map { completion[$0] } : model.logProbs(context: words, words: ids.map(lexicon.form(at:)))
+            if logProbs.count == ids.count {
+                for index in ids.indices {
+                    let extra = extras[items[index]]
+                    scored.append(ids[index], extra.channel + p.lmWeight * logProbs[index], node: extra.node, channel: extra.channel,
+                                  floor: extra.floor)
+                }
+            }
+        }
+        return !scored.isEmpty
+    }
+
+    /// Whether a word outside the lexicon is spelt the British way (`BritishSpellings`): one rule turns its key into the key
+    /// of a common lexicon word.
+    private func isBritishSpelling(_ key: String) -> Bool {
+        BritishSpellings.americanKeys(of: key).contains { american in
+            guard let node = formNode(american) else { return false }
+            var common = false
+            lexicon.forEachFormID(ofNode: node) { if lexicon.frequency(ofFormAt: $0) >= BritishSpellings.commonFrequency { common = true } }
+            return common
+        }
+    }
+
+    /// The lexicon node of `key` when it is a lexicon key (has forms), not only the start of longer keys.
+    private func formNode(_ key: String) -> Int? {
+        guard let node = lexicon.node(ofKey: key) else { return nil }
+        var hasForm = false
+        lexicon.forEachFormID(ofNode: node) { _ in hasForm = true }
+        return hasForm ? node : nil
+    }
+
+    /// Whether the built-in spelling channel scores a word: the bundle has no tables of its own (with them, `wSpelling`
+    /// decides alone, 0 for the motor channel), the word is outside the lexicon, at least `spellingLength` letters and not
+    /// stretched (three letters alike in a row, "sooo", "yesss": spelt so on purpose), with built-in tables and a positive
+    /// finite weight.
+    private func usesBuiltInSpelling(_ typed: Typed, known: Bool) -> Bool {
+        guard spelling == nil, !known, refinements.spelling != nil, refinements.spellingWeight > 0, refinements.spellingWeight.isFinite,
+              typed.codes.count >= refinements.spellingLength else { return false }
+        let codes = typed.codes
+        for i in codes.indices.dropFirst(2) where codes[i] == codes[i - 1] && codes[i] == codes[i - 2] { return false }
+        return true
     }
 
     /// Whether `candidate` (letter codes) reads `typed` with a slip (`AutocorrectGuards.crispMargin`): the same length,
@@ -296,9 +482,11 @@ final class Autocorrector: WordCorrecting {
         return false
     }
 
-    /// Top `limit` forms other than `own` whose score beats `keep + suggestionFloor`, ranked as `alternatives`.
-    private func rankedSuggestions(ids: [Int], scores: [Double], keep: Double, own: Int?, limit: Int) -> [String] {
+    /// Top `limit` scored forms (`scored`) other than `own` whose score beats `keep + suggestionFloor`, ranked as
+    /// `alternatives`.
+    private func rankedSuggestions(keep: Double, own: Int?, limit: Int) -> [String] {
         guard limit > 0 else { return [] }
+        let ids = scored.ids, scores = scored.scores
         var passing: [(id: Int, score: Double, frequency: Int)] = []
         for index in ids.indices {
             let id = ids[index]
@@ -351,24 +539,26 @@ final class Autocorrector: WordCorrecting {
            let layout = layout(for: keys) {
             let candidates = candidateKeys(within: self.limit(n, p), of: typed.codes)
             let search = buildSearch(typed, candidates: candidates, points: points, layout: layout, edits: self.limit(n, p),
-                                     constants: constants)
-            let scored = candidates.isEmpty ? nil : hasReadOut ? scoredFormsFromReadOut(search, params: p, bar: nil)
-                : scoredForms(search, words: words, params: p, bar: nil)
+                                     known: known, constants: constants)
+            var hasScored = !candidates.isEmpty && (hasReadOut ? scoreFormsFromReadOut(search, params: p, bar: nil)
+                : scoreForms(search, words: words, params: p, bar: nil))
+            if !hasScored { scored.clear() }
+            if refined {
+                hasScored = addRefinedCandidates(typed, known: known, search: search, words: words, params: p, constants: constants)
+            }
             let keepCh = keepChannel(typed, search: search, constants: constants)
             var keep = keepCh + keepTerm
             if !known { keep += p.logOOV }
-            if let scored {
+            if hasScored {
                 // A typed word the model gives no probability: every match is infinitely better, and they rank by their
                 // scores against keeping's channel alone (as the completions rank against keeping's model part of 0).
                 let reference = keep.isFinite ? keep : keepCh
                 let floor = keep.isFinite ? Self.suggestionFloor : -.infinity
                 // As `correct`: where every margin that could apply is infinite, it keeps the word without looking.
-                let lowest = !known ? constants.thresholdOOV
-                    : lexicon.forms(ofKey: typed.key).contains(where: { $0 != word })
-                    ? min(constants.thresholdKnown, constants.thresholdApostrophe) : constants.thresholdKnown
+                let lowest = lowestThreshold(typed, word: word, own: own, constants: constants)
                 if lowest != .infinity {
-                    correction = choice(ids: scored.ids, scores: scored.scores, keep: keep, own: own,
-                                        typed: typed, known: known, constants: constants, search: search, words: words)
+                    correction = choice(keep: keep, own: own, typed: typed, known: known, constants: constants, search: search,
+                                        words: words)
                 }
                 for index in scored.ids.indices where scored.ids[index] != own && scored.scores[index].isFinite {
                     let logOdds = scored.scores[index] - reference
@@ -376,14 +566,13 @@ final class Autocorrector: WordCorrecting {
                 }
             }
             if keep.isFinite {
-                split = bestSplit(typed, known: known, search: search, words: words, params: p, constants: constants,
-                                  keep: keep, single: scored.map { Self.best($0.scores, except: $0.ids, own: own) } ?? -.infinity)
-                let suggestions = scored.map { rankedSuggestions(ids: $0.ids, scores: $0.scores, keep: keep, own: own, limit: limit) }
-                    ?? []
+                split = bestSplit(typed, known: known, search: search, words: words, params: p, constants: constants, keep: keep,
+                                  single: { hasScored ? self.splitRival(search: search, typed: typed, own: own, constants: constants)
+                                      : -.infinity })
+                let suggestions = hasScored ? rankedSuggestions(keep: keep, own: own, limit: limit) : []
                 let spellingCandidates = known ? [] : search.candidates.matches.map { ($0.node, $0.distance) }
                 let key = WordCacheKey(context: context, word: word, points: points, keys: keys, params: p)
-                lastRivals = (key, scored.map { retroactiveRivals(ids: $0.ids, scores: $0.scores, keep: keep, own: own,
-                                                                  typedKey: typed.key) } ?? [])
+                lastRivals = (key, hasScored ? retroactiveRivals(keep: keep, own: own, typedKey: typed.key) : [])
                 lastWordAnalysis = CachedWordAnalysis(
                     key: WordCacheKey(context: context, word: word, points: points, keys: keys, params: p),
                     words: words, known: known, correction: correction ?? word,
@@ -555,17 +744,23 @@ final class Autocorrector: WordCorrecting {
     /// The score is the channel plus `lmWeight` × each word's log probability after the sentence's words and the words before
     /// it. Ties go to the first split found (the earlier position, an omitted space first). The first words' probabilities
     /// come from the context's read-out when it has one, and a reading too unlikely to reach its bar is never followed by a
-    /// model call for the words after it.
+    /// model call for the words after it. `single` is read only when there is a split to weigh.
     private func bestSplit(_ typed: Typed, known: Bool, search: Search, words: [String], params p: AutocorrectParams,
-                           constants: Constants, keep: Double, single: Double) -> String? {
+                           constants: Constants, keep: Double, single: () -> Double) -> String? {
         let n = typed.codes.count
         let short = n == 3 && typed.bytes.count == 3
         guard n >= Self.splitLength || short, !known, p.lmWeight > 0, keep.isFinite, constants.match.isFinite else { return nil }
         // The margin a single-word correction of a word outside the lexicon needs: a split is one more candidate for it.
-        // Beat keeping by the margin and the single-word candidate outright.
-        let over = single + log(Self.splitOverCorrection)
-        let bar = max(keep + max(constants.thresholdOOV, short ? log(Self.shortSplitRatio) : -.infinity), over)
-        guard bar.isFinite else { return nil }
+        // Beat keeping by the margin (`bar`) and the single-word candidate outright (`over`). Read once, when first needed.
+        var weighed: (bar: Double, over: Double, single: Double)?
+        func limits() -> (bar: Double, over: Double, single: Double) {
+            if let weighed { return weighed }
+            let best = single()
+            let over = best + log(Self.splitOverCorrection)
+            let value = (max(keep + max(constants.thresholdOOV, short ? log(Self.shortSplitRatio) : -.infinity), over), over, best)
+            weighed = value
+            return value
+        }
         var matched = 0.0
         var rows = [Double](repeating: 0, count: n)
         for i in 0 ..< n {
@@ -632,65 +827,70 @@ final class Autocorrector: WordCorrecting {
         // The best split keeping every letter typed, and the best with a letter taken for the space bar: that one only when
         // it beats the first by `slipOverLetters` ("socall" stays "so call", not "so all"), as long as the first comes within
         // that of the bar.
-        let lettersFloor = bar - log(Self.slipOverLetters)
-        var letters: (ids: [Int], score: Double)?
-        var slipped: (ids: [Int], score: Double)?
-        for split in splits {
-            if split.slipped {
-                if let found = bestReading(split.parts, channel: split.channel, words: words, floor: bar,
-                                           above: max(over, slipped?.score ?? -.infinity), params: p) {
-                    slipped = found
+        var best: (ids: [Int], score: Double)?
+        if !splits.isEmpty {
+            let (bar, over, _) = limits()
+            guard bar.isFinite else { return nil }
+            let lettersFloor = bar - log(Self.slipOverLetters)
+            var letters: (ids: [Int], score: Double)?
+            var slipped: (ids: [Int], score: Double)?
+            for split in splits {
+                if split.slipped {
+                    if let found = bestReading(split.parts, channel: split.channel, words: words, floor: bar,
+                                               above: max(over, slipped?.score ?? -.infinity), params: p) {
+                        slipped = found
+                    }
+                } else if let found = bestReading(split.parts, channel: split.channel, words: words, floor: lettersFloor,
+                                                  above: letters?.score ?? -.infinity, params: p) {
+                    letters = found
                 }
-            } else if let found = bestReading(split.parts, channel: split.channel, words: words, floor: lettersFloor,
-                                              above: letters?.score ?? -.infinity, params: p) {
-                letters = found
             }
+            best = letters.flatMap { $0.score >= bar && $0.score > over ? $0 : nil }
+            if let slipped, slipped.score >= (letters?.score ?? -.infinity) + log(Self.slipOverLetters) { best = slipped }
         }
-        var best = letters.flatMap { $0.score >= bar && $0.score > over ? $0 : nil }
-        if let slipped, slipped.score >= (letters?.score ?? -.infinity) + log(Self.slipOverLetters) { best = slipped }
         // Three words, both spaces left out.
         if n >= Self.threeWordLength, constants.omit.isFinite {
-            let floor = max(bar, max(keep, single) + log(Self.threeWordRatio))
-            if floor.isFinite {
-                let channel = matched + constants.omit + log(Self.secondOmit)
-                var three: (ids: [Int], score: Double)?
-                for i in 1 ..< n - 1 {
-                    let left = common(part(0, i))
-                    guard !left.isEmpty else { continue }
-                    for j in i + 1 ..< n {
-                        let middle = common(part(i, j))
-                        guard !middle.isEmpty else { continue }
-                        let right = common(part(j, n))
-                        guard !right.isEmpty else { continue }
-                        if let found = bestReading([left, middle, right], channel: channel, words: words, floor: floor,
-                                                   above: max(over, best?.score ?? -.infinity, three?.score ?? -.infinity), params: p) {
-                            three = found
-                        }
+            let channel = matched + constants.omit + log(Self.secondOmit)
+            var three: (ids: [Int], score: Double)?
+            for i in 1 ..< n - 1 {
+                let left = common(part(0, i))
+                guard !left.isEmpty else { continue }
+                for j in i + 1 ..< n {
+                    let middle = common(part(i, j))
+                    guard !middle.isEmpty else { continue }
+                    let right = common(part(j, n))
+                    guard !right.isEmpty else { continue }
+                    let (bar, over, single) = limits()
+                    guard bar.isFinite else { return nil }
+                    let floor = max(bar, max(keep, single) + log(Self.threeWordRatio))
+                    if let found = bestReading([left, middle, right], channel: channel, words: words, floor: floor,
+                                               above: max(over, best?.score ?? -.infinity, three?.score ?? -.infinity), params: p) {
+                        three = found
                     }
                 }
-                if let three { best = three }
             }
+            if let three { best = three }
         }
         // Two words with a typo in one of them.
         if best == nil, n >= Self.typoSplitLength, constants.omit.isFinite, typed.bytes.count == n {
-            let floor = max(bar, max(keep, single) + log(Self.typoSplitRatio))
-            if floor.isFinite {
-                for i in 1 ..< n {
-                    let left = common(part(0, i)), right = common(part(i, n))
-                    var options: [(parts: [[Choice]], channel: Double)] = []
-                    if !left.isEmpty, n - i >= Self.typoPartLength {
-                        let fuzzy = typoChoices(typed.codes, i ..< n, search: search, constants: constants)
-                        if !fuzzy.isEmpty { options.append(([left, fuzzy], rows[..<i].reduce(0, +) + constants.omit)) }
-                    }
-                    if !right.isEmpty, i >= Self.typoPartLength {
-                        let fuzzy = typoChoices(typed.codes, 0 ..< i, search: search, constants: constants)
-                        if !fuzzy.isEmpty { options.append(([fuzzy, right], rows[i...].reduce(0, +) + constants.omit)) }
-                    }
-                    for option in options {
-                        if let found = bestReading(option.parts, channel: option.channel, words: words, floor: floor,
-                                                   above: max(over, best?.score ?? -.infinity), params: p) {
-                            best = found
-                        }
+            for i in 1 ..< n {
+                let left = common(part(0, i)), right = common(part(i, n))
+                var options: [(parts: [[Choice]], channel: Double)] = []
+                if !left.isEmpty, n - i >= Self.typoPartLength {
+                    let fuzzy = typoChoices(typed.codes, i ..< n, search: search, constants: constants)
+                    if !fuzzy.isEmpty { options.append(([left, fuzzy], rows[..<i].reduce(0, +) + constants.omit)) }
+                }
+                if !right.isEmpty, i >= Self.typoPartLength {
+                    let fuzzy = typoChoices(typed.codes, 0 ..< i, search: search, constants: constants)
+                    if !fuzzy.isEmpty { options.append(([fuzzy, right], rows[i...].reduce(0, +) + constants.omit)) }
+                }
+                for option in options {
+                    let (bar, over, single) = limits()
+                    guard bar.isFinite else { return nil }
+                    let floor = max(bar, max(keep, single) + log(Self.typoSplitRatio))
+                    if let found = bestReading(option.parts, channel: option.channel, words: words, floor: floor,
+                                               above: max(over, best?.score ?? -.infinity), params: p) {
+                        best = found
                     }
                 }
             }
@@ -758,10 +958,38 @@ final class Autocorrector: WordCorrecting {
         return best
     }
 
-    /// The highest of `scores` but the word's own form's; −∞ for none.
-    private static func best(_ scores: [Double], except ids: [Int], own: Int?) -> Double {
+    /// The best single-word score a split must beat (`bestSplit`): the scored forms' (`scored`) best but the word's own;
+    /// when the built-in spelling channel scored them, by the motor channel alone (a run-together "thani" is not a misspelt
+    /// "than"; the refinements' extra candidates as scored). −∞ for none.
+    private func splitRival(search: Search, typed: Typed, own: Int?, constants: Constants) -> Double {
+        let ids = scored.ids, scores = scored.scores
+        guard refined, search.builtIn, !search.candidates.isEmpty else {
+            var top = -Double.infinity
+            for index in scores.indices where ids[index] != own && scores[index] > top { top = scores[index] }
+            return top
+        }
+        // The candidates' motor channel, in the spare channel (`typoChoices` prepares its own after this).
+        spareChannel.prepare(typed: typed.codes, edits: search.edits, longest: search.candidates.longest, table: search.table,
+                             inserted: search.inserted, spelled: nil, constants: constants)
+        var motor: [Int: Double] = [:]
+        motor.reserveCapacity(search.candidates.matches.count)
+        search.candidates.codes.withUnsafeBufferPointer { codes in
+            for match in search.candidates.matches {
+                motor[match.node] = spareChannel.score(UnsafeBufferPointer(rebasing: codes[match.start ..< match.start + match.count]))
+            }
+        }
         var top = -Double.infinity
-        for index in scores.indices where ids[index] != own && scores[index] > top { top = scores[index] }
+        for index in ids.indices where ids[index] != own {
+            let value: Double
+            if let channel = motor[scored.nodes[index]] {
+                value = channel + (scores[index] - scored.channels[index])
+            } else if scored.floors[index].isFinite {
+                value = scores[index]
+            } else {
+                continue
+            }
+            if value > top { top = value }
+        }
         return top
     }
 
@@ -976,11 +1204,12 @@ final class Autocorrector: WordCorrecting {
     static let retroactiveRatio = 15.0
     static let retroactiveTwinRatio = 6.0
 
-    /// A lexicon word's rivals among the scored forms (channel plus weighted model, against `keep`): its apostrophe twin,
-    /// the likelier if several, then the best others at least `retroactiveFloor`, at most `retroactiveLimit`. None for a
-    /// word outside the lexicon or a keep without a score.
-    private func retroactiveRivals(ids: [Int], scores: [Double], keep: Double, own: Int?, typedKey: String) -> [RetroactiveCandidate] {
+    /// A lexicon word's rivals among the scored forms (`scored`: channel plus weighted model, against `keep`): its
+    /// apostrophe twin, the likelier if several, then the best others at least `retroactiveFloor`, at most
+    /// `retroactiveLimit`. None for a word outside the lexicon or a keep without a score.
+    private func retroactiveRivals(keep: Double, own: Int?, typedKey: String) -> [RetroactiveCandidate] {
         guard own != nil, keep.isFinite else { return [] }
+        let ids = scored.ids, scores = scored.scores
         let twins = Set(lexicon.node(ofKey: typedKey).map(lexicon.formIDs(ofNode:)) ?? [])
         var twin: (id: Int, score: Double, frequency: Int)?
         var others: [(id: Int, score: Double, frequency: Int)] = []
@@ -1267,13 +1496,13 @@ final class Autocorrector: WordCorrecting {
         guard let typed = Typed(word), points.count == typed.bytes.count else { return [] }
         let n = typed.codes.count
         let words = Self.sentenceWords(context)
-        guard n >= params.minLength, n > 0, let constants = Constants(params),
-              let search = search(typed, points: points, keys: keys, params: params, constants: constants)
-        else { return [] }
         let own = lexicon.formID(of: word)
+        guard n >= params.minLength, n > 0, let constants = Constants(params),
+              let search = search(typed, points: points, keys: keys, params: params, known: own != nil, constants: constants)
+        else { return [] }
         let keep = keepScore(typed, word: word, own: own, search: search, words: words, params: params, constants: constants)
-        guard let scored = scoredForms(search, words: words, params: params, bar: nil) else { return [] }
-        let (ids, scores) = scored
+        guard scoreForms(search, words: words, params: params, bar: nil) else { return [] }
+        let ids = scored.ids, scores = scored.scores
         let frequencies = ids.map(lexicon.frequency(ofFormAt:))
         let ranked = ids.indices.filter { ids[$0] != own && scores[$0].isFinite && scores[$0] - keep >= floor }.sorted {
             Self.precedes(scores[$0], frequencies[$0], ids[$0], scores[$1], frequencies[$1], ids[$1])
@@ -1330,6 +1559,7 @@ final class Autocorrector: WordCorrecting {
         spareMatches = KeyMatches()
         spareChannel.release()
         lastRivals = nil
+        scored = Scored()
     }
 
     /// The lexicon keys a typed key's corrections are drawn from, sorted (`Corrector.candidates`); empty for
@@ -1416,16 +1646,22 @@ final class Autocorrector: WordCorrecting {
         /// without a tap aside, at least one with one).
         let crisp: Bool
         let layout: Layout
+        /// The motor insertion terms (empty without a candidate), the channel's edit limit, and whether the channel is the
+        /// refinements' built-in spelling channel.
+        var inserted: [Double] = []
+        var edits = 0
+        var builtIn = false
     }
 
     private func search(_ typed: Typed, points: [(x: Double, y: Double)?], keys: [PlacedKey], params p: AutocorrectParams,
-                        constants: Constants) -> Search? {
+                        known: Bool, constants: Constants) -> Search? {
         let n = typed.codes.count
         let limit = limit(n, p)
         guard limit >= 0 else { return nil }
         let candidates = candidateKeys(within: limit, of: typed.codes)
         guard !candidates.isEmpty, let layout = layout(for: keys) else { return nil }
-        return buildSearch(typed, candidates: candidates, points: points, layout: layout, edits: limit, constants: constants)
+        return buildSearch(typed, candidates: candidates, points: points, layout: layout, edits: limit, known: known,
+                           constants: constants)
     }
 
     /// The lexicon's keys within `limit` of `codes`, into the corrector's reused buffers (`keyMatches`).
@@ -1435,7 +1671,7 @@ final class Autocorrector: WordCorrecting {
     }
 
     private func buildSearch(_ typed: Typed, candidates: KeyMatches,
-                             points: [(x: Double, y: Double)?], layout: Layout, edits limit: Int,
+                             points: [(x: Double, y: Double)?], layout: Layout, edits limit: Int, known: Bool,
                              constants: Constants) -> Search {
         let n = typed.codes.count
         let (table, space) = touchTable(typed: typed, points: points, layout: layout)
@@ -1449,10 +1685,15 @@ final class Autocorrector: WordCorrecting {
         if let spelling, let logWeight = constants.logSpelling {
             spelled = spellingTerms(typed: typed.codes, table: table, inserted: inserted, tables: spelling, logWeight: logWeight,
                                     constants: constants)
+        } else if let builtIn = refinements.spelling, usesBuiltInSpelling(typed, known: known) {
+            // The built-in channel, for a word outside the lexicon only, when the bundle has no tables of its own.
+            spelled = spellingTerms(typed: typed.codes, table: table, inserted: inserted, tables: builtIn,
+                                    logWeight: log(refinements.spellingWeight), constants: constants)
         }
         channel.prepare(typed: typed.codes, edits: limit + 1, longest: candidates.longest, table: table, inserted: inserted,
                         spelled: spelled, constants: constants)
-        return Search(candidates: candidates, table: table, space: space, channel: channel, crisp: crisp, layout: layout)
+        return Search(candidates: candidates, table: table, space: space, channel: channel, crisp: crisp, layout: layout,
+                      inserted: inserted, edits: limit + 1, builtIn: spelled != nil && spelling == nil)
     }
 
     /// Whether every letter's tap is within `guards.crispReach` letter pitches of its key's centre (`Search.crisp`).
@@ -1472,46 +1713,71 @@ final class Autocorrector: WordCorrecting {
         return tapped > 0
     }
 
-    /// Every form of the candidates with a finite channel (that reaches `bar`, when given), with its id, scored
-    /// channel + `lmWeight` × its model log probability given `words`; nil when there is none or the model fails.
-    private func scoredForms(_ search: Search, words: [String], params p: AutocorrectParams,
-                             bar: Double?) -> (ids: [Int], scores: [Double])? {
-        guard let channel = search.channel else { return nil }
-        var ids: [Int] = []
+    /// Scored forms: each form's id, score and key's node, the channel part of its score, and the least log odds
+    /// against keeping the word it needs to replace it besides the margin (−∞ but for the refinements' extra candidates).
+    /// The corrector keeps one (`scored`), refilled word to word in storage that only grows.
+    private struct Scored {
+        private(set) var ids: [Int] = []
         var scores: [Double] = []
-        let archaic = archaicIDs
-        forEachChannelScore(search, channel: channel, bar: bar) { node, score in
-            lexicon.forEachFormID(ofNode: node) { id in
-                guard !archaic.contains(id) else { return }
-                ids.append(id)
-                scores.append(score)
-            }
+        private(set) var nodes: [Int] = []
+        var channels: [Double] = []
+        private(set) var floors: [Double] = []
+
+        var isEmpty: Bool { ids.isEmpty }
+
+        mutating func clear() {
+            ids.removeAll(keepingCapacity: true)
+            scores.removeAll(keepingCapacity: true)
+            nodes.removeAll(keepingCapacity: true)
+            channels.removeAll(keepingCapacity: true)
+            floors.removeAll(keepingCapacity: true)
         }
-        guard !ids.isEmpty else { return nil }
-        let forms = ids.map(lexicon.form(at:))
-        let logProbs = model.logProbs(context: words, words: forms)
-        guard logProbs.count == forms.count else { return nil }
-        for index in ids.indices { scores[index] += p.lmWeight * logProbs[index] }
-        return (ids, scores)
+
+        mutating func append(_ id: Int, _ score: Double, node: Int, channel: Double, floor: Double = -.infinity) {
+            ids.append(id)
+            scores.append(score)
+            nodes.append(node)
+            channels.append(channel)
+            floors.append(floor)
+        }
     }
 
-    /// Same as `scoredForms`, reading each candidate form's model log probability directly from
-    /// `completion[id]` without allocating `String`s or binary-searching `formID(of:)`.
-    private func scoredFormsFromReadOut(_ search: Search, params p: AutocorrectParams,
-                                        bar: Double?) -> (ids: [Int], scores: [Double])? {
-        guard completion.formCount == lexicon.formCount else { return nil }
-        guard let channel = search.channel else { return nil }
-        var ids: [Int] = []
-        var scores: [Double] = []
+    /// Scores into `scored` every form of the candidates with a finite channel (that reaches `bar`, when given):
+    /// channel + `lmWeight` × its model log probability given `words`. False, `scored` empty, when there is none or the
+    /// model fails.
+    private func scoreForms(_ search: Search, words: [String], params p: AutocorrectParams, bar: Double?) -> Bool {
+        scored.clear()
+        guard let channel = search.channel else { return false }
         let archaic = archaicIDs
         forEachChannelScore(search, channel: channel, bar: bar) { node, score in
             lexicon.forEachFormID(ofNode: node) { id in
                 guard !archaic.contains(id) else { return }
-                ids.append(id)
-                scores.append(score + p.lmWeight * completion[id])
+                scored.append(id, score, node: node, channel: score)
             }
         }
-        return ids.isEmpty ? nil : (ids, scores)
+        guard !scored.isEmpty else { return false }
+        let logProbs = model.logProbs(context: words, words: scored.ids.map(lexicon.form(at:)))
+        guard logProbs.count == scored.ids.count else {
+            scored.clear()
+            return false
+        }
+        for index in scored.ids.indices { scored.scores[index] += p.lmWeight * logProbs[index] }
+        return true
+    }
+
+    /// Same as `scoreForms`, reading each candidate form's model log probability directly from
+    /// `completion[id]` without allocating `String`s or binary-searching `formID(of:)`.
+    private func scoreFormsFromReadOut(_ search: Search, params p: AutocorrectParams, bar: Double?) -> Bool {
+        scored.clear()
+        guard completion.formCount == lexicon.formCount, let channel = search.channel else { return false }
+        let archaic = archaicIDs
+        forEachChannelScore(search, channel: channel, bar: bar) { node, score in
+            lexicon.forEachFormID(ofNode: node) { id in
+                guard !archaic.contains(id) else { return }
+                scored.append(id, score + p.lmWeight * completion[id], node: node, channel: score)
+            }
+        }
+        return !scored.isEmpty
     }
 
     /// Each candidate key's node and channel score, in key order, for those with a finite score (that reaches `bar`,
@@ -1755,6 +2021,7 @@ final class Autocorrector: WordCorrecting {
     /// dele[p, c]), transpositions [intended first × 26 + second] = logaddexp(log pTranspose, (log w + 2m) +
     /// trans), both touches added later. Cached for the last parameters.
     private struct SpellingConstants {
+        let tables: ObjectIdentifier
         let logWeight: Double, match: Double, omit: Double, transpose: Double
         let omits: [Double]
         let transposes: [Double]
@@ -1775,11 +2042,11 @@ final class Autocorrector: WordCorrecting {
     private func spellingTerms(typed codes: [Int], table: [Double], inserted motor: [Double], tables: SpellingTables, logWeight w: Double,
                                constants: Constants) -> SpellingTerms {
         let m = constants.match
-        if spellingConstants.map({ $0.logWeight != w || $0.match != m || $0.omit != constants.omit || $0.transpose != constants.transpose })
-            ?? true {
+        if spellingConstants.map({ $0.tables != ObjectIdentifier(tables) || $0.logWeight != w || $0.match != m
+            || $0.omit != constants.omit || $0.transpose != constants.transpose }) ?? true {
             let twice = w + 2 * m
             spellingConstants = SpellingConstants(
-                logWeight: w, match: m, omit: constants.omit, transpose: constants.transpose,
+                tables: ObjectIdentifier(tables), logWeight: w, match: m, omit: constants.omit, transpose: constants.transpose,
                 omits: tables.dele.map { TapDecoder.logAddExp(constants.omit, w + $0) },
                 transposes: tables.trans.map { TapDecoder.logAddExp(constants.transpose, twice + $0) })
         }

@@ -4817,29 +4817,39 @@ word's own letters (an apostrophe put back).
   left out or doubled, a vowel far from the one meant. A tap at its key's
   centre is rarely a slip onto the next key; the suggestion is still
   offered.
-- **Runner-up** (`rivalMargin`): the best correction needs these odds over
-  the best form of another key (each worth `crispMargin` less where it
-  reads a crisp tap as a slip, so "Thanks for the halp" still makes "help"
-  over "halo"), or the word stays as typed with both offered.
+- **Runner-up gate** (`rivalMargin`, `unknownRivalMargin`,
+  `rivalModelLead`), the one check between corrections. The best correction
+  needs these odds over the best other form a commit may put in (none below
+  the tail tier's target floor, Refinements), each worth `crispMargin` less
+  where it reads a crisp tap as a slip; else the word stays as typed with
+  both offered. Forms of the best's key and of the typed word's own key
+  ("its", "it's") are no rivals. A lexicon word needs `rivalMargin`; a word
+  outside the lexicon, or a tail word (Refinements), the larger of
+  `rivalMargin` and `unknownRivalMargin`: no word typed as meant stands
+  against the corrections, so they must be further apart. Unless the word
+  model alone favours the best over that rival by `rivalModelLead`: the
+  sentence has decided ("Thanks for the halp" is "help", though the touch
+  model favours "halo").
 - **A run of words outside the lexicon** (`oovRunMargin`): a correction of a
   word outside the lexicon right after another (not a chat word) needs these
   odds more: foreign phrases, names and terms come in runs.
 - **Values** (`standard`): `monotoneKeep` on, `crispReach` 0.25,
-  `crispMargin` 3, `rivalMargin` 4, `oovRunMargin` 3. Chosen on the
-  development half of an autocorrect benchmark of generated typing (bundle
-  b34, invented and public misspelling data, iPhone 402-point letters layer;
-  the held-out half never tuned on). `rivalMargin` 4 is the largest that
-  keeps the correction evaluation's 36 cases (5 keeps "halp"); beyond it,
-  each wrong correction avoided costs about one right one. `crispMargin` 3
-  is the least that keeps "try xcode" and "the sonder"; the benchmark taps
-  most typos at key centres, which a person rarely does, so it overstates the
-  cost. On the development half, against the reference's choice: wrong
-  corrections of words that needed one 477 → 314, words typed as meant
-  changed 5 → 3, right corrections 3,140 → 3,084 of 7,139 (the rest kept,
-  most with the word meant offered). Monotone keep changes one case there
-  and `oovRunMargin` none (the benchmark has few rare lexicon words typed as
-  meant and no runs of foreign words); both are kept for the contract
-  above.
+  `crispMargin` 3, `rivalMargin` 4, `unknownRivalMargin` 6,
+  `rivalModelLead` 300, `oovRunMargin` 3, chosen with the refinements'
+  `standard` on the development halves of two autocorrect benchmarks
+  (generated typing, and real phone taps replayed; bundle b34, iPhone
+  402-point letters layer; the held-out halves never tuned on).
+  `rivalMargin` 4 is the largest that keeps the correction evaluation's 36
+  cases (5 keeps "halp"). `unknownRivalMargin` keeps the 36 up to 9 (at 10
+  "sind" is kept with no correction for a vowel rival to stand beside, so
+  "send" is not offered); 6 corrected the most words less wrong ones, and
+  above it more real motor slips ("seminara") were kept. `rivalModelLead`
+  300 keeps "Thanks for the halp" (at 1,000 it is kept as typed).
+  `crispMargin` 3 is the least that keeps "try xcode" and "the sonder"; the
+  benchmark taps most typos at key centres, which a person rarely does, so
+  it overstates the cost. Monotone keep and `oovRunMargin` change little on
+  the benchmarks (few rare lexicon words typed as meant, no runs of foreign
+  words); both are kept for the contract above.
 - **One numeric path.** A commit's review scores every form from the
   context's read-out (`WordModel.readOut`), as `predictions` does,
   computing it when it is not cached, so what is cached never changes a
@@ -5161,6 +5171,86 @@ the fixtures and on a brute-force transcription in the tests.
   are computed once per parameters and cached, and three rows of 26 per typed
   letter once per word, before the candidates are scored. The alignment's
   inner loops only read them, with no allocation.
+
+**Refinements** (`AutocorrectRefinements`; Sorello's own, the reference has
+none). The bundle's corrector models the finger; these add what it misses
+about the writer: what is scored, and what a commit may put in. Whether it
+does is the false-positive guards' (above), whose runner-up gate is the one
+check between corrections. The keyboard's corrector (`AutocorrectLoader`) has
+`AutocorrectRefinements.standard`; a corrector made with `.none` is the
+reference, bit for bit, and is what the fixtures hold. Everything else in
+this section ("Spelling channel" included) is unchanged by them.
+
+- **Built-in spelling channel.** For a bundle without its own spelling tables
+  (bundle b34 has none), a word outside the lexicon of at least
+  `spellingLength` (7) letters is scored with the spelling channel above,
+  with `SpellingTables.builtIn` at weight `spellingWeight` (6). A bundle
+  with tables decides with them alone (`wSpelling` 0 is the motor channel).
+  A lexicon word, a shorter word (one vowel away from a short word is
+  another word, and names and terms of six letters, "mateus", "pytest",
+  read as misspellings of common ones) and a stretched word (three letters
+  alike in a row, "sooo", "yesss", spelt so on purpose) are scored by the
+  motor channel. The built-in tables are a writer's errors by class of
+  English spelling, not by word (`SpellingClasses`, natural logs): a vowel
+  (a, e, i, o, u, y) for another −3.5; a consonant for one that sounds alike
+  (c/k, c/s, s/z, g/j, f/v, b/p, d/t, m/n, k/q, c/q) −4.5; any other
+  substitution −14; a doubled letter written once −2, a single one twice
+  −2.5; a vowel left out −4, written extra −4.5; a letter often silent (b,
+  c, d, g, h, k, l, n, p, s, t, w) left out −5; any other left out −12,
+  written extra −13; two vowels swapped −2.5, any other two −4.5. No word
+  list, and no data of any corpus, ships.
+- **Missed spaces against spelling.** A split ("Missed spaces") is weighed
+  against the best single word scored by the motor channel alone: "thani" is
+  "than i", not a misspelt "than". That single word is read only when there
+  is a split to weigh.
+- **Tail tier**, by AOSP frequency (0–255). A form of frequency below
+  `targetFloor` (1), or of a key of one or two letters below
+  `shortTargetFloor` (100), is never put in by a commit key, only offered
+  (not "amd", "os", "yo", "ta"), nor a runner-up. A lexicon word typed with
+  a frequency below `tailFrequency` (1), or of at most three letters below
+  `shortTailFrequency` (100), is replaced at `tailMargin` (3) instead of
+  `marginKnown` by a form at least `tailLead` (60) more frequent ("amd",
+  "ta" after "lands" → "at", "fro" after "pasta" → "for"), under the
+  runner-up gate of a word outside the lexicon.
+- **Two-slip short words.** A word outside the lexicon of `shortSlipLength`
+  (3) letters, which `maxEditsShort` 1 leaves without the word meant: the
+  lexicon keys (keys with forms, not only the start of longer keys) of the
+  same length with two of its letters slipped onto neighbouring keys
+  (`neighbourReach`), scored by the motor channel with two edits and the
+  word model, replacing it only at `shortSlipMargin` (e⁸, about 3,000)
+  against keeping it ("upu" → "you", "yhw" → "the").
+- **Grapheme rewrites**, part of the built-in spelling model (none for a
+  bundle with its own tables). A word outside the lexicon of at least
+  `graphemeLength` (4) letters: the lexicon keys one rewrite of an English
+  spelling of one sound for another away (`GraphemeRewrites`, both ways: ph
+  and f, ck and k or c, gh and f or nothing, tion and sion, ance and ence,
+  able and ible, ough and uff, ow or o, wh and w, ...; the first
+  `graphemeVariants`, 8, found), scored keeping's channel plus log
+  `graphemeCost` (0.05) and the word model: beyond the edit limit an extra
+  candidate, within it the higher of the two scores.
+- **British spellings** (`BritishSpellings`). A word outside the lexicon
+  that one British spelling rule turns into a lexicon key with a common form
+  (AOSP frequency at least 64, `BritishSpellings.commonFrequency`; "our" for
+  "or", "ise" for "ize", "ence" for "ense", a final "tre" or "bre" for "ter"
+  or "ber", "ll" for "l" before e or i, "ogue", "mme", "dgement") is kept as
+  typed: "colour", "realise", "centre" stay, with the American spelling
+  offered (and not "cooler" put in for "colour"). The rules, not a word
+  list.
+- **One decision.** `correct`, the review and the predictions while typing
+  decide the same way: `correct` is the review's correction.
+- **Chosen on** the development halves of the autocorrect benchmarks (the
+  guards' Values), every value above: against the reference they correct
+  many more misspellings within two edits, and fewer motor slips wrongly.
+  `spellingLength` 7 and `spellingWeight` 6 over 6 and 4: fewer names, terms
+  and real typing slips read as misspellings, as many corrected. Misspellings
+  three or more edits away, which no correction reaches, are changed to a
+  nearby word more often than by the reference, many of them the word meant
+  in another form ("garenteed" → "guaranteed" for "guarantee").
+- **Cost.** The built-in terms as the bundle's (above). The two-slip and
+  grapheme candidates are at most a few dozen lexicon lookups, added into the
+  corrector's scored forms, which like its search buffers are kept from word
+  to word and released by `forgetContext`; a split's motor-only rival is one
+  more channel pass, only when there is a split to weigh.
 
 **Commit record.** A commit that shows the strip or arms a revert (below)
 records its edit in the editor's `ExpectedDocument`, the same record as a
