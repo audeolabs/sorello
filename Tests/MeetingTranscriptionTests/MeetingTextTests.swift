@@ -15,11 +15,12 @@ struct MeetingTextTests {
     // MARK: Lines
 
     @Test func numbersAndUnitsApplyAsTheOptionsSay() {
-        #expect(MeetingText.line("Add twenty milliliters.", rules: Self.everything) == "Add 20 ml.")
+        // ARCHITECTURE.md, section 1, gives this example's written form.
+        #expect(MeetingText.line("twenty five microns", rules: Self.everything) == "25 μm")
         var numbers = Self.nothing
         numbers.spokenNumbers = true
-        #expect(MeetingText.line("Add twenty milliliters.", rules: numbers) == "Add 20 milliliters.")
-        #expect(MeetingText.line("Add twenty milliliters.", rules: Self.nothing) == "Add twenty milliliters.")
+        #expect(MeetingText.line("twenty five microns", rules: numbers) == "25 microns")
+        #expect(MeetingText.line("twenty five microns", rules: Self.nothing) == "twenty five microns")
     }
 
     @Test func aMacroNeverApplies() {
