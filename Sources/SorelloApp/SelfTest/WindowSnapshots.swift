@@ -77,7 +77,7 @@ enum WindowSnapshots {
             },
         ]
         let size = WindowChrome.Kind.main.defaultSize
-        for section in MainSection.allCases {
+        for section in models.main.sections {
             scenes.append(SnapshotScene(name: "app-main-\(slug(section))", size: size) {
                 models.main.section = section
                 return NSHostingView(rootView: MainWindowView(model: models.main)
@@ -140,7 +140,7 @@ enum WindowSnapshots {
         }
         setup.close()
         let main = WindowPresenter.mainWindow(models.main, title: title)
-        for section in MainSection.allCases {
+        for section in models.main.sections {
             models.main.section = section
             if let failure = await sizeFailure(of: main, .main) {
                 failures.append("window-main at \(slug(section)): \(failure)")
@@ -247,6 +247,7 @@ enum WindowSnapshots {
         case .dictionary: "dictionary"
         case .macros: "macros"
         case .transcribe: "transcribe"
+        case .meeting: "meeting"
         case .runLog: "runlog"
         case .labs: "labs"
         case .about: "about"

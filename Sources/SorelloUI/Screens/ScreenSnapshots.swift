@@ -237,6 +237,7 @@ private extension MainSection {
         case .dictionary: "dictionary"
         case .macros: "macros"
         case .transcribe: "transcribe"
+        case .meeting: "meeting"
         case .runLog: "runlog"
         case .labs: "labs"
         case .about: "about"

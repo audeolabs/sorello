@@ -12,13 +12,14 @@ nonisolated public struct StatusMenuRow: Equatable, Sendable {
         case shortcut(ShortcutKind)
         case copyLastDictation
         case transcribeFile
+        case meeting
         case dictionary
         case runLog
         case settings
         case updates
         case quit
-        /// The separator after the given group: 1 after the state, 2 after the shortcuts, 3 after Copy Last Dictation
-        /// and Transcribe File.
+        /// The separator after the given group: 1 after the state, 2 after the shortcuts, 3 after Copy Last Dictation,
+        /// Transcribe File and Meeting Transcript.
         case separator(Int)
     }
 
@@ -78,11 +79,12 @@ nonisolated public struct StatusMenuRow: Equatable, Sendable {
     }
 
     /// The menu's rows from the top: the state and its remedy, the shortcuts, Copy Last Dictation and Transcribe File,
-    /// then the ways into the app, the update row when there is one, and Quit, with separators between the four
-    /// groups. No row carries a dictation's text, or a transcribed file's; Copy can be used when `hasLastDictation` is
-    /// true, and Transcribe File always.
+    /// and Meeting Transcript… unless `meetingListening` is nil, then the ways into the app, the update row when there
+    /// is one, and Quit, with separators between the four groups. No row carries a dictation's text, a transcribed
+    /// file's or a meeting's; Copy can be used when `hasLastDictation` is true, and the others always.
     public static func rows(appName: String, status: AppStatus, shortcuts: [ShortcutKind: KeyCombo],
-                            hasLastDictation: Bool, updates: UpdateRowState? = nil) -> [StatusMenuRow] {
+                            hasLastDictation: Bool, updates: UpdateRowState? = nil,
+                            meetingListening: Bool? = nil) -> [StatusMenuRow] {
         let line = status.line
         var rows = [StatusMenuRow(id: .state, kind: .information, title: line.text, image: .indicator(line.indicator),
                                   accessibilityLabel: line.text)]
@@ -113,6 +115,17 @@ nonisolated public struct StatusMenuRow: Equatable, Sendable {
                                   title: String(localized: "Transcribe File…"), image: .symbol("waveform"),
                                   help: String(localized: "Turns an audio or video file into text",
                                                comment: "Menu: what Transcribe File does")))
+        if let listening = meetingListening {
+            let title = String(localized: "Meeting Transcript…")
+            rows.append(StatusMenuRow(
+                id: .meeting, kind: .command(.openMeeting), title: title,
+                trailing: listening ? MeetingWords.listening : nil, image: .symbol("person.2.wave.2"),
+                accessibilityLabel: listening ? String(localized: "\(title), \(MeetingWords.listening)",
+                                                       comment: "VoiceOver: the meeting's row while one is heard")
+                    : nil,
+                help: String(localized: "Writes down a call as you and the other side speak",
+                             comment: "Menu: what Meeting Transcript does")))
+        }
 
         rows.append(StatusMenuRow(id: .separator(3), kind: .separator))
         rows.append(StatusMenuRow(id: .dictionary, kind: .command(.openDictionary),

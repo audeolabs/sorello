@@ -1,12 +1,14 @@
 import SwiftUI
 
-/// The main window's sections, in sidebar order.
+/// The main window's sections, in sidebar order. Meeting is listed only while meeting transcripts are on
+/// (`MainWindowModel.sections`).
 public enum MainSection: CaseIterable, Hashable, Sendable {
     case general
     case shortcuts
     case dictionary
     case macros
     case transcribe
+    case meeting
     case runLog
     case labs
     case about
@@ -19,6 +21,7 @@ public enum MainSection: CaseIterable, Hashable, Sendable {
         case .dictionary: String(localized: "Dictionary")
         case .macros: String(localized: "Macros")
         case .transcribe: String(localized: "Transcribe")
+        case .meeting: MeetingWords.title
         case .runLog: String(localized: "Run Log")
         case .labs: LabsWords.title
         case .about: String(localized: "About")
@@ -32,15 +35,11 @@ public enum MainSection: CaseIterable, Hashable, Sendable {
         case .dictionary: "character.book.closed"
         case .macros: "text.bubble"
         case .transcribe: "waveform"
+        case .meeting: "person.2.wave.2"
         case .runLog: "clock.arrow.circlepath"
         case .labs: "flask"
         case .about: "info.circle"
         }
-    }
-
-    /// ⌘1 to ⌘8.
-    var keyEquivalent: KeyEquivalent {
-        KeyEquivalent(Character(String((MainSection.allCases.firstIndex(of: self) ?? 0) + 1)))
     }
 }
 
@@ -59,6 +58,15 @@ public final class MainWindowModel {
     public let macros: MacrosModel
     /// Transcribe's values.
     public let transcribe: TranscribeModel
+    /// Meeting's values.
+    public let meeting: MeetingModel
+    /// Whether the sidebar lists Meeting: while meeting transcripts are on. Turning it off while Meeting is showing
+    /// shows Labs.
+    public var showsMeeting = false {
+        didSet {
+            if !showsMeeting && section == .meeting { section = .labs }
+        }
+    }
     /// The Run Log's values.
     public let runLog: RunLogModel
     /// Labs' values.
@@ -66,19 +74,30 @@ public final class MainWindowModel {
     /// About's values.
     public let about: AboutModel
 
-    /// The main window's values, opening at `section`.
+    /// The main window's values, opening at `section`. Meeting's values are empty unless given.
     public init(section: MainSection = .general, general: GeneralModel, shortcuts: ShortcutsModel,
-                dictionary: DictionaryModel, macros: MacrosModel, transcribe: TranscribeModel, runLog: RunLogModel,
-                labs: LabsModel = LabsModel(), about: AboutModel) {
+                dictionary: DictionaryModel, macros: MacrosModel, transcribe: TranscribeModel,
+                meeting: MeetingModel? = nil, runLog: RunLogModel, labs: LabsModel = LabsModel(), about: AboutModel) {
         self.section = section
         self.general = general
         self.shortcuts = shortcuts
         self.dictionary = dictionary
         self.macros = macros
         self.transcribe = transcribe
+        self.meeting = meeting ?? MeetingModel(appName: about.appName)
         self.runLog = runLog
         self.labs = labs
         self.about = about
+    }
+
+    /// The sections the sidebar lists, in order: all of them while `showsMeeting`, all but Meeting otherwise.
+    public var sections: [MainSection] {
+        showsMeeting ? MainSection.allCases : MainSection.allCases.filter { $0 != .meeting }
+    }
+
+    /// The key that reaches `section` with ⌘: its place in `sections`, from 1. Nil for a section not listed.
+    func keyEquivalent(for section: MainSection) -> KeyEquivalent? {
+        sections.firstIndex(of: section).map { KeyEquivalent(Character(String($0 + 1))) }
     }
 }
 
@@ -121,6 +140,7 @@ public struct MainWindowView: View {
         case .dictionary: DictionaryScreen(model: model.dictionary)
         case .macros: MacrosScreen(model: model.macros)
         case .transcribe: TranscribeScreen(model: model.transcribe, fileOver: transcribeFileOver)
+        case .meeting: MeetingScreen(model: model.meeting)
         case .runLog: RunLogScreen(model: model.runLog)
         case .labs: LabsScreen(model: model.labs)
         case .about: AboutScreen(model: model.about)
@@ -128,18 +148,19 @@ public struct MainWindowView: View {
     }
 }
 
-/// The sections as a list: arrow keys move through them, ⌘1 to ⌘8 jump to one, VoiceOver hears which is selected.
+/// The sections as a list: arrow keys move through them, ⌘ and a section's place jump to it, VoiceOver hears which is
+/// selected.
 private struct Sidebar: View {
     @Bindable var model: MainWindowModel
     @FocusState private var focused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            ForEach(MainSection.allCases, id: \.self) { section in
+            ForEach(model.sections, id: \.self) { section in
                 SidebarItem(section: section, isSelected: model.section == section, listFocused: focused) {
                     model.section = section
                 }
-                .keyboardShortcut(section.keyEquivalent, modifiers: .command)
+                .keyboardShortcut(model.keyEquivalent(for: section).map { KeyboardShortcut($0, modifiers: .command) })
             }
             Spacer(minLength: 12)
             StatusLabel(model.general.status.line, font: .system(size: 11.5, weight: .medium))
@@ -154,7 +175,7 @@ private struct Sidebar: View {
         .focused($focused)
         .focusEffectDisabled()
         .onMoveCommand { direction in
-            let all = MainSection.allCases
+            let all = model.sections
             guard let index = all.firstIndex(of: model.section) else { return }
             switch direction {
             case .up where index > 0: model.section = all[index - 1]
