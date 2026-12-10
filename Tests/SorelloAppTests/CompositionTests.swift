@@ -160,8 +160,10 @@ import Testing
         let harness = Harness(directory: directory.url, defaults: suite.defaults,
                               model: try makeModelDirectory(in: directory.url))
         let model = harness.windows.main.dictionary
+        harness.app.settings.soundsLike = true
         harness.app.start()
         #expect(model.canEdit)
+        await eventually { model.showsSoundsLike }
 
         // What is typed is checked as the dictionary would check it.
         #expect(model.actions.validateSoundsLike("Sorello", nil, "Sarello, so rello") == nil)

@@ -69,7 +69,7 @@ struct DictionaryPresentationTests {
 
     /// The add card checks the word first and its spellings after, and a blank "Sounds like" field is not checked.
     @MainActor @Test func theAddCardChecksTheWordBeforeItsSpellings() {
-        let model = DictionaryModel(words: [], ignored: [], knownApps: [])
+        let model = DictionaryModel(words: [], ignored: [], knownApps: [], showsSoundsLike: true)
         var asked: [(String, String?, String)] = []
         model.actions = DictionaryActions(
             validate: { $0 == "1234" ? .noLetter : nil },
@@ -93,7 +93,7 @@ struct DictionaryPresentationTests {
         let word = DictionaryWord(id: "sorello", text: "Sorello", strength: 1, soundsLike: ["Sarello", "so rello"])
         #expect(word.soundsLikeLabel == "Sounds like Sarello, so rello")
         #expect(DictionaryWord(id: "plexa", text: "Plexa", strength: 1).soundsLikeLabel == nil)
-        let model = DictionaryModel(words: [word], ignored: [], knownApps: [])
+        let model = DictionaryModel(words: [word], ignored: [], knownApps: [], showsSoundsLike: true)
         model.actions = DictionaryActions(validateSoundsLike: { word, id, field in
             word == "Sorello" && id == "sorello" && field == "sorello" ? .spellingIsTheWord : nil
         })
@@ -106,6 +106,32 @@ struct DictionaryPresentationTests {
         #expect(model.soundsLikeProblem == .notSaved, "A refused save shows until the text changes")
         model.editingSoundsLike?.text = "Sarello"
         #expect(model.editingSoundsLike?.refusal == nil)
+    }
+
+    /// Spellings are a Labs experiment (DESIGN §3.7, "Labs"): while it is off the screen neither shows nor checks
+    /// them, and turning it off closes a word's spellings without saving them.
+    @MainActor @Test func spellingsShowOnlyWhileTheirExperimentIsOn() {
+        let word = DictionaryWord(id: "sorello", text: "Sorello", strength: 1, soundsLike: ["Sarello"])
+        let model = DictionaryModel(words: [word], ignored: [], knownApps: [])
+        #expect(!model.showsSoundsLike, "Off unless the app layer says otherwise")
+        var asked = 0
+        model.actions = DictionaryActions(validateSoundsLike: { _, _, _ in
+            asked += 1
+            return .spellingTaken
+        })
+        model.draft = DictionaryDraft(text: "Plexa", soundsLike: "Sarello")
+        #expect(model.draftProblem == nil, "Text left in the hidden field is not checked")
+        model.editSoundsLike(of: word)
+        #expect(model.editingSoundsLike == nil, "Nothing opens")
+        #expect(asked == 0)
+
+        model.showsSoundsLike = true
+        #expect(model.draftProblem == .spellingTaken)
+        model.editSoundsLike(of: word)
+        #expect(model.editingSoundsLike?.wordID == "sorello")
+        model.showsSoundsLike = false
+        #expect(model.editingSoundsLike == nil)
+        #expect(model.words == [word], "What the word has is the app layer's to keep")
     }
 
     @Test func theCountIsAgainstTheLimit() {

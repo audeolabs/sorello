@@ -9,8 +9,9 @@ extension WindowModels {
     /// Dictionary: every change goes through `DictionaryLibrary`, so the store validates and writes it and the
     /// correction coordinator hears of it. A word's id on screen is its identity key.
     func connectDictionary() {
-        let model = main.dictionary, library = app.dictionary
+        let model = main.dictionary, library = app.dictionary, settings = app.settings
         follow(for: .main) {
+            model.showsSoundsLike = settings.soundsLike
             let scoped = library.dictionary
             model.words = scoped.dictionary.entries.map { entry in
                 DictionaryWord(id: entry.key.text, text: entry.text, strength: Double(entry.strength),
@@ -40,7 +41,8 @@ extension WindowModels {
                                   in: library)
             },
             add: { text, strength, apps, field in
-                let spellings = SoundsLike.parse(field)
+                // Spellings are entered only while their Labs experiment is on (DESIGN §3.7, "Labs").
+                let spellings = settings.soundsLike ? SoundsLike.parse(field) : []
                 do throws(DictionaryChangeError) {
                     try library.save(text: text, strength: Float(strength), soundsLike: spellings.isEmpty ? nil : spellings,
                                      apps: Set(apps), replacing: nil)

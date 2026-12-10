@@ -162,6 +162,7 @@ struct SoundsLikeTests {
         #expect(store.revision == revision, "The same spellings change nothing")
         try store.save(text: "Sorello", strength: 2, soundsLike: ["so rello"], replacing: DictionaryKey("Sorello"))
         #expect(store.revision == revision + 1, "Other spellings are a change")
+        store.setUsesSpellings(true)
         #expect(store.snapshot(for: nil).entries.map(\.soundsLike) == [["so rello"]], "Decoding sees them")
         let reopened = DictionaryStore(fileURL: scratch.file, encoder: testEncoder)
         #expect(reopened.opening == .loaded)
@@ -169,6 +170,49 @@ struct SoundsLikeTests {
         #expect(throws: DictionaryChangeError.soundsLike(.tooMany)) {
             try store.save(text: "Sorello", strength: 2, soundsLike: ["a", "b", "c", "d", "e"])
         }
+    }
+
+    /// Spellings are a Labs experiment, off until the app turns it on (DESIGN §3.7, "Labs"). Off, decoding sees none
+    /// of them, but the dictionary keeps them through every edit and writes them back unchanged.
+    @Test func offTheStoreKeepsSpellingsButDecodesWithout() throws {
+        let scratch = StoreTests.Scratch()
+        let store = DictionaryStore(fileURL: scratch.file, encoder: testEncoder)
+        #expect(!store.usesSpellings, "Off until turned on")
+        try store.save(text: "Sorello", strength: 1, soundsLike: ["Sarello", "so rello"])
+        try store.save(text: "Plexa", strength: 2)
+        #expect(store.snapshot(for: nil).entries
+                == [DictionaryEntry(text: "Sorello", strength: 1), DictionaryEntry(text: "Plexa", strength: 2)])
+
+        // Every edit but deleting the word keeps them.
+        try store.save(text: "Sorello", strength: 4, replacing: DictionaryKey("Sorello"))
+        try store.add("sorello", strength: 1, to: nil)
+        try store.save(text: "Sorello", strength: 4)
+        #expect(store.dictionary.dictionary.entries.first
+                == DictionaryEntry(text: "Sorello", strength: 4, soundsLike: ["Sarello", "so rello"]))
+        // They still mean their word, so another word cannot be one.
+        #expect(throws: DictionaryChangeError.spellingOfAnotherWord) { try store.save(text: "sarello", strength: 1) }
+        let saved = try Data(contentsOf: scratch.file)
+
+        // A file with spellings, opened with the experiment off, is written back as it was.
+        let reopened = DictionaryStore(fileURL: scratch.file, encoder: testEncoder)
+        try reopened.save(text: "Plexa", strength: 1, replacing: DictionaryKey("Plexa"))
+        try reopened.save(text: "Plexa", strength: 2, replacing: DictionaryKey("Plexa"))
+        let rewritten = try Data(contentsOf: scratch.file)
+        #expect(rewritten == saved, "Byte for byte")
+
+        // Turning it on or off is a change of its own; setting it again is not.
+        let revision = reopened.revision
+        reopened.setUsesSpellings(true)
+        #expect(reopened.usesSpellings && reopened.revision == revision + 1)
+        #expect(reopened.snapshot(for: nil).revision == reopened.revision)
+        #expect(reopened.snapshot(for: nil).entries.first?.soundsLike == ["Sarello", "so rello"])
+        reopened.setUsesSpellings(true)
+        #expect(reopened.revision == revision + 1)
+        reopened.setUsesSpellings(false)
+        #expect(reopened.revision == revision + 2)
+        #expect(reopened.snapshot(for: nil).entries.allSatisfy { $0.soundsLike.isEmpty })
+        let afterSwitching = try Data(contentsOf: scratch.file)
+        #expect(afterSwitching == saved, "The switch is not in the file")
     }
 
     @Test func spellingsAreBoosted() {

@@ -57,6 +57,8 @@ public final class DictionaryStore: Sendable {
         /// The speech model's vocabulary, once the model is on this Mac.
         var encoder: BPEEncoder?
         var editor: ScopedDictionaryEditor
+        /// Whether snapshots carry the entries' spellings (DESIGN §3.7, "Labs").
+        var usesSpellings = false
     }
 
     private let fileURL: URL
@@ -120,6 +122,21 @@ public final class DictionaryStore: Sendable {
     /// Raised by every change.
     public var revision: UInt64 { state.withLock { $0.revision } }
 
+    /// Whether decoding uses the entries' sounds-like spellings: their Labs experiment's switch, off until the app
+    /// turns it on (DESIGN §3.7, "Labs"). Off, snapshots carry no spellings; the dictionary and its file keep them all
+    /// the same.
+    public var usesSpellings: Bool { state.withLock { $0.usesSpellings } }
+
+    /// Turns the use of spellings on or off. A change raises the revision, so nothing made for the other state is used
+    /// again; setting it as it is changes nothing.
+    public func setUsesSpellings(_ on: Bool) {
+        state.withLock { state in
+            guard state.usesSpellings != on else { return }
+            state.usesSpellings = on
+            state.revision += 1
+        }
+    }
+
     /// Whether changes can be made: the vocabulary is loaded and nothing forbids writing the file. A file that could
     /// not be opened is tried again by the next change.
     public var canEdit: Bool { state.withLock { $0.editor.canEdit && $0.file != .readOnly } }
@@ -127,7 +144,7 @@ public final class DictionaryStore: Sendable {
     /// The words for a dictation into `appID` (nil: no app, as for a Run Log retry), with the revision they belong to.
     public func snapshot(for appID: String?) -> DictionarySnapshot {
         state.withLock { state in
-            let words = state.dictionary.decodingWords(for: appID)
+            let words = state.dictionary.decodingWords(for: appID, spellings: state.usesSpellings)
             return DictionarySnapshot(revision: state.revision, entries: words.entries, appID: words.appID)
         }
     }

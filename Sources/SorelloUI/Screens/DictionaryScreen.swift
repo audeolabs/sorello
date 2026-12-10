@@ -103,6 +103,11 @@ public final class DictionaryModel {
     }
     /// Why the last add was refused, until the draft changes.
     public var refusal: DictionaryProblem?
+    /// Whether the screen shows spellings and lets them be entered: their Labs experiment's switch (DESIGN §3.7,
+    /// "Labs"). Turning it off closes the spellings open for editing, unsaved.
+    public var showsSoundsLike: Bool {
+        didSet { if !showsSoundsLike { editingSoundsLike = nil } }
+    }
     /// The word whose spellings are open for editing, if any. Changing the text clears its refusal.
     public var editingSoundsLike: SoundsLikeDraft? {
         didSet {
@@ -118,29 +123,36 @@ public final class DictionaryModel {
     /// The Dictionary screen's values.
     public init(words: [DictionaryWord], ignored: [IgnoredWord], knownApps: [AppLimit], capacity: Int = 1000,
                 canEdit: Bool = true, draft: DictionaryDraft = DictionaryDraft(),
-                editingSoundsLike: SoundsLikeDraft? = nil, actions: DictionaryActions = DictionaryActions()) {
+                editingSoundsLike: SoundsLikeDraft? = nil, showsSoundsLike: Bool = false,
+                actions: DictionaryActions = DictionaryActions()) {
         self.words = words
         self.ignored = ignored
         self.knownApps = knownApps
         self.capacity = capacity
         self.canEdit = canEdit
         self.draft = draft
-        self.editingSoundsLike = editingSoundsLike
+        self.showsSoundsLike = showsSoundsLike
+        self.editingSoundsLike = showsSoundsLike ? editingSoundsLike : nil
         self.actions = actions
     }
 
     /// The problem the add card shows: the dictionary as a whole first, then the word, then its spellings when any
-    /// are typed.
+    /// are typed and shown.
     var draftProblem: DictionaryProblem? {
         if !canEdit { return .needsModel }
         if words.count >= capacity { return .full(capacity: capacity) }
         if let problem = refusal ?? actions.validate(draft.text) { return problem }
-        guard !draft.soundsLike.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
-        return actions.validateSoundsLike(draft.text, nil, draft.soundsLike)
+        let spellings = draftSoundsLike
+        guard !spellings.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+        return actions.validateSoundsLike(draft.text, nil, spellings)
     }
+
+    /// What the add card saves under "Sounds like": nothing while the field is hidden, whatever was left in it.
+    var draftSoundsLike: String { showsSoundsLike ? draft.soundsLike : "" }
 
     /// Opens a word's spellings for editing, as they would be typed.
     public func editSoundsLike(of word: DictionaryWord) {
+        guard showsSoundsLike else { return }
         editingSoundsLike = SoundsLikeDraft(wordID: word.id, text: word.soundsLikeField)
     }
 
@@ -234,15 +246,17 @@ private struct AddWordCard: View {
                     .buttonStyle(PrimaryButtonStyle())
                     .disabled(problem != nil || model.draft.text.isEmpty)
             }
-            HStack(spacing: 10) {
-                Text("Sounds like")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.secondaryInk)
-                SorelloTextField(String(localized: "Other spellings, separated by commas"),
-                                 text: $model.draft.soundsLike, onSubmit: add)
-                    .accessibilityLabel(String(localized: "Sounds like"))
+            if model.showsSoundsLike {
+                HStack(spacing: 10) {
+                    Text("Sounds like")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.secondaryInk)
+                    SorelloTextField(String(localized: "Other spellings, separated by commas"),
+                                     text: $model.draft.soundsLike, onSubmit: add)
+                        .accessibilityLabel(String(localized: "Sounds like"))
+                }
+                .disabled(!model.canEdit)
             }
-            .disabled(!model.canEdit)
             HStack(spacing: 10) {
                 Text("Strength")
                     .font(.system(size: 12))
@@ -274,7 +288,7 @@ private struct AddWordCard: View {
     private func add() {
         guard problem == nil, !model.draft.text.isEmpty else { return }
         if let refusal = model.actions.add(model.draft.text, model.draft.strength, model.draft.apps,
-                                           model.draft.soundsLike) {
+                                           model.draftSoundsLike) {
             model.refusal = refusal
         } else {
             model.draft = DictionaryDraft(strength: model.draft.strength)
@@ -296,7 +310,7 @@ private struct WordRow: View {
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                if let spellings = word.soundsLikeLabel {
+                if model.showsSoundsLike, let spellings = word.soundsLikeLabel {
                     Text(spellings)
                         .font(.rowDetail)
                         .foregroundStyle(Theme.secondaryInk)
@@ -315,9 +329,11 @@ private struct WordRow: View {
             StrengthMenu(strength: word.strength) { model.actions.setStrength(word.id, $0) }
             AppLimitMenu(selected: word.apps.map(\.id), knownApps: model.knownApps, compact: true,
                          set: { model.actions.setApps(word.id, $0) }, chooseOther: { model.actions.chooseApp(word.id) })
-            Button { model.editSoundsLike(of: word) } label: { Image(systemName: "ear") }
-                .buttonStyle(IconButtonStyle())
-                .accessibilityLabel(String(localized: "What \(word.text) sounds like"))
+            if model.showsSoundsLike {
+                Button { model.editSoundsLike(of: word) } label: { Image(systemName: "ear") }
+                    .buttonStyle(IconButtonStyle())
+                    .accessibilityLabel(String(localized: "What \(word.text) sounds like"))
+            }
             Button { model.actions.delete(word.id) } label: { Image(systemName: "trash") }
                 .buttonStyle(IconButtonStyle(destructive: true))
                 .accessibilityLabel(String(localized: "Delete \(word.text)"))

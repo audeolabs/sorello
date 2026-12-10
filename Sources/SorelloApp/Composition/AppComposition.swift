@@ -307,6 +307,15 @@ final class AppComposition {
             applied = bindings
             shortcuts.setBindings(bindings)
         })
+        // Sounds-like spellings follow their Labs switch (DESIGN §3.7, "Labs").
+        let dictionary = self.dictionary
+        var spellingsOn: Bool?
+        following.append(Following {
+            let on = settings.soundsLike
+            guard on != spellingsOn else { return }
+            spellingsOn = on
+            dictionary.useSpellings(on)
+        })
         // Turning suggestions off stops every part of them at once.
         var suggestionsOn = settings.correctionSuggestions
         following.append(Following {

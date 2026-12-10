@@ -42,6 +42,16 @@ final class DictionaryLibrary {
         canEdit = store.canEdit
     }
 
+    /// Whether dictations use the words' spellings: their Labs experiment's switch (DESIGN §3.7, "Labs").
+    var usesSpellings: Bool { store.usesSpellings }
+
+    /// Turns the use of spellings on or off. A change is published like any other, so the correction coordinator
+    /// withdraws a suggestion made with the other state.
+    func useSpellings(_ on: Bool) {
+        store.setUsesSpellings(on)
+        publish()
+    }
+
     /// Whether another word fits.
     var hasRoom: Bool { dictionary.dictionary.entries.count < DictionaryValidation.capacity }
 

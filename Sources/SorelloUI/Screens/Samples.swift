@@ -107,6 +107,7 @@ public extension DictionaryModel {
     /// A word's spellings open for editing, with one the dictionary refuses, and spellings typed in the add card.
     static func sampleEditingSoundsLike() -> DictionaryModel {
         let model = sample()
+        model.showsSoundsLike = true
         model.draft = DictionaryDraft(text: "Velmoraine", strength: 1, soundsLike: "Vel Moraine, Belmorain")
         model.editingSoundsLike = SoundsLikeDraft(wordID: "brindlemoor", text: "Brindle more, brindlemoor")
         model.actions = DictionaryActions(validateSoundsLike: { word, _, field in
