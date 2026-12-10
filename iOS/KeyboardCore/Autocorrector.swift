@@ -171,7 +171,7 @@ final class Autocorrector: WordCorrecting {
         let candidates = lexicon.keys(within: edits, of: typed.codes)
         let search = buildSearch(typed, candidates: candidates, points: points, layout: layout, edits: edits, constants: constants)
         let words = Self.sentenceWords(context)
-        let hasReadOut = completionContext == words && completionLogProbs.count == lexicon.formCount
+        let hasReadOut = completionContext == words && completion.formCount == lexicon.formCount
         let keep = keepScore(typed, word: word, own: own, search: search, words: words, params: p, constants: constants)
         let scored = hasReadOut
             ? scoredFormsFromReadOut(search, params: p, bar: nil)
@@ -247,10 +247,10 @@ final class Autocorrector: WordCorrecting {
     // MARK: Suggestions while typing
 
     /// The context the completions were last ranked in, and every form's model log probability there
-    /// (`WordModel.logProbs(context:allFormsOf:)`): one read-out per context, not per keystroke. Dropped by
+    /// (`WordModel.readOut`): one read-out per context, not per keystroke, into storage kept for the next. Dropped by
     /// `forgetContext`.
     private var completionContext: [String]?
-    private var completionLogProbs: [Double] = []
+    private var completion = WordReadout()
     private var completionUnknownLogProb: Double?
 
     /// While a word is typed (ARCHITECTURE.md, "Word autocorrect", Suggestions while typing): `correct`'s result for
@@ -268,7 +268,7 @@ final class Autocorrector: WordCorrecting {
         readOut(words)
         let own = lexicon.formID(of: word)
         let known = own != nil
-        let hasReadOut = completionLogProbs.count == lexicon.formCount
+        let hasReadOut = completion.formCount == lexicon.formCount
         // Keep's model part: completions share its channel, so their odds are their model part minus this.
         let keepLogProb = keepModelLogProb(word: word, own: own, words: words)
         let keepModel = p.lmWeight * keepLogProb + (known ? 0 : p.logOOV)
@@ -322,10 +322,12 @@ final class Autocorrector: WordCorrecting {
         // The best few completions only: the range may hold thousands of forms after one letter.
         var best: [(id: Int, logOdds: Double)] = []
         if hasReadOut {
-            for id in lexicon.formRange(prefix: word) where id != own && !archaicIDs.contains(id) {
-                let logOdds = p.lmWeight * completionLogProbs[id] - (keepModel.isFinite ? keepModel : 0)
-                guard logOdds.isFinite else { continue }
-                if best.count == limit, let last = best.last, !ranks(logOdds, id, before: last) { continue }
+            let archaic = archaicIDs
+            completion.forEach(in: lexicon.formRange(prefix: word)) { id, logProb in
+                guard id != own, !archaic.contains(id) else { return }
+                let logOdds = p.lmWeight * logProb - (keepModel.isFinite ? keepModel : 0)
+                guard logOdds.isFinite else { return }
+                if best.count == limit, let last = best.last, !ranks(logOdds, id, before: last) { return }
                 best.insert((id, logOdds), at: best.firstIndex { ranks(logOdds, id, before: $0) } ?? best.count)
                 if best.count > limit { best.removeLast() }
             }
@@ -348,7 +350,7 @@ final class Autocorrector: WordCorrecting {
     // MARK: Next words
 
     /// After a finished word and a space (ARCHITECTURE.md, "Word autocorrect", Next words): the forms the word model finds
-    /// likeliest next in the sentence, from the completions' read-out of the context (`completionLogProbs`; the word typed
+    /// likeliest next in the sentence, from the completions' read-out of the context (`completion`; the word typed
     /// next is ranked from the same one). Only forms of probability at least `nextWordFloor` (`sentenceStartFloor` at a
     /// sentence's start, before its first word) and within `nextWordRatio` of the best; no single letter but "a" and "i",
     /// no archaic form, never the sentence's last word again, one form per key (the likelier; a fixed correction's target
@@ -360,8 +362,9 @@ final class Autocorrector: WordCorrecting {
         let floor = log(words.isEmpty ? Self.sentenceStartFloor : Self.nextWordFloor)
         var likely: [(id: Int, logOdds: Double)] = []
         // At most 1 / floor forms pass the floor, so only those are looked at by name.
-        for id in completionLogProbs.indices where completionLogProbs[id] >= floor && !archaicIDs.contains(id) {
-            likely.append((id, completionLogProbs[id]))
+        let archaic = archaicIDs
+        completion.forEach(atLeast: floor) { id, logProb in
+            if !archaic.contains(id) { likely.append((id, logProb)) }
         }
         likely.sort { ranks($0.logOdds, $0.id, before: $1) }
         guard let best = likely.first?.logOdds else { return [] }
@@ -388,17 +391,17 @@ final class Autocorrector: WordCorrecting {
     /// "phone" (0.026); "thanks so much " offers "for" (0.39) and "to" (0.027).
     static let nextWordRatio = 20.0
 
-    /// The model's probability of every form in `words`' context, once per context (`completionLogProbs`).
+    /// The model's probability of every form in `words`' context, once per context (`completion`).
     private func readOut(_ words: [String]) {
         guard completionContext != words else { return }
-        completionLogProbs = model.logProbs(context: words, allFormsOf: lexicon)
+        model.readOut(context: words, allFormsOf: lexicon, into: &completion)
         completionContext = words
         completionUnknownLogProb = nil
     }
 
     private func keepModelLogProb(word: String, own: Int?, words: [String]) -> Double {
         if completionContext == words {
-            if let own, completionLogProbs.count == lexicon.formCount { return completionLogProbs[own] }
+            if let own, completion.formCount == lexicon.formCount { return completion[own] }
             if own == nil {
                 if let cached = completionUnknownLogProb { return cached }
                 let value = model.logProbs(context: words, words: [Self.unknown]).first ?? -.infinity
@@ -479,8 +482,8 @@ final class Autocorrector: WordCorrecting {
         // The left words' probabilities, from the context's read-out when it has one.
         let lefts = Array(Set(splits.flatMap(\.left))).sorted()
         let leftLogProbs: [Int: Double]
-        if completionContext == words, completionLogProbs.count == lexicon.formCount {
-            leftLogProbs = Dictionary(uniqueKeysWithValues: lefts.map { ($0, completionLogProbs[$0]) })
+        if completionContext == words, completion.formCount == lexicon.formCount {
+            leftLogProbs = Dictionary(uniqueKeysWithValues: lefts.map { ($0, completion[$0]) })
         } else {
             let values = model.logProbs(context: words, words: lefts.map(lexicon.form(at:)))
             guard values.count == lefts.count else { return nil }
@@ -707,8 +710,8 @@ final class Autocorrector: WordCorrecting {
             }
         }
         guard !ids.isEmpty else { return [] }
-        let logProbs = completionContext == words && completionLogProbs.count == lexicon.formCount
-            ? ids.map { completionLogProbs[$0] } : model.logProbs(context: words, words: ids.map(lexicon.form(at:)))
+        let logProbs = completionContext == words && completion.formCount == lexicon.formCount
+            ? ids.map { completion[$0] } : model.logProbs(context: words, words: ids.map(lexicon.form(at:)))
         guard logProbs.count == ids.count else { return [] }
         let order = ids.indices.sorted { a, b in
             if distances[a] != distances[b] { return distances[a] < distances[b] }
@@ -810,7 +813,7 @@ final class Autocorrector: WordCorrecting {
     func forgetContext() {
         model.forgetContext()
         completionContext = nil
-        completionLogProbs = []
+        completion.removeAll()
         completionUnknownLogProb = nil
         lastWordAnalysis = nil
     }
@@ -919,10 +922,10 @@ final class Autocorrector: WordCorrecting {
     }
 
     /// Same as `scoredForms`, reading each candidate form's model log probability directly from
-    /// `completionLogProbs[id]` without allocating `String`s or binary-searching `formID(of:)`.
+    /// `completion[id]` without allocating `String`s or binary-searching `formID(of:)`.
     private func scoredFormsFromReadOut(_ search: Search, params p: AutocorrectParams,
                                         bar: Double?) -> (ids: [Int], scores: [Double])? {
-        guard completionLogProbs.count == lexicon.formCount else { return nil }
+        guard completion.formCount == lexicon.formCount else { return nil }
         guard let channel = search.channel else { return nil }
         var ids: [Int] = []
         var scores: [Double] = []
@@ -932,7 +935,7 @@ final class Autocorrector: WordCorrecting {
             if let bar, !(score >= bar - 1e-9 * (1 + abs(bar))) { continue }
             for id in lexicon.formIDs(ofNode: candidate.node) where !archaicIDs.contains(id) {
                 ids.append(id)
-                scores.append(score + p.lmWeight * completionLogProbs[id])
+                scores.append(score + p.lmWeight * completion[id])
             }
         }
         return ids.isEmpty ? nil : (ids, scores)

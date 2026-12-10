@@ -155,6 +155,14 @@ final class WordLexicon: @unchecked Sendable {
         withView { Int($0.raw[offsets.formFreqs + id]) }
     }
 
+    /// Every form's AOSP frequency, by id, read in place for the duration of `body`.
+    func withFrequencies<R>(_ body: (UnsafeBufferPointer<UInt8>) throws -> R) rethrows -> R {
+        try withView { view in
+            try body(UnsafeRawBufferPointer(rebasing: view.raw[offsets.formFreqs ..< offsets.formFreqs + formCount])
+                .assumingMemoryBound(to: UInt8.self))
+        }
+    }
+
     /// The id of a display form, by binary search over the sorted forms; nil when it is not one.
     func formID(of form: String) -> Int? {
         var form = form

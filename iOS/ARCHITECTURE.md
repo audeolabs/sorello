@@ -4802,7 +4802,8 @@ plus "<unk>" and "</s>", and cache by sentence context:
 - `ngram` (W1): an interpolated Kneser-Ney word trigram, pruned to a size
   budget; "LFWN" file.
 - `lstm` (W2): a small word LSTM with tied embeddings; "LFWR" file. Matrix
-  products use Accelerate.
+  products use Accelerate. States are cached by context, at most
+  `LSTMWordModel.cacheLimit` (16), least recently used out first.
 
 The binary formats ("LFWL" lexicon, "LFWN", "LFWR", "LFWE" spelling tables)
 are defined in localflow-swipe `tap/export_word_ios.py`, little-endian, and
@@ -5014,9 +5015,13 @@ finished, the strip shows up to three words for it
   come from the context's completion read-out when it has one: about 0.3 ms
   a word on an M-series Mac (optimized build, bundle b34).
 - **Cost:** the word model reads out every form once per sentence context
-  (`WordModel.logProbs(context:allFormsOf:)`: the LSTM's one read-out, kept by
-  the corrector for the last context only and dropped with `forgetContext`),
-  not per key. Each key then scans the prefix's id range for the best few and
+  (`WordModel.readOut`: the LSTM's one read-out, kept by the corrector for the
+  last context only and dropped with `forgetContext`), not per key. The
+  read-out holds what the model computes and reads any form from it: the
+  unigram's value per frequency, the LSTM's value per output class (V + 2), the
+  n-gram's value per form; every form reads as
+  `WordModel.logProbs(context:allFormsOf:)` gives it, bit for bit. Its storage
+  is kept for the next context and released by `forgetContext`. Each key then scans the prefix's id range for the best few and
   runs the corrector's search, ranking edit candidates from the cached
   read-out when present. The corrector also caches the last typed word's
   analysis in memory (dropped with `forgetContext`) so a following commit-key
@@ -5103,8 +5108,10 @@ offers up to three likely next words (`WordCorrecting.nextWords`):
   edit, the trackpad, another field and hiding.
 - **Cost** (bundle b34, optimized build on an M-series Mac, 110 word
   boundaries of invented messages): at the space, the model's step, its
-  read-out of every form and the scan take median 1.47 ms (p95 1.66 ms); the
-  read-out is cached for the context (`WordCorrecting.forgetContext` drops it
+  read-out and the scan take median 1.47 ms (p95 1.66 ms); the scan reads only
+  the LSTM's model words when no rare form can reach the floor ("<unk>"'s
+  probability times the largest rare form's share below it); the read-out is
+  cached for the context (`WordCorrecting.forgetContext` drops it
   on hiding), so the next word's first letter then takes 0.02 ms instead of
   1.42 ms. The space adds about 0.08 ms to a word boundary, and no memory.
 

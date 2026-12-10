@@ -101,6 +101,7 @@ struct SorelloIOSTests {
             ("ModelLoadSlot", ModelLoadSlotTests.tests),
             ("BundleModelLoader", BundleModelLoaderTests.tests),
             ("TypingModelMemoryPolicy", TypingModelMemoryPolicyTests.tests),
+            ("TypingMemory", TypingMemoryTests.tests),
             ("HostSessionLock", HostSessionLockTests.tests),
             ("HostSessionLockLatch", HostSessionLockLatchTests.tests),
             ("HostSessionNote", HostSessionNoteTests.tests),
