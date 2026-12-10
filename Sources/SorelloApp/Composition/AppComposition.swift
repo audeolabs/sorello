@@ -252,7 +252,9 @@ final class AppComposition {
             }
         }
 
-        // Last, since a meeting's readiness asks the shell, through `navigation`, to bring the main window back.
+        // Last, since a meeting's readiness asks the shell, through `navigation`, to bring the main window back. As
+        // General's Allow does, the window comes back once the microphone's prompt is answered, and the session reads
+        // the answer.
         let meeting = meetingPlatform.map { meetingPlatform in
             let microphone = platform.microphone, screen = meetingPlatform.permission
             return MeetingRuntime(
@@ -266,7 +268,10 @@ final class AppComposition {
                         await MeetingNeeds.check(engine: runtime?.engine ?? .preparing,
                                                  modelFitsThisMac: modelFitsThisMac, microphone: microphone,
                                                  screenRecording: screen,
-                                                 bringBack: { self?.navigation.bringBack(.main) })
+                                                 microphoneAnswered: {
+                                                     runtime?.refreshMicrophoneAccess()
+                                                     self?.navigation.bringBack(.main)
+                                                 })
                     },
                     clock: platform.clock, date: { Date() }),
                 // The microphone a dictation started now would record from, and the user's rules.
@@ -370,10 +375,10 @@ final class AppComposition {
             }
             Task {
                 async let idle: Void = inserter.waitUntilIdle()
-                await meeting?.shutdown()
-                await notes?.quitting()
-                await voice?.saved()
-                await idle
+                async let released: Void? = meeting?.shutdown()
+                async let quit: Void? = notes?.quitting()
+                async let saved: Void? = voice?.saved()
+                _ = await (idle, released, quit, saved)
                 finish()
             }
             Task {
@@ -412,18 +417,17 @@ final class AppComposition {
                 if meeting.state.capture != .idle { voice.cancelEnrollment() }
             })
         }
-        // Turning meeting transcripts off stops hearing, waits until the microphone and the stream are released, and
-        // forgets the transcript (ARCHITECTURE.md, section 15). Turning them on starts nothing.
+        // Turning meeting transcripts off stops hearing and forgets the transcript at once (ARCHITECTURE.md, section 15).
+        // Nothing waits for the release, which the runtime finishes by itself, so a late step can never reach a meeting
+        // started after it. Turning them on starts nothing.
         if let meeting {
             var meetingsOn = settings.meetingTranscripts
             following.append(Following {
                 let on = settings.meetingTranscripts
                 defer { meetingsOn = on }
                 guard meetingsOn && !on else { return }
-                Task {
-                    await meeting.shutdown()
-                    meeting.clear()
-                }
+                meeting.stop()
+                meeting.clear()
             })
         }
         // The shortcuts the monitor matches follow the settings.

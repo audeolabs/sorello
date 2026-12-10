@@ -18,8 +18,13 @@ final class FakeMeetingCapturing: MeetingAudioCapturing {
         let audio: AsyncStream<MeetingAudio>
         private let continuation: AsyncStream<MeetingAudio>.Continuation
         private let stops = Mutex(0)
+        private let stopHeld = Mutex(false)
 
         init() { (audio, continuation) = AsyncStream.makeStream() }
+
+        /// Its release waits for `releaseStop()`, as a slow ScreenCaptureKit stop would.
+        func holdStop() { stopHeld.withLock { $0 = true } }
+        func releaseStop() { stopHeld.withLock { $0 = false } }
 
         /// Whether it was stopped, which releases it.
         var stopped: Bool { stops.withLock { $0 } > 0 }
@@ -32,21 +37,27 @@ final class FakeMeetingCapturing: MeetingAudioCapturing {
 
         func stop() async {
             stops.withLock { $0 += 1 }
+            while stopHeld.withLock({ $0 }) { try? await Task.sleep(for: .milliseconds(5)) }
             continuation.finish()
         }
     }
 
     private let state = Mutex<(captures: [Capture], requests: [MeetingCaptureRequest])>(([], []))
+    private let startsHeld = Mutex(false)
 
     var captures: [Capture] { state.withLock { $0.captures } }
     var requests: [MeetingCaptureRequest] { state.withLock { $0.requests } }
+    /// A start hangs, deaf to cancellation, until this is false again, as one stuck in ScreenCaptureKit would.
+    var holdsStarts: Bool {
+        get { startsHeld.withLock { $0 } }
+        set { startsHeld.withLock { $0 = newValue } }
+    }
 
     func start(_ request: MeetingCaptureRequest) async throws(MeetingCaptureFailure) -> any MeetingAudioCapture {
+        state.withLock { $0.requests.append(request) }
+        while holdsStarts { try? await Task.sleep(for: .milliseconds(5)) }
         let capture = Capture()
-        state.withLock {
-            $0.captures.append(capture)
-            $0.requests.append(request)
-        }
+        state.withLock { $0.captures.append(capture) }
         return capture
     }
 }
@@ -183,7 +194,7 @@ private let twoLines = liveEvents + [.turnBegan(id: 1, attempt: 1, speaker: .the
                        screen: FakeScreenPermission) async -> (MeetingReadiness, broughtBack: Int) {
         var broughtBack = 0
         let readiness = await MeetingNeeds.check(engine: engine, modelFitsThisMac: fits, microphone: microphone,
-                                                 screenRecording: screen, bringBack: { broughtBack += 1 })
+                                                 screenRecording: screen, microphoneAnswered: { broughtBack += 1 })
         return (readiness, broughtBack)
     }
 
@@ -230,11 +241,28 @@ private let twoLines = liveEvents + [.turnBegan(id: 1, attempt: 1, speaker: .the
         #expect(microphone.requests == asks && screen.requests == 0 && back == broughtBack)
     }
 
+    /// Its prompt, or System Settings, shows after the request has returned, so the window is not brought over it.
     @Test(arguments: [(true, MeetingReadiness.ready), (false, .blocked(.screenRecording))])
-    func screenRecordingNotGrantedIsAskedFor(grants: Bool, expected: MeetingReadiness) async {
+    func screenRecordingNotGrantedIsAskedForWithoutBringingTheWindowOverIt(grants: Bool,
+                                                                          expected: MeetingReadiness) async {
         let microphone = ScriptedMicrophone(.granted), screen = screen(granted: false, grants: grants)
         let (readiness, broughtBack) = await check(microphone: microphone, screen: screen)
-        #expect(readiness == expected && screen.requests == 1 && broughtBack == 1)
+        #expect(readiness == expected && screen.requests == 1 && broughtBack == 0)
+    }
+
+    /// The Mac locked while the microphone's prompt waited: the attempt was abandoned, so once the prompt is
+    /// answered the check stops there.
+    @Test func aCancelledCheckStopsOnceTheMicrophoneIsAnswered() async {
+        let microphone = AskingMicrophone(), screen = screen(granted: false, grants: true), answered = SystemLog()
+        let check = Task { @MainActor in
+            await MeetingNeeds.check(engine: .ready, modelFitsThisMac: true, microphone: microphone,
+                                     screenRecording: screen, microphoneAnswered: { answered.grants += 1 })
+        }
+        await eventually { microphone.requests == 1 }
+        check.cancel()
+        microphone.answer(.granted)
+        _ = await check.value
+        #expect(screen.requests == 0 && answered.grants == 0)
     }
 
     @Test func bothAskedForBringTheWindowBackOnceTheyHaveAnswered() async {
@@ -288,6 +316,19 @@ private let twoLines = liveEvents + [.turnBegan(id: 1, attempt: 1, speaker: .the
         #expect(try await voices.transcribe(turn, speaker: .me) == "a retried transcript")
         #expect(runtime.sessions == [.init(micID: "built-in", separateOverlaps: true)])
         #expect(speech.retries == 1 && speech.opened.isEmpty)
+    }
+
+    /// No report is made for a meeting's turn, so its audio is not kept and worked on after its text arrives.
+    @Test func meMakesNoReport() async throws {
+        let directory = try TemporaryDirectory(), speech = FakeSpeech()
+        let (deps, runtime) = onlyMyVoice(directory.url)
+        runtime.queue(VoiceIsolationReport(rawSamples: turn, micID: "built-in", decision: .passRaw,
+                                           candidateEmbedding: FakeEmbedder.voice, isPureForAdaptation: true),
+                      deferred: true)
+        let voices = MeetingVoices(speech: speech, isolation: deps, activation: Self.activation(true))
+        #expect(try await voices.transcribe(turn, speaker: .me) == "a retried transcript")
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(runtime.sessions.count == 1 && runtime.held == 0)
     }
 
     @Test func aTurnThatIsNotTheUsersVoiceComesBackEmpty() async throws {
@@ -375,13 +416,39 @@ private let twoLines = liveEvents + [.turnBegan(id: 1, attempt: 1, speaker: .the
         #expect(rig.opened == [.meeting])
     }
 
-    @Test func aBlockedStartShowsItsProblemAndBringsTheWindowBackAfterAsking() async throws {
+    /// Screen Recording's prompt shows after its request returns, so the window stays where it is.
+    @Test func aBlockedStartShowsItsProblemWithoutCoveringTheSystemsPrompt() async throws {
         let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
         let rig = MeetingRig(directory.url, suite.defaults)
         rig.permission.granted = false
         rig.screen.perform(.start)
         await eventually { rig.screen.stage == .empty && rig.screen.problem == .screenRecording }
-        #expect(rig.permission.requests == 1 && rig.broughtBack == [.main] && rig.capturing.captures.isEmpty)
+        #expect(rig.permission.requests == 1 && rig.broughtBack.isEmpty && rig.capturing.captures.isEmpty)
+    }
+
+    /// Once the microphone's prompt is answered, the window comes back and the app knows the answer, as General's
+    /// Allow does.
+    @Test func theMicrophoneAskedForBringsTheWindowBackAndIsReadAgain() async throws {
+        let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
+        let rig = MeetingRig(directory.url, suite.defaults, microphone: ScriptedMicrophone(.unknown))
+        _ = try await rig.live()
+        #expect(rig.broughtBack == [.main])
+        await eventually { rig.app.runtime.microphone == .granted }
+    }
+
+    /// The Mac locked while the microphone's prompt waited: nothing more is asked once it is answered.
+    @Test func anAbandonedStartAsksNothingMoreOnceTheMicrophoneIsAnswered() async throws {
+        let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
+        let microphone = AskingMicrophone()
+        let rig = MeetingRig(directory.url, suite.defaults, microphone: microphone)
+        rig.permission.granted = false
+        rig.screen.perform(.start)
+        await eventually { microphone.requests == 1 }
+        rig.app.relay.handle(.systemInterrupted, at: rig.harness.clock.now)
+        microphone.answer(.granted)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(rig.permission.requests == 0 && rig.broughtBack.isEmpty && rig.capturing.requests.isEmpty)
+        #expect(rig.runtime.state.capture == .idle)
     }
 
     @Test func aMeetingIsWrittenDownCopiedSavedAndCleared() async throws {
@@ -444,6 +511,43 @@ private let twoLines = liveEvents + [.turnBegan(id: 1, attempt: 1, speaker: .the
         #expect(rig.runtime.state.capture == .idle)
         await eventually { !main.showsMeeting && main.section == .labs }
         await eventually { rig.harness.windows.menu.meetingListening == nil }
+    }
+
+    /// Turning it off forgets at once: a release still under way cannot wipe a meeting started after it.
+    @Test func turningItOffCannotWipeALaterMeeting() async throws {
+        let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
+        let rig = MeetingRig(directory.url, suite.defaults)
+        let main = rig.harness.windows.main
+        let first = try await rig.live()
+        first.speak(.them, seconds: 0.6, at: 0)
+        await eventually { rig.runtime.state.meeting?.lines.isEmpty == false }
+        first.holdStop()
+        main.labs.set("meetingTranscripts", false)
+        await eventually { rig.runtime.state.meeting == nil && rig.runtime.state.capture == .idle }
+
+        main.labs.set("meetingTranscripts", true)
+        await eventually { main.showsMeeting && rig.screen.stage == .empty }
+        let second = try await rig.live()
+        second.speak(.me, seconds: 0.6, at: 0)
+        await eventually { rig.runtime.state.meeting?.lines.count == 1 }
+        rig.screen.perform(.stop)
+        await eventually { rig.screen.stage == .stopped && rig.screen.canCopyAndSave }
+        first.releaseStop()
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(rig.runtime.state.meeting?.lines.count == 1 && rig.screen.rows.count == 1)
+    }
+
+    @Test func turningItOffWhileAStartHangsStillForgetsTheTranscript() async throws {
+        let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
+        let rig = MeetingRig(directory.url, suite.defaults)
+        _ = try await rig.heard()
+        rig.capturing.holdsStarts = true
+        rig.screen.perform(.resume)
+        await eventually { rig.capturing.requests.count == 2 }
+        rig.harness.windows.main.labs.set("meetingTranscripts", false)
+        await eventually { rig.runtime.state.meeting == nil && rig.runtime.state.capture == .idle }
+        rig.capturing.holdsStarts = false
+        await eventually { rig.capturing.captures.count == 2 && rig.capturing.captures[1].stopped }
     }
 
     @Test func turningItOnStartsNothing() async throws {

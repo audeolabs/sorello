@@ -2194,8 +2194,9 @@ written from this section; no code is taken from another app.
   (`meetingTranscripts`, section 8, "Windows"). While it is off, the main
   window has no Meeting section, the menu has no Meeting Transcript… row,
   and nothing is captured or asked for.
-- **Turning it off** stops a meeting being heard, waits until the
-  microphone and the stream are released, and forgets the transcript.
+- **Turning it off** stops a meeting being heard and forgets the
+  transcript, at once; the microphone and the stream are released as
+  after Stop.
   The section goes; if it was showing, Labs shows.
 - **No shortcut and no pill.** A meeting is started and stopped only on
   its screen, and never shows on the pill.
@@ -2218,8 +2219,11 @@ written from this section; no code is taken from another app.
      (`CGRequestScreenCaptureAccess`); if it is still not granted, it
      blocks the meeting.
 
-  Then the main window is brought back in front, since the system's
-  prompt may have taken it. Both permissions are needed: there is no way
+  Once the microphone's prompt has been answered, the main window is
+  brought back in front, since the prompt may have taken it. It is not
+  brought back after Screen & System Audio Recording is asked for: that
+  request returns at once, and the system shows its prompt, or System
+  Settings, afterwards, which the window would cover. Both permissions are needed: there is no way
   to hear only one side. Stop, or anything else that abandons the
   attempt ("The meeting's states", rule 4), cancels the check: a
   cancelled check asks for nothing more and brings nothing forward.
@@ -2317,7 +2321,8 @@ Each side is cut into turns on its own, by `TurnDetector`:
   compacted, nothing kept for a correction suggestion, and no
   dictation's kept audio released. Me's audio goes through "Only my
   voice" first when that is on and has a voice; that learns nothing from
-  a meeting and offers nothing. The text then gets spoken numbers and
+  a meeting and offers nothing: no report is computed for the turn, and
+  its audio is let go with its text. The text then gets spoken numbers and
   scientific units as the user's rules say, and none of the other text
   rules: no macro, no "press enter", no spoken delimiter and no prompt
   tag. Nothing said in a meeting is a command. It is trimmed of white
@@ -2460,8 +2465,7 @@ the stream held.
 - **Shutting down.** `shutdown()` stops hearing and returns once the
   microphone and the stream of every capture there was when it was
   called are released, a capture still starting included. A capture
-  started after that is not waited for. Quitting Sorello and turning the
-  experiment off call it.
+  started after that is not waited for. Quitting Sorello calls it.
 
 ### Copy, Save… and Clear…
 

@@ -6,8 +6,8 @@ import VoiceIsolation
 /// A meeting's speech (ARCHITECTURE.md, section 15, "Lines"): each turn transcribed whole, as a Run Log retry is.
 ///
 /// While "Only my voice" is on, Me's turns go through it first: through an isolating engine of the meeting's own, over
-/// the same models and profile, whose activation names no dictation and whose reports are dropped, so a meeting
-/// teaches the profile nothing and offers nothing on the pill. A turn that is not the user's voice comes back empty,
+/// the same models and profile, whose activation names no dictation and which makes no report, so a meeting teaches
+/// the profile nothing, offers nothing on the pill, and lets each turn's audio go with its text. A turn that is not the user's voice comes back empty,
 /// and so leaves no line. This is the only place a meeting touches voice isolation.
 nonisolated struct MeetingVoices: MeetingSpeech {
     private let speech: any AppSpeech
@@ -29,7 +29,7 @@ nonisolated struct MeetingVoices: MeetingSpeech {
                     return now
                 },
                 sessionFactory: { runtime.makeSession(micID: $0, separateOverlaps: $1, profile: profile) },
-                onReport: { _ in })
+                onReport: nil)
         }
     }
 
