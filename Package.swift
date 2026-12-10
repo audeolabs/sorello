@@ -44,13 +44,15 @@ let package = Package(
                 swiftSettings: strict),
 
         // macOS.
+        .target(name: "VoiceIsolation", dependencies: ["DictationCore"],
+                cSettings: [.define("ACCELERATE_NEW_LAPACK")], swiftSettings: strict),
         .target(name: "SorelloUI", dependencies: ["DesignCore"], swiftSettings: mainActor),
         .target(name: "MacPlatform", dependencies: ["DictationCore", "DictionaryKit", "DesignCore", "ScreenNotes"],
                 swiftSettings: strict),
         .target(
             name: "SorelloApp",
             dependencies: ["DictationCore", "TextRules", "DictionaryKit", "DesignCore", "SpeechEngine", "Persistence",
-                           "FileTranscription", "SorelloUI", "MacPlatform", "ScreenNotes",
+                           "FileTranscription", "SorelloUI", "MacPlatform", "ScreenNotes", "VoiceIsolation",
                            .product(name: "Sparkle", package: "Sparkle")],
             swiftSettings: mainActor
         ),
@@ -82,11 +84,12 @@ let package = Package(
                                    "TextRules", "DictationCore", "TestSupport"],
                     swiftSettings: strict),
         .testTarget(name: "MacPlatformTests", dependencies: ["MacPlatform", "DictationCore", "DictionaryKit", "TestSupport"], swiftSettings: strict),
+        .testTarget(name: "VoiceIsolationTests", dependencies: ["VoiceIsolation", "DictationCore", "TestSupport"], swiftSettings: strict),
         .testTarget(name: "SorelloUITests", dependencies: ["SorelloUI", "DesignCore", "TestSupport"], swiftSettings: strict),
         .testTarget(name: "SorelloAppTests",
                     dependencies: ["SorelloApp", "DictationCore", "TextRules", "DictionaryKit", "DesignCore",
                                    "SpeechEngine", "Persistence", "FileTranscription", "SorelloUI", "MacPlatform",
-                                   "ScreenNotes", "TestSupport"],
+                                   "ScreenNotes", "VoiceIsolation", "TestSupport"],
                     swiftSettings: strict),
     ],
     swiftLanguageModes: [.v6]

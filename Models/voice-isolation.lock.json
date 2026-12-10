@@ -1,0 +1,15 @@
+{
+  "model": "sorello-voice-isolation-1",
+  "manifest": "bundle.json",
+  "source": "https://huggingface.co/audeolabs/sorello-voice-isolation-coreml/resolve/e05c0da90b1634d32b2c5607939b0cc9a80fa286",
+  "builds": [
+    {
+      "directory": "macos26",
+      "manifest_sha256": "a6467ce14dd5c9bc422f613180d1b8016efec168002044fbe8895d47f94ba371",
+      "bytes": 137384470,
+      "requires": {
+        "macos": "26.0"
+      }
+    }
+  ]
+}

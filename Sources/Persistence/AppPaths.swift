@@ -46,6 +46,15 @@ public struct AppPaths: Sendable, Equatable {
     /// Screen notes, one folder each (`ScreenNoteStore`, ARCHITECTURE.md, section 14).
     public var screenNotesDirectory: URL { root.appendingPathComponent("ScreenNotes", isDirectory: true) }
 
+    /// Experimental Labs voice-isolation speaker profile (`VoiceIsolation`, local-only, `0600`, excluded from backup).
+    public var voiceProfileFile: URL { root.appendingPathComponent("voice-profile.json", isDirectory: false) }
+
+    /// Experimental Labs directory for pin-verified voice-isolation Core ML models. Kept outside `modelsDirectory`
+    /// because `SpeechEngine`'s `ModelStore` garbage-collects unknown entries inside `Models/`.
+    public var voiceIsolationModelsDirectory: URL {
+        root.appendingPathComponent("VoiceIsolationModels", isDirectory: true)
+    }
+
     /// Creates `root` if it is missing and makes it readable by the user only. Called once at launch, before any
     /// store writes; each store also creates the directory it writes into.
     public func prepare() throws {

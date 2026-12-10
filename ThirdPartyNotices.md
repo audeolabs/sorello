@@ -8,6 +8,24 @@ The speech model, kea-b-0.1, is a 1-bit derivative of NVIDIA Parakeet v2, licens
 licence, NVIDIA's attribution, the training-data attribution and the MIT licence of the adapted inference code
 are in `Resources/ModelNotices` and ship inside the app.
 
+## Voice isolation models (Mac Labs)
+
+The optional "Only my voice" experiment in Labs uses three on-device Core ML models and an AS-Norm cohort that
+are downloaded only on demand from Labs and never included in the standard app bundle or the speech model
+download:
+
+- `pyannote/segmentation-3.0` (https://huggingface.co/pyannote/segmentation-3.0), Copyright (c) 2020 CNRS, MIT
+  License.
+- `Wespeaker/wespeaker-voxceleb-resnet34-LM` (https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM),
+  CC-BY-4.0.
+- `alibabasglab/MossFormer2_SS_16K` (https://huggingface.co/alibabasglab/MossFormer2_SS_16K, ClearerVoice-Studio),
+  Apache License 2.0.
+- AS-Norm impostor cohort: 40 speaker mean embeddings derived from LibriSpeech `dev-clean` (OpenSLR SLR12,
+  https://www.openslr.org/12), CC-BY-4.0.
+
+Their full attribution and licence texts are in `Resources/VoiceIsolationNotices` (with CC-BY-4.0 in
+`Resources/ModelNotices/LICENSE`) and ship inside the Mac app.
+
 ## Urbanist
 
 The display typeface is Urbanist Medium, Copyright 2024 The Urbanist Project Authors

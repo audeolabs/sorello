@@ -60,6 +60,21 @@ struct ModelPinTests {
         #expect(pin.build(for: try Self.iPhone("18.6")) == nil)
     }
 
+    /// The optional Mac Labs voice-isolation pin reads, gives this Mac its `macos26` build, stays separate from the
+    /// standard speech model pin, and never targets iOS.
+    @Test func theVoiceIsolationPinReadsAndNeverTargetsIOS() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Models/voice-isolation.lock.json")
+        let pin = try ModelPin(contentsOf: file)
+        #expect(pin.model == "sorello-voice-isolation-1")
+        let build = try #require(pin.build(for: .current()))
+        #expect(build.directory == "macos26")
+        #expect(build.bytes == 137_384_470)
+        #expect(pin.build(for: try Self.mac("15.7")) == nil)
+        #expect(pin.build(for: try Self.iPhone("26.0")) == nil)
+        #expect(pin.builds.allSatisfy { $0.minimumIOS == nil })
+    }
+
     /// The tests run on a Mac, which describes itself as one.
     @Test func thisMacDescribesItselfAsAMac() {
         #expect(MacDescription.current().platform == .macOS)

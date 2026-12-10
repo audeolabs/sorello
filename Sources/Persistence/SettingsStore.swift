@@ -70,6 +70,16 @@ public final class SettingsStore {
         didSet { Keys.soundsLike.write(soundsLike, to: defaults) }
     }
 
+    /// Filter out TV and other voices using a local voice profile. A Mac Labs experiment, off by default.
+    public var onlyMyVoice: Bool {
+        didSet { Keys.onlyMyVoice.write(onlyMyVoice, to: defaults) }
+    }
+
+    /// Separate overlapping voices with MossFormer2 while `onlyMyVoice` is on. On by default.
+    public var separateOverlappingVoices: Bool {
+        didSet { Keys.separateOverlappingVoices.write(separateOverlappingVoices, to: defaults) }
+    }
+
     /// A trailing "press enter" presses Return after the paste. Off by default.
     public var pressEnterCommand: Bool {
         didSet { Keys.pressEnterCommand.write(pressEnterCommand, to: defaults) }
@@ -130,6 +140,8 @@ public final class SettingsStore {
         spokenDelimiters = Keys.spokenDelimiters.read(from: defaults)
         spokenUnits = Keys.spokenUnits.read(from: defaults)
         soundsLike = Keys.soundsLike.read(from: defaults)
+        onlyMyVoice = Keys.onlyMyVoice.read(from: defaults)
+        separateOverlappingVoices = Keys.separateOverlappingVoices.read(from: defaults)
         pressEnterCommand = Keys.pressEnterCommand.read(from: defaults)
         doubleTap = Keys.doubleTap.read(from: defaults)
         promptTag = Keys.promptTag.read(from: defaults)
@@ -180,6 +192,8 @@ enum Keys {
     static let spokenDelimiters = PlainKey("spokenDelimiters", default: false)
     static let spokenUnits = PlainKey("spokenUnits", default: false)
     static let soundsLike = PlainKey("soundsLike", default: false)
+    static let onlyMyVoice = PlainKey("onlyMyVoice", default: false)
+    static let separateOverlappingVoices = PlainKey("separateOverlappingVoices", default: true)
     static let pressEnterCommand = PlainKey("pressEnterCommand", default: false)
     static let doubleTap = PlainKey<DoubleTapAction>("doubleTap", default: .handsFree)
     static let promptTag = PlainKey("promptTag", default: "[dictated]")

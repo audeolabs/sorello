@@ -1244,24 +1244,26 @@ version are read from the bundle, never written in code.
 
 A reviewer checks every change against these.
 
-1. Two connections: the model and updates. Sorello opens a network
+1. Two connections: the models and updates. Sorello opens a network
    connection to download its speech model (section 5, "Getting the
-   model"), only when the user asks for it, and to check its update feed
-   and download an update (section 6, "Updates"). Neither sends anything
-   about the user, the Mac or what was dictated: the server learns the
-   address the request came from, which build of the model was asked for
-   and, for an update, the app's name and version. Nothing downloaded is
-   used before it is verified: the model against the pin's SHA-256, an
-   update against the signing key in the app. `URLSession` is named in
+   model"), or the optional Mac Labs voice-isolation models from
+   `Models/voice-isolation.lock.json`, only when the user asks for each
+   one, and to check its update feed and download an update (section 6,
+   "Updates"). Neither sends anything about the user, the Mac or what was
+   dictated: the server learns the address the request came from, which
+   build of the model was asked for and, for an update, the app's name
+   and version. Nothing downloaded is used before it is verified: each
+   model bundle against its pin's SHA-256 and every file in its manifest,
+   an update against the signing key in the app. `URLSession` is named in
    one source file, `Sources/SpeechEngine/ModelDownloader.swift`, which
    is compiled for the Mac only: the iPhone app opens no connection and
    holds no networking code (section 13). An update's connections are
    Sparkle's, which one source file imports,
    `Sources/SorelloApp/Adapters/SparkleUpdater.swift`. No other source
-   opens a connection, and no source names a host: the model's address
-   is in `Models/model.lock.json` and the feeds' are in
-   `Config/identity.conf`. The `sorello` command opens none: it never
-   downloads the model, and links no updater.
+   opens a connection, and no source names a host: model addresses are in
+   `Models/model.lock.json` and `Models/voice-isolation.lock.json`, and
+   the feeds' are in `Config/identity.conf`. The `sorello` command opens
+   none: it never downloads any model, and links no updater.
 2. No content in logs. Diagnostics go through one type, `Diagnostics`,
    whose events are a compile-time name and numbers. `print`, `NSLog`,
    `os_log` and `Logger` are not used elsewhere in `Sources`, except in
@@ -1275,7 +1277,10 @@ A reviewer checks every change against these.
    one at a time. A file transcribed on the Transcribe screen or by the
    command is read where it is, and its text is held in memory only
    (section 5, "Transcribing a file"). Clearing the Run Log deletes its own and makes the app forget the last
-   dictation and any audio kept for a correction suggestion. What a
+   dictation and any audio kept for a correction suggestion. Labs'
+   "Only my voice" stores only speaker embeddings (never raw audio) in
+   `Application Support/<bundle id>/voice-profile.json` (`0600`, excluded
+   from backup); Forget My Voice deletes it. What a
    destination app, a backup or a clipboard manager keeps is outside
    Sorello's control.
 4. Accessibility is used to post the paste, read the 16 units around the
@@ -1347,7 +1352,13 @@ Review does.
   (section 5). `SORELLO_MODEL_DIR` is for a build that should carry the
   model and never download it. It points at a local copy; the build
   checks that copy's manifest against the pin's builds and every file
-  against the manifest before copying it in, and fails otherwise.
+  against the manifest before copying it in, and fails otherwise. The
+  optional Mac Labs voice-isolation models have a separate pin
+  (`Models/voice-isolation.lock.json`), separate notices
+  (`Resources/VoiceIsolationNotices`), and a separate store
+  (`Application Support/<bundle id>/VoiceIsolationModels`): they are
+  never in the standard app bundle, the standard speech model download,
+  or the iPhone app, and download only when the user asks in Labs.
 - A bundled app loads its fonts, icon, pin and notices only from its own
   bundle, and its model only from the store. The repository's `Resources`
   directory and the `SORELLO_RESOURCES` override are used only by tests
