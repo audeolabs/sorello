@@ -1,30 +1,38 @@
 import Foundation
 
 /// Writes a unit right after a number as Nature writes it, whether it was said as a word or the recognizer wrote a
-/// symbol: "5 milliliters" and "5 mL" → "5 ml", "10 microns" → "10 μm", "37 degrees C" → "37 °C", "1 mg per
-/// milliliter" and "1 mg/mL" → "1 mg ml⁻¹". A Labs experiment, off unless the user turns it on (ARCHITECTURE.md,
-/// section 1, "Rules, not a language model").
+/// symbol: "5 milliliters" and "5 ml" → "5 mL", "10 microns" → "10 μm", "37 degrees C" → "37 °C", "1 mg per
+/// milliliter" and "1 mg/mL" → "1 mg mL⁻¹", "three kilojoules" → "3 kJ". A Labs experiment, off unless the user
+/// turns it on (ARCHITECTURE.md, section 1, "Rules, not a language model").
 ///
 /// The style is Nature's, the journal with the highest impact factor of those compared (Nature, Science, JACS): one
-/// space between number and unit, a lowercase litre ("ml", "μl"), the Greek letter mu, "h", "min" and "s" for
-/// time, negative exponents for "per" ("mg ml⁻¹", "m s⁻²"), and the minus sign below zero ("−80 °C").
+/// space between number and unit, the Greek letter mu, "h", "min" and "s" for time, negative exponents for "per"
+/// ("mg mL⁻¹", "m s⁻²"), and the minus sign below zero ("−80 °C"). The litre is the exception: a capital L ("mL",
+/// "μL"), the SI's other symbol for it and the one the recognizer, ACS journals and NIST write.
 ///
 /// - The number is digits as the number rule writes them ("2.5", ".5", "10,000", "5 million"), not part of a longer
 ///   run of letters, digits or dots ("v2", "1.2.3"), and not a price or a clock time ("$5", "3:05").
 /// - With `numberWords`, a number said in words right before the unit is written in digits, whatever its size,
-///   because a symbol takes digits: "twenty five milliliters" → "25 ml", "a hundred and five meters" → "105 m",
+///   because a symbol takes digits: "twenty five milliliters" → "25 mL", "a hundred and five meters" → "105 m",
 ///   "point oh five grams" → "0.05 g". The words are the run of number words before the unit, past spaces and tabs
 ///   only; a run that is not one number ("two oh five") stays as it is. "mole", "molar", "hour", "minute" and
 ///   "second" are everyday words too ("two moles on her arm", "give me one minute"), so they count only after
-///   digits, which is how the recognizer writes a timing ("2 hours").
+///   digits, which is how the recognizer writes a timing ("2 hours"). So does a written symbol without a prefix
+///   ("a hundred K a year", "two min values"); one with a prefix is a unit after words too ("one mg" → "1 mg").
 /// - A range before the unit has both ends in digits: "two to five", "two through five", "two or three", and
 ///   "between two and five".
 /// - The unit follows the number after spaces or tabs, which become one space; "°C" may follow it directly. A
 ///   spoken unit is matched in either spelling, singular or plural, in any case; a written symbol only as it is
-///   written ("mL", "µl", "uL", "mcg", "hrs"), so "MG" is not one. It ends where its word ends: "5 metersticks",
-///   "5 meter-long", "2 L.A. trips" and "two M&Ms" stay. The units are length (km, m, cm, mm, μm, nm, Å), volume
-///   (l, ml, μl, nl), mass (kg, g, mg, μg, ng), amount (mol, mmol, μmol, nmol), concentration (M, mM, μM, nM),
-///   temperature (°C, °F, K) and time (h, min, s, ms, μs, ns). "degrees" alone is an angle and stays.
+///   written ("ml", "µL", "uL", "mcg", "hrs", "mv"), so "MG" is not one. It ends where its word ends: "5 metersticks",
+///   "5 meter-long", "2 L.A. trips" and "two M&Ms" stay. "degrees" alone is an angle and stays.
+/// - The units are length (m, "microns", Å), volume (L), mass (g), amount (mol), concentration (M), temperature
+///   (°C, °F, K), time (h, min, s), frequency (Hz), energy (J, eV), power (W), electricity (A, V, Ω, C, F, S),
+///   magnetic field (T), force (N), pressure (Pa, bar), radioactivity and dose (Bq, Gy, Sv), molecular mass (Da) and
+///   sequence length (bp, kb, Mb), each with the SI prefixes it is used with: "kilojoules" → "kJ", "microamps" →
+///   "μA". Six names are everyday words or names too, so they count only with a prefix: "amps", "Teslas",
+///   "grays", "Siemens", "daltons" and "bars" stay, "milliamps" → "mA". The recognizer's own one-letter symbols
+///   for the newer units (V, A, W, J, N, C, F, S, T) are left as written: each is already the symbol, and a
+///   capital after a number is often something else ("grade 5 A", "5 S/N").
 /// - "squared" or "cubed" after a unit is its power ("m²"). "per" and a unit, or a slash and a unit, after the unit
 ///   become a negative exponent: "mg/kg/h" → "mg kg⁻¹ h⁻¹", "meters per second squared" → "m s⁻²".
 /// - Before a temperature, "minus" or "negative", or a hyphen, that does not follow a number is the minus sign, at
@@ -42,13 +50,16 @@ public enum SpokenUnitFormatter {
             guard let symbol = symbol(unit) else { continue }
             let written = symbols.written[unit] != nil
             // A written "K" is as often a thousand ("50 K in revenue") as a kelvin, so it takes no sign.
-            let temperature = symbol == "\u{B0}C" || symbol == "\u{B0}F" || (symbol == "K" && !written)
+            let temperature = ["\u{B0}C", "\u{B0}F", "mK"].contains(symbol) || (symbol == "K" && !written)
             guard let quantity = Quantity(before: match.range(at: 1).location, in: source, numberWords: numberWords,
                                           tight: unit.hasPrefix("\u{B0}") || unit.hasPrefix("\u{BA}"),
                                           temperature: temperature, after: copied),
                   quantity.start >= copied,
                   // The recognizer writes a symbol after digits; after words it is something else ("two min values").
-                  quantity.isDigits || !(written || digitsOnly.contains(unit.lowercased())),
+                  // One with a prefix is plainly a unit ("one mg", "one mcg").
+                  quantity.isDigits
+                      || !(written && !symbols.prefixed.contains(symbol)
+                           || digitsOnly.contains(written ? unit : unit.lowercased())),
                   // "second" is also the ordinal ("2024 second quarter"); as a unit it follows one or a fraction.
                   unit.lowercased() != "second" || quantity.number == "1" || quantity.number.contains(".")
             else { continue }
@@ -67,60 +78,108 @@ public enum SpokenUnitFormatter {
 
     // MARK: Units
 
-    /// Each unit's spoken forms, matched in any case, its written forms, matched as written, and its symbol. "μ" is
-    /// U+03BC, the Greek letter, which Nature mostly sets; "µ" (U+00B5, the micro sign), "u" and "mc" stand for it.
-    private static let units: [(spoken: [String], written: [String], symbol: String)] = [
-        (["kilometer", "kilometers", "kilometre", "kilometres"], ["km"], "km"),
-        (["meter", "meters", "metre", "metres"], ["m"], "m"),
-        (["centimeter", "centimeters", "centimetre", "centimetres"], ["cm"], "cm"),
-        (["millimeter", "millimeters", "millimetre", "millimetres"], ["mm"], "mm"),
-        (["micrometer", "micrometers", "micrometre", "micrometres", "micron", "microns"], ["\u{3BC}m", "\u{B5}m"],
-         "\u{3BC}m"),
-        (["nanometer", "nanometers", "nanometre", "nanometres"], ["nm"], "nm"),
-        (["angstrom", "angstroms", "\u{E5}ngstr\u{F6}m", "\u{E5}ngstr\u{F6}ms"], ["\u{C5}"], "\u{C5}"),
-        (["liter", "liters", "litre", "litres"], ["l", "L"], "l"),
-        (["milliliter", "milliliters", "millilitre", "millilitres"], ["ml", "mL"], "ml"),
-        (["microliter", "microliters", "microlitre", "microlitres"],
-         ["\u{3BC}l", "\u{3BC}L", "\u{B5}l", "\u{B5}L", "ul", "uL"], "\u{3BC}l"),
-        (["nanoliter", "nanoliters", "nanolitre", "nanolitres"], ["nl", "nL"], "nl"),
-        (["kilogram", "kilograms"], ["kg"], "kg"),
-        (["gram", "grams"], ["g"], "g"),
-        (["milligram", "milligrams"], ["mg"], "mg"),
-        (["microgram", "micrograms"], ["\u{3BC}g", "\u{B5}g", "ug", "mcg"], "\u{3BC}g"),
-        (["nanogram", "nanograms"], ["ng"], "ng"),
-        (["mole", "moles"], ["mol"], "mol"),
-        (["millimole", "millimoles"], ["mmol"], "mmol"),
-        (["micromole", "micromoles"], ["\u{3BC}mol", "\u{B5}mol", "umol"], "\u{3BC}mol"),
-        (["nanomole", "nanomoles"], ["nmol"], "nmol"),
-        (["molar"], ["M"], "M"),
-        (["millimolar"], ["mM"], "mM"),
-        (["micromolar"], ["\u{3BC}M", "\u{B5}M", "uM"], "\u{3BC}M"),
-        (["nanomolar"], ["nM"], "nM"),
-        (["degree celsius", "degrees celsius", "degree centigrade", "degrees centigrade", "degree c", "degrees c"],
-         ["\u{B0}C", "\u{BA}C"], "\u{B0}C"),
-        (["degree fahrenheit", "degrees fahrenheit", "degree f", "degrees f"], ["\u{B0}F", "\u{BA}F"], "\u{B0}F"),
-        (["kelvin", "kelvins"], ["K"], "K"),
-        (["hour", "hours"], ["h", "hr", "hrs"], "h"),
-        (["minute", "minutes"], ["min", "mins"], "min"),
-        (["second", "seconds"], ["s", "sec", "secs"], "s"),
-        (["millisecond", "milliseconds"], ["ms"], "ms"),
-        (["microsecond", "microseconds"], ["\u{3BC}s", "\u{B5}s"], "\u{3BC}s"),
-        (["nanosecond", "nanoseconds"], ["ns"], "ns"),
+    /// A unit: its spoken names, its symbol, the prefixes it takes, and how the recognizer writes it.
+    private struct Unit {
+        /// Every spelling, singular and plural, matched in any case.
+        var names: [String]
+        var symbol: String
+        /// The symbols of the prefixes it takes, from `prefixes`.
+        var prefixes: String
+        /// How the recognizer writes it without a prefix, matched as written. With a prefix, the prefix's symbol
+        /// before one of these or before `symbol`.
+        var written: [String]
+        /// Whether `names` count without a prefix: not when they are everyday words or names too ("amps").
+        var bare: Bool
+
+        init(_ names: [String], _ symbol: String, prefixes: String = "", written: [String] = [], bare: Bool = true) {
+            (self.names, self.symbol, self.prefixes, self.written, self.bare) = (names, symbol, prefixes, written, bare)
+        }
+    }
+
+    /// The SI prefixes, said and written. "μ" is U+03BC, the Greek letter, which Nature mostly sets; "µ" (U+00B5,
+    /// the micro sign) and "u" stand for it when written.
+    private static let prefixes: [(name: String, symbol: Character)] = [
+        ("femto", "f"), ("pico", "p"), ("nano", "n"), ("micro", "\u{3BC}"), ("milli", "m"), ("centi", "c"),
+        ("deci", "d"), ("kilo", "k"), ("mega", "M"), ("giga", "G"), ("tera", "T"),
     ]
 
-    /// Spoken forms, lowercased with one space between words, and written forms as written, to their symbols.
-    private static let symbols: (spoken: [String: String], written: [String: String]) = {
-        var spoken: [String: String] = [:], written: [String: String] = [:]
+    /// Written with "u" for "μ", these are words: "5 um", "the 3 us".
+    private static let notMicro: Set<String> = ["um", "us"]
+
+    private static let units: [Unit] = [
+        // No picometre: "pm" is the afternoon.
+        Unit(["meter", "meters", "metre", "metres"], "m", prefixes: "n\u{3BC}mck", written: ["m"]),
+        Unit(["micron", "microns"], "\u{3BC}m"),
+        Unit(["angstrom", "angstroms", "\u{E5}ngstr\u{F6}m", "\u{E5}ngstr\u{F6}ms"], "\u{C5}",
+             written: ["\u{C5}", "\u{212B}"]),
+        Unit(["liter", "liters", "litre", "litres"], "L", prefixes: "n\u{3BC}md", written: ["L", "l"]),
+        Unit(["gram", "grams"], "g", prefixes: "fpn\u{3BC}mk", written: ["g"]),
+        Unit([], "\u{3BC}g", written: ["mcg"]),
+        Unit(["mole", "moles"], "mol", prefixes: "fpn\u{3BC}mk", written: ["mol"]),
+        Unit(["molar"], "M", prefixes: "fpn\u{3BC}m", written: ["M"]),
+        Unit(["degree celsius", "degrees celsius", "degree centigrade", "degrees centigrade", "degree c", "degrees c"],
+             "\u{B0}C", written: ["\u{B0}C", "\u{BA}C"]),
+        Unit(["degree fahrenheit", "degrees fahrenheit", "degree f", "degrees f"], "\u{B0}F",
+             written: ["\u{B0}F", "\u{BA}F"]),
+        Unit(["kelvin", "kelvins"], "K", prefixes: "m", written: ["K"]),
+        Unit(["hour", "hours"], "h", written: ["h", "hr", "hrs"]),
+        Unit(["minute", "minutes"], "min", written: ["min", "mins"]),
+        Unit(["second", "seconds"], "s", prefixes: "fpn\u{3BC}m", written: ["s", "sec", "secs"]),
+        Unit(["hertz"], "Hz", prefixes: "kMGT", written: ["Hz"]),
+        Unit(["joule", "joules"], "J", prefixes: "\u{3BC}mkMG"),
+        Unit(["electronvolt", "electronvolts", "electron volt", "electron volts"], "eV", prefixes: "kMGT",
+             written: ["eV"]),
+        Unit(["watt", "watts"], "W", prefixes: "pn\u{3BC}mkMG"),
+        Unit(["volt", "volts"], "V", prefixes: "n\u{3BC}mkM"),
+        Unit([], "mV", written: ["mv"]),
+        Unit(["ampere", "amperes"], "A", prefixes: "pn\u{3BC}mk"),
+        Unit(["amp", "amps"], "A", prefixes: "pn\u{3BC}mk", bare: false),
+        Unit(["ohm", "ohms"], "\u{3A9}", prefixes: "mkMG", written: ["\u{3A9}", "\u{2126}"]),
+        Unit(["kilohm", "kilohms"], "k\u{3A9}"),
+        Unit(["megohm", "megohms"], "M\u{3A9}"),
+        Unit(["coulomb", "coulombs"], "C", prefixes: "pn\u{3BC}m"),
+        Unit(["farad", "farads"], "F", prefixes: "pn\u{3BC}m"),
+        Unit(["siemens"], "S", prefixes: "n\u{3BC}m", bare: false),
+        Unit(["tesla", "teslas"], "T", prefixes: "n\u{3BC}m", bare: false),
+        Unit(["newton", "newtons"], "N", prefixes: "\u{3BC}mk"),
+        Unit(["pascal", "pascals"], "Pa", prefixes: "mkMG", written: ["Pa"]),
+        Unit(["bar", "bars"], "bar", prefixes: "mk", bare: false),
+        Unit(["becquerel", "becquerels"], "Bq", prefixes: "kMG", written: ["Bq"]),
+        Unit(["gray", "grays"], "Gy", prefixes: "\u{3BC}cm", written: ["Gy"], bare: false),
+        Unit(["sievert", "sieverts"], "Sv", prefixes: "\u{3BC}m", written: ["Sv"]),
+        Unit(["dalton", "daltons"], "Da", prefixes: "kM", written: ["Da"], bare: false),
+        Unit(["base pair", "base pairs"], "bp", written: ["bp"]),
+        // Not written "kb" or "Mb": those are as often data ("10 kb/s").
+        Unit(["kilobase", "kilobases", "kilobase pair", "kilobase pairs"], "kb"),
+        Unit(["megabase", "megabases", "megabase pair", "megabase pairs"], "Mb"),
+    ]
+
+    /// Spoken forms, lowercased with one space between words, and written forms as written, to their symbols; and
+    /// the symbols with a prefix, whose written forms count after a number said in words.
+    private static let symbols: (spoken: [String: String], written: [String: String], prefixed: Set<String>) = {
+        var spoken: [String: String] = [:], written: [String: String] = [:], prefixed: Set<String> = []
         for unit in units {
-            for form in unit.spoken { spoken[form] = unit.symbol }
+            if unit.bare { for name in unit.names { spoken[name] = unit.symbol } }
             for form in unit.written { written[form] = unit.symbol }
+            for prefix in prefixes where unit.prefixes.contains(prefix.symbol) {
+                let symbol = String(prefix.symbol) + unit.symbol
+                prefixed.insert(symbol)
+                for name in unit.names { spoken[prefix.name + name] = symbol }
+                let marks = prefix.name == "micro" ? [prefix.symbol, "\u{B5}", "u"] : [prefix.symbol]
+                for mark in marks {
+                    for form in Set(unit.written + [unit.symbol]) where !notMicro.contains(String(mark) + form) {
+                        written[String(mark) + form] = symbol
+                    }
+                }
+            }
         }
-        return (spoken, written)
+        return (spoken, written, prefixed)
     }()
 
-    /// Spoken units that are everyday words as well, so a number said in words before them is not enough.
+    /// Units that are everyday words as well, so a number said in words before them is not enough: spoken names in
+    /// any case, and "mv", the shell's move, only as written.
     private static let digitsOnly: Set<String> = [
-        "mole", "moles", "molar", "hour", "hours", "minute", "minutes", "second", "seconds",
+        "mole", "moles", "molar", "hour", "hours", "minute", "minutes", "second", "seconds", "mv",
     ]
 
     /// A unit's symbol from its form as matched: a written form exactly, a spoken one in any case with any spaces
@@ -167,9 +226,9 @@ public enum SpokenUnitFormatter {
     /// Every unit's forms as alternatives, longest first so a form never stops inside a longer one: spoken forms in
     /// any case, with any spaces or tabs between two words, then written forms only as written.
     private static let unitPattern: String = {
-        let spoken = units.flatMap(\.spoken).sorted { $0.count > $1.count }
+        let spoken = symbols.spoken.keys.sorted { $0.count > $1.count }
             .map { NSRegularExpression.escapedPattern(for: $0).replacingOccurrences(of: " ", with: "[ \\t]+") }
-        let written = units.flatMap(\.written).sorted { $0.count > $1.count }
+        let written = symbols.written.keys.sorted { $0.count > $1.count }
             .map { NSRegularExpression.escapedPattern(for: $0) }
         return "(?:" + spoken.joined(separator: "|") + "|(?-i:" + written.joined(separator: "|") + "))"
     }()

@@ -58,8 +58,8 @@ public final class SettingsStore {
         didSet { Keys.spokenDelimiters.write(spokenDelimiters, to: defaults) }
     }
 
-    /// Write a unit after a number as Nature writes it, "5 milliliters" and "5 mL" as "5 ml". A Labs experiment, off by
-    /// default.
+    /// Write a unit after a number as journals write it, "5 milliliters" and "5 ml" as "5 mL". A Labs experiment,
+    /// off by default.
     public var spokenUnits: Bool {
         didSet { Keys.spokenUnits.write(spokenUnits, to: defaults) }
     }

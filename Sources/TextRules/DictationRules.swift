@@ -11,8 +11,8 @@ public struct TextRuleOptions: Sendable, Equatable {
     public var spokenNumbers: Bool
     /// Spoken pairs such as "quote … end quote" become punctuation (`SpokenDelimiterFormatter`).
     public var spokenDelimiters: Bool
-    /// A unit after a number is written as Nature writes it, said or written: "5 milliliters" and "5 mL" → "5 ml",
-    /// "1 mg/mL" → "1 mg ml⁻¹" (`SpokenUnitFormatter`). A Labs experiment on the Mac, off unless asked for.
+    /// A unit after a number is written as journals write it, said or written: "5 milliliters" and "5 ml" → "5 mL",
+    /// "1 mg/mL" → "1 mg mL⁻¹" (`SpokenUnitFormatter`). A Labs experiment on the Mac, off unless asked for.
     public var spokenUnits: Bool
     /// Put before a prompt-style dictation so an AI agent reading it knows it was dictated. Trimmed; an empty tag
     /// adds nothing.

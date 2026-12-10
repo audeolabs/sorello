@@ -122,16 +122,19 @@ the ones already there, so use Clear All for that.
 Labs, in Settings, holds experiments: features that work but aren't ready for everyone, and may change or be removed
 in a later version. Each is off until you turn it on, and turning it off puts things back as they were.
 
-- **Scientific units as symbols.** A unit right after a number is written as Nature writes it, whether you said
-  the word or Sorello heard a symbol: "Add five milliliters" and "Add 5 mL" become "Add 5 ml", "twenty five
-  microns" becomes "25 μm", "two milligrams per milliliter" and "2 mg/mL" become "2 mg ml⁻¹", "spin for ten
-  minutes" becomes "spin for 10 min", and "store at minus eighty degrees Celsius" becomes "store at −80 °C". It
-  knows units of length, volume, mass, amount, concentration, temperature and time, and "squared" and "cubed"
-  ("9.8 m s⁻²"). A number said in words before a unit is written in digits, and so are both ends of a range
-  ("between 2 and 5 ml", "−20 to −80 °C"). A unit with no number before it, as in "the meter reading", stays a
-  word, as does "degrees" on its own. "Moles", "molar", "hours", "minutes" and "seconds" after a number said as a
+- **Scientific units as symbols.** A unit right after a number is written as journals write it, whether you said
+  the word or Sorello heard a symbol: "Add five milliliters" and "Add 5 ml" become "Add 5 mL", "twenty five
+  microns" becomes "25 μm", "two milligrams per milliliter" and "2 mg/mL" become "2 mg mL⁻¹", "spin for ten
+  minutes" becomes "spin for 10 min", "three kilojoules per mole" becomes "3 kJ mol⁻¹", and "store at minus eighty
+  degrees Celsius" becomes "store at −80 °C". The style is Nature's, with a capital L for the litre. It knows the
+  SI units labs use most, with their prefixes (kHz, mV, μA, kPa, MBq), and others they use beside them:
+  ångströms, molar, degrees Celsius and Fahrenheit, hours and minutes, electronvolts, daltons, base pairs and
+  bar. It also knows "squared" and "cubed" ("9.8 m s⁻²"). A number said in words before a unit is written in digits, and so are both ends of a
+  range ("between 2 and 5 mL", "−20 to −80 °C"). A unit with no number before it, as in "the meter reading", stays
+  a word, as does "degrees" on its own. "Moles", "molar", "hours", "minutes" and "seconds" after a number said as a
   word also stay, because they are everyday words too ("give me one minute"); after digits ("2 hours") they become
-  symbols. With "Numbers as digits" off, only numbers already in digits count.
+  symbols. "Amps", "Teslas", "grays", "Siemens", "daltons" and "bars" stay unless they have a prefix
+  ("milliamps" becomes "mA"). With "Numbers as digits" off, only numbers already in digits count.
 - **Sounds-like spellings.** If Sorello keeps writing a dictionary word wrong in the same way, the Dictionary
   screen lets you add what it writes under "Sounds like", separated by commas: "Sarello, so rello" for Sorello.
   Sorello then listens for those too and writes the word in their place, up to four per word. Don't list an

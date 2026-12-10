@@ -41,10 +41,16 @@ two apps share and what keeps them apart.
   Hold to Talk can be set to start one, in place of a hands-free dictation.
   An experiment in Labs (section 8, "Windows") writes a unit right after
   a number as Nature writes it, whether it was said as a word or the
-  recognizer wrote a symbol: "5 milliliters" and "5 mL" become "5 ml",
-  "twenty five microns" "25 μm", "1 mg/mL" "1 mg ml⁻¹", "minus eighty
-  degrees Celsius" "−80 °C". Nature's style decides because it has the
-  highest impact factor of the journals compared (Nature, Science, JACS).
+  recognizer wrote a symbol: "5 milliliters" and "5 ml" become "5 mL",
+  "twenty five microns" "25 μm", "1 mg/mL" "1 mg mL⁻¹", "minus eighty
+  degrees Celsius" "−80 °C", "three kilojoules" "3 kJ". Nature's style
+  decides because it has the highest impact factor of the journals
+  compared (Nature, Science, JACS), with one exception the owner chose:
+  the litre is a capital L, the SI's other symbol for it and the one the
+  recognizer, ACS journals and NIST write. The units are the SI units labs
+  use most and a few they use beside them (ångström, dalton, base pair,
+  electronvolt, bar), each with the SI prefixes it is used with, so a unit
+  is a row in a table and its prefixed forms follow from it.
   It runs after numbers and before spoken delimiters, and
   `SpokenUnitFormatter` says exactly what it changes. All of these are
   small deterministic rules.
