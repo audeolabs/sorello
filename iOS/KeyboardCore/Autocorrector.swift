@@ -98,6 +98,10 @@ final class Autocorrector: WordCorrecting {
     /// `forgetContext`.
     private var keyMatches = KeyMatches()
     private let channel = Channel()
+    /// The same for a part of a run split with a typo (`typoChoices`) and a reading a merge must beat (`readingChannel`),
+    /// beside the typed word's search.
+    private var spareMatches = KeyMatches()
+    private let spareChannel = Channel()
 
     init(lexicon: WordLexicon, model: WordModel, touch: TapDecoder.TouchModel = .standard, spelling: SpellingTables? = nil,
          guards: AutocorrectGuards = .reference) {
@@ -476,41 +480,84 @@ final class Autocorrector: WordCorrecting {
 
     // MARK: Missed and accidental spaces
 
-    /// A run typed with its space left out, or with the space tapped as a letter (ARCHITECTURE.md, "Word autocorrect",
-    /// Missed spaces): `word` (lowercase) as two lexicon words, "see how" for "seehow", "of the" for "ofbthe", when that
-    /// beats keeping the word by `marginOOV` and the best single-word correction (`bestSplit`). Nil otherwise, or for
-    /// inputs `correct` keeps without looking.
+    /// A run typed with its spaces left out, or with a space tapped as a letter (ARCHITECTURE.md, "Word autocorrect",
+    /// Missed spaces): `word` (lowercase) as two or three lexicon words, "see how" for "seehow", "of the" for "ofbthe", "on the
+    /// way" for "ontheway", "see how" for "seehwo", when that beats keeping the word by its margin and the best single-word
+    /// correction (`bestSplit`). Nil otherwise, or for inputs `correct` keeps without looking.
     func split(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
                params p: AutocorrectParams) -> String? {
         review(context: context, word: word, points: points, keys: keys, params: p, limit: 0).split
     }
 
     /// The fewest letters a run that is split has: 3 letters split into rare pairs or names too easily ("isa", "ina") for
-    /// the 2 more runs of 388 it split right on bundle b33.
+    /// the 2 more runs of 388 it split right on bundle b33. Three-letter runs split only as `shortSplitWords` allow.
     static let splitLength = 4
     /// The odds a split needs against the best single-word correction: any. Both already beat keeping the word, so the
     /// likelier is meant; a margin here let "wasa" become "was" and "lunchon" "luncheon".
     static let splitOverCorrection = 1.0
     /// Single-letter parts a split may have.
     private static let singleLetterWords: Set<String> = ["a", "i"]
+    /// A run of three letters splits only into "a" or "i" and one of these short function words, with its space left out
+    /// ("iam" → "i am", "ina" → "in a", "ofa" → "of a"), and never when typed with a capital (`WordAutocorrect`: "Isa", "Ina").
+    static let shortSplitWords: Set<String> = [
+        "am", "an", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is", "it", "me", "my", "no", "of", "on", "or", "so",
+        "to", "up", "us", "we",
+    ]
+    /// The odds a three-letter run's split needs against keeping the run: 25.
+    static let shortSplitRatio = 25.0
+    /// The fewest letters of a run split into three words ("ontheway" → "on the way"), each a common word
+    /// (`commonFrequency`) with both spaces left out.
+    static let threeWordLength = 6
+    /// The odds a three-word split needs against keeping the run and against the best single-word correction: 20. It must
+    /// also beat the best two-word split.
+    static let threeWordRatio = 20.0
+    /// The probability of a run's second space left out, given its first was: spaces left out come in runs ("ontheway"), so
+    /// the second costs less than the first (`pOmit`). On bundle b34 with `pOmit` twice, "ontheway" after "i am" beat keeping
+    /// it by 5 to 1 and "letmeknow" by 3 to 1.
+    static let secondOmit = 0.1
+    /// The fewest letters of a run split into two common words (`commonFrequency`) with its space left out and a one-edit
+    /// typo in one of them, of at least `typoPartLength` letters ("seehwo" → "see how", "tehgame" → "the game"), tried only
+    /// when no split typed exactly wins.
+    static let typoSplitLength = 6
+    static let typoPartLength = 3
+    /// The odds a split with a typo needs against keeping the run and against the best single-word correction: 10.
+    static let typoSplitRatio = 10.0
+    /// The least lexicon frequency (0–255) of each word in a three-word split or a split with a typo: about the 30,000
+    /// commonest forms of bundle b34's 157,373.
+    static let commonFrequency = 80
 
-    /// The best split of a word outside the lexicon, as "left right", whose score beats `keep` by `marginOOV` and `single`
-    /// (the best single-word correction's score) by `splitOverCorrection`; nil for none. Both parts are lexicon forms typed exactly, each of two letters or more or "a" or
-    /// "i", and not archaic. Its channel is keeping's (every letter matched at its tap), with either an omitted space
-    /// (log `pOmit`) between the parts, or one letter's tap taken as the space bar (match + that tap's touch log
-    /// likelihood at the space bar, in place of the letter's), plus `lmWeight` × (log P(left | the sentence's words) +
-    /// log P(right | those and left)); never the same word twice. Ties go to the first split found (the earlier position,
-    /// an omitted space first). The left words' probabilities come from the context's read-out when it has one, and a left
-    /// word too unlikely to reach the bar on its own is never followed by a model call for the right.
+    /// One word of a reading: its lexicon form and what its letters add to the channel.
+    private typealias Choice = (id: Int, cost: Double)
+
+    /// The best split of a word outside the lexicon (ARCHITECTURE.md, "Word autocorrect", Missed spaces), as its words
+    /// joined by spaces; nil for none.
+    /// - Two words: both lexicon forms typed exactly, each of two letters or more or "a" or "i", not archaic, never the same
+    ///   word twice; a part typed with an apostrophe is that form exactly ("i'mgoing" → "i'm going"). The channel is
+    ///   keeping's (every letter matched at its tap), with either an omitted space (log `pOmit`) between the parts, or one
+    ///   letter's tap taken as the space bar (match + that tap's log likelihood as the space bar, `touchTable`, in place of
+    ///   the letter's). It beats `keep` by `marginOOV` and `single` (the best single-word correction's score) by
+    ///   `splitOverCorrection`; a split with a letter's tap for the space bar also beats the best split keeping every letter
+    ///   by `slipOverLetters`, if that one comes within `slipOverLetters` of the bar. A run of three letters splits only into "a" or "i" and a `shortSplitWords` word, its space
+    ///   left out, by `shortSplitRatio` against keeping it.
+    /// - Three words (at least `threeWordLength` letters), both spaces left out (log `pOmit` + log `secondOmit`), each word
+    ///   common (`commonFrequency`): by `threeWordRatio` against keeping and against the single-word correction, and above
+    ///   the best two-word split.
+    /// - When neither wins, two common words with the space left out and a one-edit typo in one of at least `typoPartLength`
+    ///   letters (at least `typoSplitLength` letters in all): that word's channel as a correction's, by `typoSplitRatio`
+    ///   against keeping and against the single-word correction.
+    /// The score is the channel plus `lmWeight` × each word's log probability after the sentence's words and the words before
+    /// it. Ties go to the first split found (the earlier position, an omitted space first). The first words' probabilities
+    /// come from the context's read-out when it has one, and a reading too unlikely to reach its bar is never followed by a
+    /// model call for the words after it.
     private func bestSplit(_ typed: Typed, known: Bool, search: Search, words: [String], params p: AutocorrectParams,
                            constants: Constants, keep: Double, single: Double) -> String? {
         let n = typed.codes.count
-        guard n >= Self.splitLength, typed.bytes.count == n, !known, p.lmWeight > 0,
-              keep.isFinite, constants.match.isFinite else { return nil }
+        let short = n == 3 && typed.bytes.count == 3
+        guard n >= Self.splitLength || short, !known, p.lmWeight > 0, keep.isFinite, constants.match.isFinite else { return nil }
         // The margin a single-word correction of a word outside the lexicon needs: a split is one more candidate for it.
         // Beat keeping by the margin and the single-word candidate outright.
         let over = single + log(Self.splitOverCorrection)
-        let bar = max(keep + constants.thresholdOOV, over)
+        let bar = max(keep + max(constants.thresholdOOV, short ? log(Self.shortSplitRatio) : -.infinity), over)
         guard bar.isFinite else { return nil }
         var matched = 0.0
         var rows = [Double](repeating: 0, count: n)
@@ -520,55 +567,188 @@ final class Autocorrector: WordCorrecting {
         }
         guard matched.isFinite else { return nil }
         let key = Array(typed.key.utf8)
-        func part(_ range: Range<Int>) -> [Int] {
-            guard range.count >= 1, let node = lexicon.node(ofKey: String(decoding: key[range], as: UTF8.self)) else { return [] }
-            return lexicon.formIDs(ofNode: node).filter { id in
-                !archaicIDs.contains(id) && (range.count > 1 || Self.singleLetterWords.contains(lexicon.form(at: id)))
-            }
+        // Each letter's byte in the typed word: an apostrophe goes with the part of the letter before it.
+        let at = typed.bytes.indices.filter { typed.bytes[$0] != Self.apostrophe }
+        func typedPart(_ lo: Int, _ hi: Int) -> ArraySlice<UInt8> {
+            typed.bytes[(lo == 0 ? 0 : at[lo]) ..< (hi == n ? typed.bytes.count : at[hi])]
         }
-        // (left forms, right forms, channel) of each split, an omitted space or a letter tapped for the space bar.
-        var splits: [(left: [Int], right: [Int], channel: Double)] = []
+        var parts: [Int: [Int]] = [:]
+        // The forms letters lo..<hi may be: lexicon forms of their key, not archaic, of two letters or more or "a" or "i";
+        // the form typed when it was typed with an apostrophe.
+        func part(_ lo: Int, _ hi: Int) -> [Int] {
+            if let known = parts[lo * (n + 1) + hi] { return known }
+            var ids: [Int] = []
+            if hi > lo, let node = lexicon.node(ofKey: String(decoding: key[lo ..< hi], as: UTF8.self)) {
+                let spelled = typedPart(lo, hi)
+                let exact = spelled.contains(Self.apostrophe) ? String(decoding: spelled, as: UTF8.self) : nil
+                ids = lexicon.formIDs(ofNode: node).filter { id in
+                    let form = lexicon.form(at: id)
+                    return !archaicIDs.contains(id) && (hi - lo > 1 || Self.singleLetterWords.contains(form)) && (exact.map { $0 == form } ?? true)
+                }
+            }
+            parts[lo * (n + 1) + hi] = ids
+            return ids
+        }
+        func common(_ ids: [Int]) -> [Choice] {
+            ids.filter { lexicon.frequency(ofFormAt: $0) >= Self.commonFrequency }.map { ($0, 0) }
+        }
+        // Two words: each split's parts and channel, an omitted space or a letter tapped for the space bar (`slipped`).
+        var splits: [(parts: [[Choice]], channel: Double, slipped: Bool)] = []
         for i in 1 ..< n {
-            let left = part(0 ..< i)
+            let left = part(0, i)
             guard !left.isEmpty else { continue }
             if constants.omit.isFinite {
-                let right = part(i ..< n)
-                if !right.isEmpty { splits.append((left, right, matched + constants.omit)) }
+                let right = part(i, n)
+                if !right.isEmpty { splits.append(([left.map { ($0, 0) }, right.map { ($0, 0) }], matched + constants.omit, false)) }
             }
-            if i + 1 < n, search.space[i].isFinite {
-                let right = part(i + 1 ..< n)
-                if !right.isEmpty { splits.append((left, right, matched - rows[i] + constants.match + search.space[i])) }
+            if !short, i + 1 < n, search.space[i].isFinite, at[i + 1] == at[i] + 1 {
+                let right = part(i + 1, n)
+                if !right.isEmpty {
+                    splits.append(([left.map { ($0, 0) }, right.map { ($0, 0) }],
+                                   matched - rows[i] + constants.match + search.space[i], true))
+                }
             }
         }
-        guard !splits.isEmpty else { return nil }
-        // The left words' probabilities, from the context's read-out when it has one.
-        let lefts = Array(Set(splits.flatMap(\.left))).sorted()
-        let leftLogProbs: [Int: Double]
-        if completionContext == words, completion.formCount == lexicon.formCount {
-            leftLogProbs = Dictionary(uniqueKeysWithValues: lefts.map { ($0, completion[$0]) })
-        } else {
-            let values = model.logProbs(context: words, words: lefts.map(lexicon.form(at:)))
-            guard values.count == lefts.count else { return nil }
-            leftLogProbs = Dictionary(uniqueKeysWithValues: zip(lefts, values))
+        if short {
+            // "a" or "i" and a short function word.
+            func allowed(_ choice: Choice) -> Bool {
+                let form = lexicon.form(at: choice.id)
+                return Self.singleLetterWords.contains(form) || Self.shortSplitWords.contains(form)
+            }
+            var kept: [(parts: [[Choice]], channel: Double, slipped: Bool)] = []
+            for split in splits {
+                let forms: [[Choice]] = split.parts.map { $0.filter(allowed) }
+                if forms.allSatisfy({ !$0.isEmpty }) { kept.append((forms, split.channel, split.slipped)) }
+            }
+            splits = kept
         }
-        var best: (form: String, score: Double)?
+        // The best split keeping every letter typed, and the best with a letter taken for the space bar: that one only when
+        // it beats the first by `slipOverLetters` ("socall" stays "so call", not "so all"), as long as the first comes within
+        // that of the bar.
+        let lettersFloor = bar - log(Self.slipOverLetters)
+        var letters: (ids: [Int], score: Double)?
+        var slipped: (ids: [Int], score: Double)?
         for split in splits {
-            for left in split.left {
-                let head = split.channel + p.lmWeight * (leftLogProbs[left] ?? -.infinity)
-                // A model log probability is at most 0: a split whose left word alone falls short cannot win.
-                guard head.isFinite, head >= max(bar, best?.score ?? -.infinity) else { continue }
-                let leftForm = lexicon.form(at: left)
-                let rights = model.logProbs(context: words + [leftForm], words: split.right.map(lexicon.form(at:)))
-                guard rights.count == split.right.count else { continue }
-                for (right, logProb) in zip(split.right, rights) where right != left {
-                    let score = head + p.lmWeight * logProb
-                    if score.isFinite, score >= bar, score > over, score > best?.score ?? -.infinity {
-                        best = (leftForm + " " + lexicon.form(at: right), score)
+            if split.slipped {
+                if let found = bestReading(split.parts, channel: split.channel, words: words, floor: bar,
+                                           above: max(over, slipped?.score ?? -.infinity), params: p) {
+                    slipped = found
+                }
+            } else if let found = bestReading(split.parts, channel: split.channel, words: words, floor: lettersFloor,
+                                              above: letters?.score ?? -.infinity, params: p) {
+                letters = found
+            }
+        }
+        var best = letters.flatMap { $0.score >= bar && $0.score > over ? $0 : nil }
+        if let slipped, slipped.score >= (letters?.score ?? -.infinity) + log(Self.slipOverLetters) { best = slipped }
+        // Three words, both spaces left out.
+        if n >= Self.threeWordLength, constants.omit.isFinite {
+            let floor = max(bar, max(keep, single) + log(Self.threeWordRatio))
+            if floor.isFinite {
+                let channel = matched + constants.omit + log(Self.secondOmit)
+                var three: (ids: [Int], score: Double)?
+                for i in 1 ..< n - 1 {
+                    let left = common(part(0, i))
+                    guard !left.isEmpty else { continue }
+                    for j in i + 1 ..< n {
+                        let middle = common(part(i, j))
+                        guard !middle.isEmpty else { continue }
+                        let right = common(part(j, n))
+                        guard !right.isEmpty else { continue }
+                        if let found = bestReading([left, middle, right], channel: channel, words: words, floor: floor,
+                                                   above: max(over, best?.score ?? -.infinity, three?.score ?? -.infinity), params: p) {
+                            three = found
+                        }
+                    }
+                }
+                if let three { best = three }
+            }
+        }
+        // Two words with a typo in one of them.
+        if best == nil, n >= Self.typoSplitLength, constants.omit.isFinite, typed.bytes.count == n {
+            let floor = max(bar, max(keep, single) + log(Self.typoSplitRatio))
+            if floor.isFinite {
+                for i in 1 ..< n {
+                    let left = common(part(0, i)), right = common(part(i, n))
+                    var options: [(parts: [[Choice]], channel: Double)] = []
+                    if !left.isEmpty, n - i >= Self.typoPartLength {
+                        let fuzzy = typoChoices(typed.codes, i ..< n, search: search, constants: constants)
+                        if !fuzzy.isEmpty { options.append(([left, fuzzy], rows[..<i].reduce(0, +) + constants.omit)) }
+                    }
+                    if !right.isEmpty, i >= Self.typoPartLength {
+                        let fuzzy = typoChoices(typed.codes, 0 ..< i, search: search, constants: constants)
+                        if !fuzzy.isEmpty { options.append(([fuzzy, right], rows[i...].reduce(0, +) + constants.omit)) }
+                    }
+                    for option in options {
+                        if let found = bestReading(option.parts, channel: option.channel, words: words, floor: floor,
+                                                   above: max(over, best?.score ?? -.infinity), params: p) {
+                            best = found
+                        }
                     }
                 }
             }
         }
-        return best?.form
+        return best.map { $0.ids.map(lexicon.form(at:)).joined(separator: " ") }
+    }
+
+    /// The common lexicon forms (`commonFrequency`, not archaic, of two letters or more) one edit from letters `range` of a
+    /// typed key, each with its channel: the correction channel's score of those letters' taps for it.
+    private func typoChoices(_ codes: [Int], _ range: Range<Int>, search: Search, constants: Constants) -> [Choice] {
+        let typed = Array(codes[range])
+        lexicon.keys(within: 1, of: typed, into: &spareMatches)
+        guard spareMatches.matches.contains(where: { $0.distance == 1 && $0.count > 1 }) else { return [] }
+        let table = Array(search.table[range.lowerBound * 26 ..< range.upperBound * 26])
+        let inserted = insertions(table: table, rows: typed.count, layout: search.layout, constants: constants)
+        spareChannel.prepare(typed: typed, edits: 2, longest: spareMatches.longest, table: table, inserted: inserted, spelled: nil,
+                             constants: constants)
+        var choices: [Choice] = []
+        let archaic = archaicIDs
+        spareMatches.codes.withUnsafeBufferPointer { letters in
+            for match in spareMatches.matches where match.distance == 1 && match.count > 1 {
+                let score = spareChannel.score(UnsafeBufferPointer(rebasing: letters[match.start ..< match.start + match.count]))
+                guard score.isFinite else { continue }
+                lexicon.forEachFormID(ofNode: match.node) { id in
+                    guard !archaic.contains(id), lexicon.frequency(ofFormAt: id) >= Self.commonFrequency else { return }
+                    choices.append((id, score))
+                }
+            }
+        }
+        return choices
+    }
+
+    /// The best reading of `parts` in turn after the sentence's `words`: `channel` plus each word's cost plus `lmWeight` ×
+    /// its log probability after the words before it, at least `floor` and above `above`; nil for none. Never the same word
+    /// twice in a row. The first word's probability comes from the context's read-out when it has one; a reading that cannot
+    /// reach the floor or the best so far gets no model call for the words after it.
+    private func bestReading(_ parts: [[Choice]], channel: Double, words: [String], floor: Double, above: Double,
+                             params p: AutocorrectParams) -> (ids: [Int], score: Double)? {
+        // The most the words after each part can still add: their costs above 0 (a model log probability is at most 0).
+        var slack = [Double](repeating: 0, count: parts.count + 1)
+        for index in parts.indices.reversed() {
+            slack[index] = slack[index + 1] + (index + 1 < parts.count ? max(0, parts[index + 1].map(\.cost).max() ?? 0) : 0)
+        }
+        var best: (ids: [Int], score: Double)?
+        func walk(_ index: Int, _ context: [String], _ chosen: [Int], _ score: Double) {
+            let choices = parts[index]
+            let logProbs: [Double]
+            if index == 0, completionContext == words, completion.formCount == lexicon.formCount {
+                logProbs = choices.map { completion[$0.id] }
+            } else {
+                logProbs = model.logProbs(context: context, words: choices.map { lexicon.form(at: $0.id) })
+                guard logProbs.count == choices.count else { return }
+            }
+            for (choice, logProb) in zip(choices, logProbs) where chosen.last != choice.id {
+                let reached = score + choice.cost + p.lmWeight * logProb
+                guard reached.isFinite, reached + slack[index] >= max(floor, above, best?.score ?? -.infinity) else { continue }
+                if index + 1 < parts.count {
+                    walk(index + 1, context + [lexicon.form(at: choice.id)], chosen + [choice.id], reached)
+                } else if reached >= floor, reached > above, reached > best?.score ?? -.infinity {
+                    best = (chosen + [choice.id], reached)
+                }
+            }
+        }
+        walk(0, words, [], channel)
+        return best
     }
 
     /// The highest of `scores` but the word's own form's; −∞ for none.
@@ -578,7 +758,7 @@ final class Autocorrector: WordCorrecting {
         return top
     }
 
-    /// The fewest letters a merged word has.
+    /// The fewest letters a merged word has: three only where `merge` allows a short word.
     static let mergeLength = 4
     /// How much less likely than the space bar a merged letter's key may be under the space tap's touch: 1 in 30. The touch
     /// model's tails flatten out across the space bar (a tap at its bottom is only about e^8 likelier a space than the
@@ -588,69 +768,190 @@ final class Autocorrector: WordCorrecting {
     /// The odds a merge needs against keeping both words: 20. On bundle b33 no pair typed as meant merged at any ratio
     /// from 1 to 1000, and words typed with the space bar for a letter merged alike from 1 to 20 (119 of 123; 117 at 1000).
     static let mergeRatio = 20.0
+    /// The odds a merge across a space that stands for no letter ("to morrow" → "tomorrow"), or a space moved by one letter
+    /// ("th ecar" → "the car"), needs against keeping both words when both are lexicon words; `mergeRatio` when either is
+    /// not.
+    static let knownPairRatio = 100.0
+    /// Two lexicon words often written apart, never merged across a space that stands for no letter ("every day", "may be").
+    static let keptPairs: Set<String> = [
+        "a lot", "a while", "a part", "a way", "a head", "a round", "a long", "a cross", "a side", "a gain", "a live", "a bout",
+        "all ready", "all right", "all together", "all ways", "any body", "any more", "any one", "any place", "any thing",
+        "any time", "any way", "as well", "at least", "back up", "break down", "can not", "check in", "check out", "cut off",
+        "each other", "every body", "every day", "every one", "every thing", "every time", "find out", "follow up", "for ever",
+        "for give", "get away", "give away", "hand out", "in deed", "in side", "in to", "it self", "lay out",
+        "log in", "log on", "log out", "look out", "make up", "may be", "my self", "no body", "no one", "no where", "on to",
+        "out side", "over all", "pick up", "pay back", "run away", "screen shot", "set up", "shut down", "sign in", "sign up",
+        "some body", "some day", "some how", "some one", "some place", "some thing", "some time", "some times", "some what",
+        "some where", "stand by", "stand up", "take off", "take out", "turn out", "up on", "walk through", "wake up",
+        "what ever", "when ever", "where ever", "who ever", "with in", "work out", "your self",
+    ]
 
-    /// Two words typed with a letter's tap landing on the space bar (ARCHITECTURE.md, "Word autocorrect", Accidental
-    /// spaces): `previous`, the space tapped at `space` (key-area points) and `word`, lowercase letters only, as the
-    /// lexicon form `previous` + a letter + `word` ("deli ate" → "delicate", "a out" → "about"), when that beats keeping
-    /// both words, and `previous` with `correction` of `word`, by `mergeRatio`. The letters typed score the same either
-    /// way and cancel, so the merge scores the space tap's touch log likelihood at the letter's key plus `lmWeight` ×
-    /// log P(merged | the sentence's words), and keeping scores its touch log likelihood at the space bar plus `lmWeight`
-    /// × (log P(previous | the words) + log P(word | those and previous)), with log P("<unk>") + `logOOV` for a word
-    /// outside the lexicon. The correction is scored as `word` is, its letters as if typed exactly, which only favours it.
-    /// Ties go to the higher frequency, then the first form. Nil otherwise, for a merged word shorter than `mergeLength`,
-    /// or keys without a space bar.
-    func merge(context: String, previous: String, space: (x: Double, y: Double), word: String, correction: String?,
+    /// Two words typed with a space between them tapped at `space` (ARCHITECTURE.md, "Word autocorrect", Accidental spaces):
+    /// `previous` (lowercase letters, as typed, with its taps' `points`, none or as many as letters) and `word` (lowercase
+    /// letters) as one lexicon word, or as two with the space moved by one letter, when that beats the likelier reading by
+    /// its margin. `shown` is what a commit put in for `previous` at its space, when it corrected it (lowercase; a word, or a
+    /// split's words), and `correction` what a commit would otherwise make of `word`, if anything. The candidates:
+    /// - `previous` + a letter + `word` ("deli ate" → "delicate"), for each letter whose key the space tap is near (its touch
+    ///   at least `mergeTouchFloor` of the space bar's), scored the tap's log likelihood at the letter's key;
+    /// - `previous` + `word` ("to morrow" → "tomorrow"), the space typed for nothing: the space bar's plus log `pInsert`; not a
+    ///   pair in `keptPairs`, or after "a" or "i", when both are lexicon words; a second word of one letter only after one
+    ///   outside the lexicon ("agai n", but not "than k"), and a first word of one letter before a lexicon word as when both
+    ///   are lexicon words ("d inner");
+    /// - the space moved by one letter, both words typed of two letters or more, both sides lexicon forms of two letters or
+    ///   more or "a" or "i" ("th ecar", "thec ar" → "the car"): the space bar's plus log `pTranspose`;
+    /// each plus `lmWeight` × the words' log probabilities after the sentence's words in turn, of `mergeLength` letters or more
+    /// (three when either word is outside the lexicon or a single letter other than "a" and "i"), not archaic. The letters
+    /// typed score the same either way and cancel. A merged word with an apostrophe only when its letters have no form
+    /// without. The readings to beat: `previous` (or `shown`) then `word` (or `correction`, with `wordPoints`, its taps), the
+    /// space at the space bar, a word outside the lexicon log P("<unk>") + `logOOV`; a correction with its channel from the
+    /// taps against keeping the word typed, as a correction is scored (a split's words with their spaces left out; other
+    /// words as if typed exactly, which only favours them). The best candidate
+    /// (ties: one word before two, higher frequency, then the first form) replaces them when it beats the best reading by
+    /// `mergeRatio`, or by `knownPairRatio` for a space typed for nothing or moved when both words are lexicon words (or the
+    /// first is a single letter before a lexicon word, for a space typed for nothing). Nil
+    /// otherwise, or for keys without a space bar.
+    func merge(context: String, previous: String, points: [(x: Double, y: Double)?], shown: String?,
+               space: (x: Double, y: Double), word: String, wordPoints: [(x: Double, y: Double)?], correction: String?,
                keys: [PlacedKey], params p: AutocorrectParams) -> String? {
         guard let first = Typed(previous), let tail = Typed(word), !first.codes.isEmpty, !tail.codes.isEmpty,
-              first.bytes.count == first.codes.count, tail.bytes.count == tail.codes.count,
-              first.codes.count + tail.codes.count + 1 >= Self.mergeLength, p.lmWeight > 0, Constants(p) != nil,
-              space.x.isFinite, space.y.isFinite, let layout = layout(for: keys), let bar = layout.space else { return nil }
+              first.bytes.count == first.codes.count, tail.bytes.count == tail.codes.count, p.lmWeight > 0,
+              let constants = Constants(p), space.x.isFinite, space.y.isFinite, let layout = layout(for: keys),
+              let bar = layout.space else { return nil }
         let likelihoods = layout.decoder.logLikelihoods(x: space.x, y: space.y, keys: layout.keys, pitch: layout.pitch)
         guard likelihoods.count == layout.keys.count, likelihoods[bar].isFinite else { return nil }
-        var ids: [Int] = []
-        var touches: [Double] = []
-        for c in 0 ..< 26 {
+        let headKnown = lexicon.contains(previous), tailKnown = lexicon.contains(word), bothKnown = headKnown && tailKnown
+        let lone = { (part: String) in part.count == 1 && !Self.singleLetterWords.contains(part) }
+        let shortest = !bothKnown || lone(previous) || lone(word) ? 3 : Self.mergeLength
+        // Each candidate: its words (form ids), the space tap's part and the margin it needs.
+        var candidates: [(ids: [Int], touch: Double, threshold: Double)] = []
+        for c in 0 ..< 26 where first.codes.count + tail.codes.count + 1 >= shortest {
             // Only a letter the tap is near: its touch reading at least `mergeTouchFloor` of the space bar's.
             guard let column = layout.columns[c], likelihoods[column].isFinite,
                   likelihoods[column] - likelihoods[bar] >= log(Self.mergeTouchFloor) else { continue }
             let letter = Character(UnicodeScalar(UInt8(ascii: "a") + UInt8(c)))
             guard let node = lexicon.node(ofKey: previous + String(letter) + word) else { continue }
-            for id in lexicon.formIDs(ofNode: node) where !archaicIDs.contains(id) {
-                ids.append(id)
-                touches.append(likelihoods[column])
+            for id in mergedForms(node) {
+                candidates.append(([id], likelihoods[column], log(Self.mergeRatio)))
             }
         }
-        guard !ids.isEmpty else { return nil }
+        let known = log(Self.knownPairRatio)
+        // A second word of one letter only after one outside the lexicon ("agai n", not "than k": "k" was more likely "i"
+        // mistyped); a first word of one letter before a lexicon word as if both were lexicon words ("d inner").
+        let loneFirst = first.codes.count == 1 && tailKnown
+        if first.codes.count + tail.codes.count >= shortest, !(tail.codes.count == 1 && headKnown), constants.insert.isFinite,
+           !(bothKnown || loneFirst) || (!Self.keptPairs.contains(previous + " " + word) && !Self.singleLetterWords.contains(previous)),
+           let node = lexicon.node(ofKey: previous + word) {
+            for id in mergedForms(node) {
+                candidates.append(([id], likelihoods[bar] + constants.insert, bothKnown || loneFirst ? known : log(Self.mergeRatio)))
+            }
+        }
+        if constants.transpose.isFinite, first.codes.count > 1, tail.codes.count > 1 {
+            func forms(_ key: String) -> [Int] {
+                guard let node = lexicon.node(ofKey: key) else { return [] }
+                return lexicon.formIDs(ofNode: node).filter { id in
+                    !archaicIDs.contains(id) && (key.count > 1 || Self.singleLetterWords.contains(lexicon.form(at: id)))
+                }
+            }
+            var moved: [(String, String)] = []
+            if previous.count > 1 { moved.append((String(previous.dropLast()), String(previous.last!) + word)) }
+            if word.count > 1 { moved.append((previous + String(word.first!), String(word.dropFirst()))) }
+            for (left, right) in moved {
+                for a in forms(left) {
+                    for b in forms(right) where a != b {
+                        candidates.append(([a, b], likelihoods[bar] + constants.transpose, bothKnown ? known : log(Self.mergeRatio)))
+                    }
+                }
+            }
+        }
+        guard !candidates.isEmpty else { return nil }
         let words = Self.sentenceWords(context)
-        let merged = model.logProbs(context: words, words: ids.map(lexicon.form(at:)))
-        let headKnown = lexicon.contains(previous), tailKnown = lexicon.contains(word)
-        let heads = model.logProbs(context: words, words: [headKnown ? previous : Self.unknown])
-        let tails = model.logProbs(context: words + [previous], words: [tailKnown ? word : Self.unknown])
-        guard merged.count == ids.count, let headLogProb = heads.first, let tailLogProb = tails.first else { return nil }
-        let head = likelihoods[bar] + p.lmWeight * headLogProb + (headKnown ? 0 : p.logOOV)
-        var keep = head + p.lmWeight * tailLogProb + (tailKnown ? 0 : p.logOOV)
-        // The word's correction (one word, or a split's two in turn), scored as if its letters had been typed: at least
-        // its own score.
-        if let correction {
-            var context = words + [previous]
-            var reading = head
-            for part in correction.split(separator: " ").map(String.init) {
-                let known = lexicon.contains(part)
-                reading += p.lmWeight * (model.logProbs(context: context, words: [known ? part : Self.unknown]).first ?? -.infinity)
-                    + (known ? 0 : p.logOOV)
+        // Each candidate's first word, in one model call.
+        let firstIDs = Array(Set(candidates.map { $0.ids[0] })).sorted()
+        let firstLogProbs = model.logProbs(context: words, words: firstIDs.map(lexicon.form(at:)))
+        guard firstLogProbs.count == firstIDs.count else { return nil }
+        let firstLogProb = Dictionary(uniqueKeysWithValues: zip(firstIDs, firstLogProbs))
+        // The readings to beat: each way the first word may be read, then each way the second may.
+        func modelScore(_ parts: [String], after context: [String]) -> Double {
+            var context = context
+            var score = 0.0
+            for part in parts {
+                let isWord = lexicon.contains(part)
+                score += p.lmWeight * (model.logProbs(context: context, words: [isWord ? part : Self.unknown]).first ?? -.infinity)
+                    + (isWord ? 0 : p.logOOV)
                 context.append(part)
             }
-            if reading.isFinite { keep = max(keep, reading) }
+            return score
+        }
+        var heads: [(parts: [String], score: Double)] = [([previous], likelihoods[bar] + modelScore([previous], after: words))]
+        if let shown, shown != previous {
+            let parts = shown.split(separator: " ").map(String.init)
+            heads.append((parts, likelihoods[bar] + readingChannel(first, points: points, reading: shown, layout: layout, params: p,
+                                                                   constants: constants)
+                + modelScore(parts, after: words)))
+        }
+        var tails: [(parts: [String], channel: Double)] = [([word], 0)]
+        if let correction, correction != word {
+            tails.append((correction.split(separator: " ").map(String.init),
+                          readingChannel(tail, points: wordPoints, reading: correction, layout: layout, params: p, constants: constants)))
+        }
+        var keep = -Double.infinity
+        for head in heads where head.score.isFinite {
+            for reading in tails { keep = max(keep, head.score + reading.channel + modelScore(reading.parts, after: words + head.parts)) }
         }
         guard keep.isFinite else { return nil }
-        var best: (id: Int, logOdds: Double)?
-        for index in ids.indices {
-            let candidate = (id: ids[index], logOdds: touches[index] + p.lmWeight * merged[index])
-            guard candidate.logOdds.isFinite else { continue }
-            if best.map({ ranks(candidate.logOdds, candidate.id, before: $0) }) ?? true { best = candidate }
+        var best: (ids: [Int], logOdds: Double)?
+        for candidate in candidates {
+            var logOdds = candidate.touch + p.lmWeight * (firstLogProb[candidate.ids[0]] ?? -.infinity)
+            guard logOdds.isFinite, logOdds - keep >= candidate.threshold else { continue }
+            if candidate.ids.count > 1 {
+                let second = model.logProbs(context: words + [lexicon.form(at: candidate.ids[0])], words: [lexicon.form(at: candidate.ids[1])])
+                logOdds += p.lmWeight * (second.first ?? -.infinity)
+                guard logOdds.isFinite, logOdds - keep >= candidate.threshold else { continue }
+            }
+            guard let current = best else {
+                best = (candidate.ids, logOdds)
+                continue
+            }
+            if logOdds != current.logOdds ? logOdds > current.logOdds
+                : candidate.ids.count != current.ids.count ? candidate.ids.count < current.ids.count
+                : candidate.ids.count == 1 && ranks(logOdds, candidate.ids[0], before: (current.ids[0], current.logOdds)) {
+                best = (candidate.ids, logOdds)
+            }
         }
-        guard let best, best.logOdds - keep >= log(Self.mergeRatio) else { return nil }
-        return lexicon.form(at: best.id)
+        return best.map { $0.ids.map(lexicon.form(at:)).joined(separator: " ") }
+    }
+
+    /// A merged word's forms: those of its letters, not archaic, and with no apostrophe when one has none (the words were
+    /// typed without one: "la ds" is "lands", not "land's").
+    private func mergedForms(_ node: Int) -> [Int] {
+        let ids = lexicon.formIDs(ofNode: node).filter { !archaicIDs.contains($0) }
+        let plain = ids.filter { !lexicon.form(at: $0).contains("'") }
+        return plain.isEmpty ? ids : plain
+    }
+
+    /// The channel of `reading`, what a commit puts in for the typed word `first`, from `first`'s taps, against keeping
+    /// `first` (both with every letter's match): as a correction's channel scores it. Several words with exactly `first`'s
+    /// letters are a split with its spaces left out (log `pOmit`, and log `secondOmit` for a third word); 0 (as if typed) for
+    /// other words, taps of the wrong count, or one beyond the edit limit.
+    private func readingChannel(_ first: Typed, points: [(x: Double, y: Double)?], reading: String, layout: Layout,
+                                params p: AutocorrectParams, constants: Constants) -> Double {
+        if reading.contains(" ") {
+            let spaces = reading.filter { $0 == " " }.count
+            guard Self.key(of: reading.replacingOccurrences(of: " ", with: "")) == first.key, constants.omit.isFinite else { return 0 }
+            return constants.omit + Double(spaces - 1) * log(Self.secondOmit)
+        }
+        guard let target = Typed(reading), !target.codes.isEmpty, points.count == first.bytes.count else { return 0 }
+        guard target.codes != first.codes else { return 0 }
+        let n = first.codes.count
+        let edits = limit(n, p)
+        guard edits >= 0 else { return 0 }
+        let (table, _) = touchTable(typed: first, points: points, layout: layout)
+        let kept = Double(n) * constants.match + Self.pairwiseSum((0 ..< n).map { table[$0 * 26 + first.codes[$0]] })
+        spareChannel.prepare(typed: first.codes, edits: edits + 1, longest: target.codes.count, table: table,
+                             inserted: insertions(table: table, rows: n, layout: layout, constants: constants), spelled: nil,
+                             constants: constants)
+        let score = target.codes.withUnsafeBufferPointer { spareChannel.score($0) }
+        return score.isFinite && kept.isFinite ? score - kept : 0
     }
 
     // MARK: Archaic forms
@@ -893,6 +1194,8 @@ final class Autocorrector: WordCorrecting {
         lastWordAnalysis = nil
         keyMatches = KeyMatches()
         channel.release()
+        spareMatches = KeyMatches()
+        spareChannel.release()
     }
 
     /// The lexicon keys a typed key's corrections are drawn from, sorted (`Corrector.candidates`); empty for
@@ -972,12 +1275,13 @@ final class Autocorrector: WordCorrecting {
     private struct Search {
         let candidates: KeyMatches
         let table: [Double]
-        /// Each typed letter's tap log likelihood at the space bar (−∞ without a tap or a space bar).
+        /// Each typed letter's tap log likelihood as the space bar (−∞ without a tap or a space bar).
         let space: [Double]
         let channel: Channel?
         /// Every letter's tap is within `AutocorrectGuards.crispReach` letter pitches of its key's centre (letters
         /// without a tap aside, at least one with one).
         let crisp: Bool
+        let layout: Layout
     }
 
     private func search(_ typed: Typed, points: [(x: Double, y: Double)?], keys: [PlacedKey], params p: AutocorrectParams,
@@ -1003,7 +1307,9 @@ final class Autocorrector: WordCorrecting {
         let (table, space) = touchTable(typed: typed, points: points, layout: layout)
         let crisp = isCrisp(typed, points: points, layout: layout)
         // No candidate to score (the usual run with a space left out): no insertion or spelling terms, no channel.
-        guard !candidates.isEmpty else { return Search(candidates: candidates, table: table, space: space, channel: nil, crisp: crisp) }
+        guard !candidates.isEmpty else {
+            return Search(candidates: candidates, table: table, space: space, channel: nil, crisp: crisp, layout: layout)
+        }
         let inserted = insertions(table: table, rows: n, layout: layout, constants: constants)
         var spelled: SpellingTerms?
         if let spelling, let logWeight = constants.logSpelling {
@@ -1012,7 +1318,7 @@ final class Autocorrector: WordCorrecting {
         }
         channel.prepare(typed: typed.codes, edits: limit + 1, longest: candidates.longest, table: table, inserted: inserted,
                         spelled: spelled, constants: constants)
-        return Search(candidates: candidates, table: table, space: space, channel: channel, crisp: crisp)
+        return Search(candidates: candidates, table: table, space: space, channel: channel, crisp: crisp, layout: layout)
     }
 
     /// Whether every letter's tap is within `guards.crispReach` letter pitches of its key's centre (`Search.crisp`).
@@ -1182,6 +1488,11 @@ final class Autocorrector: WordCorrecting {
         /// The letter pitch, and the space bar's key (nil without one).
         let pitch: Double
         let space: Int?
+        /// Per letter, the centre x of its key when that key is in the bottom letter row above the space bar (its centre
+        /// within the space bar's width): a space bar tap that slipped up lands on it (`slipSpace`). Nil otherwise.
+        let aboveSpace: [Double?]
+        /// The space bar's top edge (nil without a space bar).
+        let spaceTop: Double?
     }
 
     private func layout(for keys: [PlacedKey]) -> Layout? {
@@ -1220,16 +1531,27 @@ final class Autocorrector: WordCorrecting {
         let slip = (0 ..< 26).map { c in
             near[c].sorted().map { (letter: $0, weight: 1 / Double(counted[c])) }
         }
+        // The bottom letter row's keys over the space bar.
+        let space = keys.firstIndex { $0.action == .space }
+        var aboveSpace = [Double?](repeating: nil, count: 26)
+        if let space, let bottom = letters.map({ keys[$0].frame.y + keys[$0].frame.height }).max() {
+            let bar = keys[space].frame
+            for index in letters where abs(keys[index].frame.y + keys[index].frame.height - bottom) < 1
+                && keys[index].frame.midX > bar.x && keys[index].frame.midX < bar.x + bar.width && bottom <= bar.y {
+                aboveSpace[keys[index].action.letterIndex!] = keys[index].frame.midX
+            }
+        }
         let layout = Layout(keys: keys, columns: columns, logArea: log(area), slip: slip,
                             decoder: TapDecoder(touch: touch, rule: TapDecoder.Rule(centre: 1, margin: 1, maxSurprise: nil)),
-                            pitch: pitch, space: keys.firstIndex { $0.action == .space })
+                            pitch: pitch, space: space, aboveSpace: aboveSpace, spaceTop: space.map { keys[$0].frame.y })
         self.layout = layout
         return layout
     }
 
     /// (letters × 26): each typed letter's tap log likelihood at each letter key; a letter without a tap
-    /// scores 0 at its own letter and −∞ elsewhere. With it, each typed letter's tap log likelihood at the space bar
-    /// (−∞ for a letter without a tap).
+    /// scores 0 at its own letter and −∞ elsewhere. With it, each typed letter's tap log likelihood as the space bar
+    /// (−∞ for a letter without a tap): the touch model's at the space bar, mixed for a letter on a key above the space bar
+    /// with the slip of a tap aimed at the space bar onto that key (`slipSpace`).
     private func touchTable(typed: Typed, points: [(x: Double, y: Double)?], layout: Layout) -> (table: [Double], space: [Double]) {
         var table = [Double](repeating: -.infinity, count: typed.codes.count * 26)
         var space = [Double](repeating: -.infinity, count: typed.codes.count)
@@ -1239,7 +1561,13 @@ final class Autocorrector: WordCorrecting {
                 let likelihoods = layout.decoder.logLikelihoods(x: point.x, y: point.y, keys: layout.keys, pitch: layout.pitch)
                 if likelihoods.count == layout.keys.count {
                     for c in 0 ..< 26 { if let column = layout.columns[c] { table[row * 26 + c] = likelihoods[column] } }
-                    if let bar = layout.space { space[row] = likelihoods[bar] }
+                    if let bar = layout.space {
+                        space[row] = likelihoods[bar]
+                        if let midX = layout.aboveSpace[typed.codes[row]], let top = layout.spaceTop {
+                            space[row] = TapDecoder.logAddExp(space[row], log(Self.slipSpace)
+                                + slipLogDensity(dx: point.x - midX, dy: point.y - top, pitch: layout.pitch))
+                        }
+                    }
                 }
             } else {
                 table[row * 26 + typed.codes[row]] = 0
@@ -1248,6 +1576,25 @@ final class Autocorrector: WordCorrecting {
         }
         return (table, space)
     }
+
+    /// The log density (per square point) of a tap aimed at the space bar that slipped up onto the key above it, at (dx, dy)
+    /// from the point where that key's centre line meets the space bar's top edge: the touch model's main Gaussian there
+    /// (sd `sigma` and `sigma` × `ratio` letter pitches), without its tail, so it falls away up the key.
+    private func slipLogDensity(dx: Double, dy: Double, pitch: Double) -> Double {
+        let sx = touch.sigma * pitch, sy = touch.sigma * touch.ratio * pitch
+        guard sx > 0, sy > 0 else { return -.infinity }
+        return -0.5 * (dx / sx) * (dx / sx) - 0.5 * (dy / sy) * (dy / sy) - log(2 * Double.pi * sx * sy)
+    }
+
+    /// How often a tap aimed at the space bar slips up onto the bottom-row letter above it (ARCHITECTURE.md, "Word
+    /// autocorrect", Missed spaces): the touch model alone puts a tap in the middle of "b" about e^-9 as likely the space bar
+    /// as the letter, so "thanksbagain" stayed. Chosen on the benchmark's development cases and the evaluation of spaces.
+    static let slipSpace = 0.3
+    /// The odds a split taking a letter's tap for the space bar needs against the best split keeping every letter typed: 20.
+    /// The touch model cannot tell a letter tapped in its middle meant from one slipped onto, so the letter typed is kept
+    /// unless the word model is sure: on bundle b34 "dead socall" became "so all" (the model 35 times likelier) and "oven
+    /// oncan" "on an".
+    static let slipOverLetters = 20.0
 
     /// (letters × 26): log pInsert + log q of each typed letter's tap inserted after each letter, with
     /// q = wRepeat touch(tap | c) + wSlip mean over c's neighbours of touch(tap | n) + (1 − wRepeat − wSlip) / area.

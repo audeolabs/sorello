@@ -24,6 +24,17 @@ enum SpaceCorrectionTests {
             ("theStripAfterAMergeChoosesEitherReading", testTheStripAfterAMergeChoosesEitherReading),
             ("aMergeNeedsTheSpaceTapAndTheWordsOwned", testAMergeNeedsTheSpaceTapAndTheWordsOwned),
             ("aMergeNeedsTheProxyToShowBothWords", testAMergeNeedsTheProxyToShowBothWords),
+            ("aLetterTappedForTheSpaceAboveTheSpaceBarSplits", testALetterTappedForTheSpaceAboveTheSpaceBarSplits),
+            ("partsTypedWithAnApostropheKeepIt", testPartsTypedWithAnApostropheKeepIt),
+            ("aRunOfThreeCommonWordsSplitsIntoThem", testARunOfThreeCommonWordsSplitsIntoThem),
+            ("aRunWithATypoInOneWordSplits", testARunWithATypoInOneWordSplits),
+            ("threeLetterRunsSplitOnlyIntoShortFunctionWords", testThreeLetterRunsSplitOnlyIntoShortFunctionWords),
+            ("aSpaceForNoLetterMerges", testASpaceForNoLetterMerges),
+            ("aSpaceOneLetterOffMoves", testASpaceOneLetterOffMoves),
+            ("aWordCorrectedAtItsSpaceMergesAsTyped", testAWordCorrectedAtItsSpaceMergesAsTyped),
+            ("theRecordKeepsAWordCorrectedAtItsSpace", testTheRecordKeepsAWordCorrectedAtItsSpace),
+            ("aMergeAfterACorrectionReplacesWhatWasShown", testAMergeAfterACorrectionReplacesWhatWasShown),
+            ("aSplitOfThreeLettersTypedWithACapitalIsNotMade", testASplitOfThreeLettersTypedWithACapitalIsNotMade),
         ]
     }
 
@@ -54,9 +65,9 @@ enum SpaceCorrectionTests {
     }
 
     private static func merge(_ corrector: Autocorrector, _ context: String, _ previous: String, _ space: (x: Double, y: Double),
-                              _ word: String, correction: String? = nil) -> String? {
-        corrector.merge(context: context, previous: previous, space: space, word: word, correction: correction, keys: keys,
-                        params: .standard)
+                              _ word: String, correction: String? = nil, shown: String? = nil) -> String? {
+        corrector.merge(context: context, previous: previous, points: taps(previous), shown: shown, space: space, word: word,
+                        wordPoints: taps(word), correction: correction, keys: keys, params: .standard)
     }
 
     /// "see" and "how", with "how" likely after "see".
@@ -114,16 +125,20 @@ enum SpaceCorrectionTests {
         TestSupport.expectEqual(split(corrector, "", "seebhowx"), nil)
     }
 
-    /// Never a lexicon word (even "seehow" made one), a run shorter than `splitLength`, a part of one letter other than "a" and
-    /// "i", the same word twice or an archaic form.
+    /// Never a lexicon word (even "seehow" made one), a run shorter than `splitLength` (but a three-letter run into "a" or
+    /// "i" and a short function word), a part of one letter other than "a" and "i", the same word twice or an archaic form.
     private static func testLexiconWordsShortRunsAndOddPartsNeverSplit() {
         TestSupport.expectEqual(Autocorrector.splitLength, 4)
         let known = AutocorrectCoreTests.make([("see", 200), ("how", 200), ("seehow", 1)], ["see": 0.1, "how": 0.1, "seehow": 1e-6],
                                               byPrevious: ["see": ["how": 0.9]])
         TestSupport.expectEqual(split(known, "", "seehow"), nil)
-        let short = AutocorrectCoreTests.make([("is", 200), ("a", 200), ("an", 200)], ["is": 0.2, "a": 0.2, "an": 0.1],
-                                              byPrevious: ["is": ["a": 0.9, "an": 0.9]])
-        TestSupport.expectEqual(split(short, "", "isa"), nil)
+        let short = AutocorrectCoreTests.make([("is", 200), ("a", 200), ("an", 200), ("ox", 200)],
+                                              ["is": 0.2, "a": 0.2, "an": 0.1, "ox": 0.2],
+                                              byPrevious: ["is": ["a": 0.9, "an": 0.9], "ox": ["a": 0.9]])
+        // Contract change: a three-letter run splits into "a" or "i" and a short function word ("isa" → "is a"), never into
+        // another word ("oxa").
+        TestSupport.expectEqual(split(short, "", "isa"), "is a")
+        TestSupport.expectEqual(split(short, "", "oxa"), nil)
         TestSupport.expectEqual(split(short, "", "isan"), "is an")
         let letters = AutocorrectCoreTests.make([("b", 200), ("bird", 200), ("a", 200), ("i", 200), ("am", 200)],
                                                 ["b": 0.2, "bird": 0.2, "a": 0.2, "i": 0.2, "am": 0.1],
@@ -175,14 +190,19 @@ enum SpaceCorrectionTests {
         // Under a letter beside "c" still "c"; under one far from it, no word.
         TestSupport.expectEqual(merge(corrector, "", "deli", high("v"), "ate"), "delicate")
         TestSupport.expectEqual(merge(corrector, "", "deli", high("n"), "ate"), nil)
-        // Only a lexicon word, of at least `mergeLength` letters, letters only, with a space bar in the keys.
+        // Only a lexicon word, of at least `mergeLength` letters, letters only, with a space bar in the keys. Contract change:
+        // three letters when a word is a single letter other than "a" and "i" ("a n d" → "and"), never from two words that
+        // are ("a n i").
         TestSupport.expectEqual(Autocorrector.mergeLength, 4)
-        let short = AutocorrectCoreTests.make([("a", 200), ("an", 200), ("d", 1), ("and", 200)], ["and": 0.5],
-                                              byPrevious: ["a": ["d": 1e-6]])
-        TestSupport.expectEqual(merge(short, "", "a", high("n"), "d"), nil)
+        let short = AutocorrectCoreTests.make([("a", 200), ("an", 200), ("d", 1), ("and", 200), ("i", 200), ("ani", 200)],
+                                              ["and": 0.5, "ani": 0.5], byPrevious: ["a": ["d": 1e-6, "i": 1e-6]])
+        TestSupport.expectEqual(merge(short, "", "a", high("n"), "d"), "and")
+        TestSupport.expectEqual(merge(short, "", "a", high("n"), "i"), nil)
         TestSupport.expectEqual(merge(corrector, "", "de'li", high("c"), "ate"), nil)
-        TestSupport.expectEqual(corrector.merge(context: "", previous: "deli", space: high("c"), word: "ate", correction: nil,
-                                                keys: keys.filter { $0.action != .space }, params: .standard), nil)
+        TestSupport.expectEqual(corrector.merge(context: "", previous: "deli", points: taps("deli"), shown: nil, space: high("c"),
+                                                word: "ate", wordPoints: taps("ate"), correction: nil,
+                                                keys: keys.filter { $0.action != .space },
+                                                params: .standard), nil)
     }
 
     /// The two words as typed, or the first with the second's correction, likely enough keep them: the merge needs
@@ -479,10 +499,6 @@ enum SpaceCorrectionTests {
             $0.editor.layoutChanged()
         }
         TestSupport.expectEqual(moved.text, "x deli ate ")
-        // The word before was corrected at its space.
-        let corrected = typed({ $0.tapSpace(at: TapPoint(x: 160, y: 171)) }, corrections: ["deli": "dell"])
-        TestSupport.expectEqual(corrected.text, "x dell ate ")
-        TestSupport.expect(corrected.corrector.mergeCalls.isEmpty, "merged a corrected word")
         // Another separator, a swipe, a caret move or a Delete and retyping of the space in between.
         let period = typed { $0.press(.character(".")); $0.press(.space) }
         TestSupport.expect(period.corrector.mergeCalls.isEmpty, "merged across a period")
@@ -557,5 +573,281 @@ enum SpaceCorrectionTests {
         copy.press(.space)
         TestSupport.expectEqual(copy.text, "q deli ate  z deli ate")
         TestSupport.expect(copy.corrector.mergeCalls.isEmpty, "merged an earlier copy")
+    }
+
+    // MARK: More missed spaces
+
+    /// The centre of `letter`'s key: a letter tapped as meant.
+    private static func centre(_ letter: Character) -> (x: Double, y: Double) { (frame(letter).midX, frame(letter).midY) }
+
+    /// A bottom-row letter above the space bar, tapped in its middle between two words, may be the space bar aimed at and
+    /// slipped up onto it (`slipSpace`): the split pays the slip, not the touch model's far tail. A letter past the space
+    /// bar's end ("m" on this layout) never is.
+    private static func testALetterTappedForTheSpaceAboveTheSpaceBarSplits() {
+        TestSupport.expectEqual(Autocorrector.slipSpace, 0.3)
+        let corrector = seeHow(how: 0.05)
+        var points = taps("seebhow")
+        points[3] = centre("b")
+        TestSupport.expectEqual(split(corrector, "", "seebhow", points), "see how")
+        TestSupport.expectEqual(split(corrector, "", "seemhow"), nil)
+        // Its top edge, far from the space bar, is the letter.
+        points = taps("seebhow")
+        points[3] = (frame("b").midX, frame("b").y + 1)
+        TestSupport.expectEqual(split(corrector, "", "seebhow", points), nil)
+        // The letter typed is kept unless the split without it beats the split with it by `slipOverLetters`.
+        TestSupport.expectEqual(Autocorrector.slipOverLetters, 20)
+        func soCall(_ call: Double) -> Autocorrector {
+            AutocorrectCoreTests.make([("so", 200), ("call", 200), ("all", 200)], ["so": 0.1, "call": 0.01, "all": 0.01],
+                                      byPrevious: ["so": ["all": 0.5, "call": call]])
+        }
+        TestSupport.expectEqual(split(soCall(0.05), "", "socall"), "so call")
+        TestSupport.expectEqual(split(soCall(0.001), "", "socall"), "so all")
+    }
+
+    /// A part typed with an apostrophe is that form exactly ("i'mgoing" → "i'm going"); a part typed without one may be any form
+    /// of its letters ("dontknow" → "don't know").
+    private static func testPartsTypedWithAnApostropheKeepIt() {
+        let corrector = AutocorrectCoreTests.make([("i'm", 200), ("going", 200), ("don't", 200), ("know", 200), ("well", 200),
+                                                   ("we'll", 200), ("go", 200)],
+                                                  ["i'm": 0.05, "going": 0.05, "don't": 0.05, "know": 0.05, "well": 0.05, "we'll": 0.05,
+                                                   "go": 0.05],
+                                                  byPrevious: ["i'm": ["going": 0.5], "don't": ["know": 0.5], "well": ["go": 0.5],
+                                                               "we'll": ["go": 0.01]])
+        TestSupport.expectEqual(split(corrector, "", "i'mgoing"), "i'm going")
+        TestSupport.expectEqual(split(corrector, "", "don'tknow"), "don't know")
+        TestSupport.expectEqual(split(corrector, "", "dontknow"), "don't know")
+        // "well go" is likelier, but the apostrophe was typed.
+        TestSupport.expectEqual(split(corrector, "", "we'llgo"), "we'll go")
+        TestSupport.expectEqual(split(corrector, "", "wellgo"), "well go")
+    }
+
+    /// A run of at least `threeWordLength` letters of three common words, both spaces left out (log `pOmit` + log
+    /// `secondOmit`), is them when they beat keeping it by `threeWordRatio` and beat every split into two; never with a rare
+    /// word (`commonFrequency`).
+    private static func testARunOfThreeCommonWordsSplitsIntoThem() {
+        TestSupport.expectEqual(Autocorrector.threeWordLength, 6)
+        TestSupport.expectEqual(Autocorrector.commonFrequency, 80)
+        TestSupport.expectEqual(Autocorrector.secondOmit, 0.1)
+        let entries = [("on", 200), ("the", 200), ("way", 200), ("let", 200), ("me", 200), ("know", 200), ("onthe", 1)]
+        let probs = ["on": 0.1, "the": 0.05, "way": 0.05, "let": 0.1, "me": 0.05, "know": 0.05, "onthe": 1e-6]
+        let corrector = AutocorrectCoreTests.make(entries, probs, byPrevious: ["on": ["the": 0.9], "the": ["way": 0.9],
+                                                                              "let": ["me": 0.9], "me": ["know": 0.9]])
+        TestSupport.expectEqual(split(corrector, "", "ontheway"), "on the way")
+        TestSupport.expectEqual(split(corrector, "", "letmeknow"), "let me know")
+        // A likelier split into two wins.
+        let two = AutocorrectCoreTests.make(entries, probs.merging(["onthe": 0.05]) { $1 },
+                                            byPrevious: ["on": ["the": 0.01], "the": ["way": 0.9], "onthe": ["way": 0.9]])
+        TestSupport.expectEqual(split(two, "", "ontheway"), "onthe way")
+        // A rare word never is one of three.
+        let rare = AutocorrectCoreTests.make([("on", 200), ("the", 200), ("way", 10)], probs,
+                                             byPrevious: ["on": ["the": 0.9], "the": ["way": 0.9]])
+        TestSupport.expectEqual(split(rare, "", "ontheway"), nil)
+    }
+
+    /// When no split typed exactly wins, a run of at least `typoSplitLength` letters may be two common words with its space
+    /// left out and a one-edit typo in one of them ("seehwo" → "see how"), scored with that word's channel, by
+    /// `typoSplitRatio` against keeping it. Never with a rare word, or a typo in a part shorter than `typoPartLength`.
+    private static func testARunWithATypoInOneWordSplits() {
+        TestSupport.expectEqual(Autocorrector.typoSplitLength, 6)
+        let entries = [("see", 200), ("how", 200), ("thank", 200), ("you", 200)]
+        let probs = ["see": 0.2, "how": 0.1, "thank": 0.2, "you": 0.1]
+        let corrector = AutocorrectCoreTests.make(entries, probs, unknown: 1e-4, byPrevious: ["see": ["how": 0.9], "thank": ["you": 0.9]])
+        TestSupport.expectEqual(split(corrector, "", "seehwo"), "see how")
+        TestSupport.expectEqual(split(corrector, "", "thankyuo"), "thank you")
+        TestSupport.expectEqual(split(corrector, "", "sewhow"), "see how")
+        // Two typos, or a rare word, stay.
+        TestSupport.expectEqual(split(corrector, "", "sewhwo"), nil)
+        let rare = AutocorrectCoreTests.make([("see", 200), ("how", 10)], probs, unknown: 1e-4, byPrevious: ["see": ["how": 0.9]])
+        TestSupport.expectEqual(split(rare, "", "seehwo"), nil)
+        // A typo in a two-letter part is too easy to make a word of.
+        let short = AutocorrectCoreTests.make([("thank", 200), ("to", 200)], ["thank": 0.2, "to": 0.1], unknown: 1e-4,
+                                              byPrevious: ["thank": ["to": 0.9]])
+        TestSupport.expectEqual(split(short, "", "thanktp"), nil)
+    }
+
+    /// A run of three letters splits only into "a" or "i" and a short function word (`shortSplitWords`), its space left out,
+    /// by `shortSplitRatio` against keeping it.
+    private static func testThreeLetterRunsSplitOnlyIntoShortFunctionWords() {
+        TestSupport.expectEqual(Autocorrector.shortSplitRatio, 25)
+        let corrector = AutocorrectCoreTests.make([("i", 200), ("am", 200), ("of", 200), ("a", 200), ("ab", 200)],
+                                                  ["i": 0.1, "am": 0.1, "of": 0.1, "a": 0.1, "ab": 0.1],
+                                                  byPrevious: ["i": ["am": 0.5], "of": ["a": 0.5], "ab": ["i": 0.5]])
+        TestSupport.expectEqual(split(corrector, "", "iam"), "i am")
+        TestSupport.expectEqual(split(corrector, "", "ofa"), "of a")
+        TestSupport.expectEqual(split(corrector, "", "abi"), nil)
+        // Short of the margin: 1e4 × 0.1 × P(am | i) × pOmit is 10 at P(am | i) = 0.01.
+        let unlikely = AutocorrectCoreTests.make([("i", 200), ("am", 200)], ["i": 0.1, "am": 0.1], byPrevious: ["i": ["am": 0.01]])
+        TestSupport.expectEqual(split(unlikely, "", "iam"), nil)
+    }
+
+    // MARK: More accidental spaces
+
+    /// A space tapped where none was meant ("to morrow"): the two words as one lexicon word, paying log `pInsert` for the
+    /// space, by `mergeRatio` when either word is outside the lexicon and by `knownPairRatio` when both are lexicon words. Never
+    /// a pair in `keptPairs`, or after "a" or "i" when both are words.
+    private static func testASpaceForNoLetterMerges() {
+        TestSupport.expectEqual(Autocorrector.knownPairRatio, 100)
+        let centreSpace = (spaceBar.midX, spaceBar.midY)
+        func corrector(morrow: Double) -> Autocorrector {
+            AutocorrectCoreTests.make([("to", 200), ("morrow", 10), ("tomorrow", 200), ("address", 200), ("every", 200), ("day", 200),
+                                       ("everyday", 100), ("a", 200), ("bout", 10), ("about", 200)],
+                                      ["to": 0.05, "morrow": 1e-5, "tomorrow": 0.01, "address": 0.01, "every": 0.01, "day": 0.01,
+                                       "everyday": 0.01, "a": 0.05, "bout": 1e-5, "about": 0.1],
+                                      byPrevious: ["to": ["morrow": morrow], "every": ["day": 1e-6], "a": ["bout": 1e-7]])
+        }
+        // Both outside the lexicon.
+        TestSupport.expectEqual(merge(corrector(morrow: 1e-7), "", "addre", centreSpace, "ss"), "address")
+        // Both words: 100 to 1, and not 67 to 1 (enough for `mergeRatio`).
+        TestSupport.expectEqual(merge(corrector(morrow: 1e-7), "", "to", centreSpace, "morrow"), "tomorrow")
+        TestSupport.expectEqual(merge(corrector(morrow: 3e-5), "", "to", centreSpace, "morrow"), nil)
+        // A second word of one letter merges without a letter for the space only after a word outside the lexicon: "agai n"
+        // is "again", "than k" is not "thank". A first word of one letter, before a lexicon word, as if both were words.
+        let lone = AutocorrectCoreTests.make([("than", 200), ("thank", 200), ("again", 200), ("inner", 200), ("dinner", 200)],
+                                             ["than": 1e-4, "thank": 0.1, "again": 0.1, "inner": 1e-3, "dinner": 0.1])
+        TestSupport.expectEqual(merge(lone, "", "than", centreSpace, "k"), nil)
+        TestSupport.expectEqual(merge(lone, "", "agai", centreSpace, "n"), "again")
+        TestSupport.expectEqual(merge(lone, "", "d", centreSpace, "inner"), "dinner")
+        // A split of the second word, its space left out, pays for it: "to gether" read as "to get her" costs log pOmit.
+        let together = AutocorrectCoreTests.make([("to", 200), ("get", 200), ("her", 200), ("together", 200)],
+                                                 ["to": 0.05, "get": 0.01, "her": 0.01, "together": 0.5],
+                                                 byPrevious: ["to": ["get": 0.5], "get": ["her": 0.5]])
+        TestSupport.expectEqual(merge(together, "", "to", centreSpace, "gether", correction: "get her"), "together")
+        // Typed without an apostrophe, merged without one when the letters have such a form, however likely the other.
+        let lands = AutocorrectCoreTests.make([("la", 200), ("lands", 100), ("land's", 100)], ["la": 1e-3, "lands": 1e-3, "land's": 0.1])
+        TestSupport.expectEqual(merge(lands, "", "la", centreSpace, "nds"), "lands")
+        // Kept apart.
+        TestSupport.expect(Autocorrector.keptPairs.contains("every day"), "every day is kept")
+        TestSupport.expectEqual(merge(corrector(morrow: 1e-7), "", "every", centreSpace, "day"), nil)
+        TestSupport.expectEqual(merge(corrector(morrow: 1e-7), "", "a", centreSpace, "bout"), nil)
+    }
+
+    /// The space typed one letter early or late ("th ecar", "thec ar"): the two words with the space moved, paying log
+    /// `pTranspose`, by `mergeRatio` when either word typed is outside the lexicon and by `knownPairRatio` when both are words.
+    private static func testASpaceOneLetterOffMoves() {
+        let centreSpace = (spaceBar.midX, spaceBar.midY)
+        func corrector(he: Double) -> Autocorrector {
+            AutocorrectCoreTests.make([("the", 200), ("car", 200), ("fort", 100), ("he", 200), ("for", 200)],
+                                      ["the": 0.1, "car": 0.01, "fort": 1e-4, "he": 0.01, "for": 0.05],
+                                      byPrevious: ["the": ["car": 0.1], "fort": ["he": he], "for": ["the": 0.2]])
+        }
+        TestSupport.expectEqual(merge(corrector(he: 1e-3), "", "th", centreSpace, "ecar"), "the car")
+        TestSupport.expectEqual(merge(corrector(he: 1e-3), "", "thec", centreSpace, "ar"), "the car")
+        // Never from a word typed of one letter: "hote l" is not "hot el".
+        let single = AutocorrectCoreTests.make([("hot", 200), ("el", 200)], ["hot": 0.1, "el": 0.1], byPrevious: ["hot": ["el": 0.5]])
+        TestSupport.expectEqual(merge(single, "", "hote", centreSpace, "l"), nil)
+        // Two words as typed: 100 to 1.
+        TestSupport.expectEqual(merge(corrector(he: 1e-2), "", "fort", centreSpace, "he"), nil)
+        TestSupport.expectEqual(merge(corrector(he: 1e-5), "", "fort", centreSpace, "he"), "for the")
+    }
+
+    /// The word before the space was corrected at it ("di" → "do"): the merge is of the word as typed ("di ner" → "dinner"), and
+    /// what the correction put in is a reading to beat, with its channel from the taps.
+    private static func testAWordCorrectedAtItsSpaceMergesAsTyped() {
+        func corrector(ner: Double) -> Autocorrector {
+            AutocorrectCoreTests.make([("do", 200), ("dinner", 200), ("net", 200), ("ner", 200)],
+                                      ["do": 0.5, "dinner": 1e-4, "net": 0.01, "ner": 1e-4], byPrevious: ["do": ["net": 1e-3, "ner": ner]])
+        }
+        let space = high("n")
+        TestSupport.expectEqual(merge(corrector(ner: 1e-4), "", "di", space, "ner", correction: "net", shown: "do"), "dinner")
+        // The reading shown, likely enough, keeps them.
+        TestSupport.expectEqual(merge(corrector(ner: 0.9), "", "di", space, "ner", shown: "do"), nil)
+    }
+
+    /// A space a commit key typed after correcting the word keeps, with the space bar's point, the word as typed (its points
+    /// and separator) and the text the correction put in; the proxy must show that text, the space and the next word. Gone
+    /// without a point, when the keys move, and when the space's Delete takes the shown word back.
+    private static func testTheRecordKeepsAWordCorrectedAtItsSpace() {
+        let point = TapPoint(x: 150, y: 170)
+        func typed(_ before: WordTapRecord, shown: String, point: TapPoint? = point) -> WordTapRecord {
+            var record = before
+            record.edited(deleted: before.entries.count, inserted: shown + " ")
+            record.noteCorrectedSpace(at: point, typed: before, shown: shown)
+            return record
+        }
+        var typedWord = WordTapRecord()
+        typedWord.startOwned(after: " ")
+        for letter in "di" { typedWord.edited(deleted: 0, inserted: String(letter), point: TapPoint(x: 1, y: 1)) }
+        var record = typed(typedWord, shown: "do")
+        TestSupport.expectEqual(record.finished?.space, point)
+        TestSupport.expectEqual(record.finished?.corrected?.entries, typedWord.entries)
+        TestSupport.expectEqual(record.finished?.corrected?.shown, "do")
+        for letter in "ner" { record.edited(deleted: 0, inserted: String(letter), point: TapPoint(x: 1, y: 1)) }
+        TestSupport.expect(record.finishedIsShown(before: "x do ner"), "shown")
+        TestSupport.expect(!record.finishedIsShown(before: "x di ner"), "the word as typed is not what is shown")
+        // A split's words stand for the last of them.
+        var eveni = WordTapRecord()
+        eveni.startOwned(after: " ")
+        for letter in "eveni" { eveni.edited(deleted: 0, inserted: String(letter), point: TapPoint(x: 1, y: 1)) }
+        var split = typed(eveni, shown: "even I")
+        TestSupport.expectEqual(split.finished?.corrected?.shown, "even I")
+        split.edited(deleted: 0, inserted: "g")
+        TestSupport.expect(split.finishedIsShown(before: "x even I g"), "a split shown")
+        // No point: nothing kept.
+        TestSupport.expectEqual(typed(typedWord, shown: "do", point: nil).finished?.corrected, nil)
+        // The keys moved.
+        record = typed(typedWord, shown: "do")
+        record.forgetPoints()
+        TestSupport.expectEqual(record.finished?.space, nil)
+        TestSupport.expect(record.finished?.corrected?.entries.allSatisfy { $0.point == nil } == true, "points kept")
+        // Delete of the space: the shown word is the record again, as typed by the correction.
+        record = typed(typedWord, shown: "do")
+        record.edited(deleted: 1, inserted: "")
+        TestSupport.expectEqual(record.text, "do")
+        TestSupport.expectEqual(record.finished, nil)
+    }
+
+    /// In the editor: "di" corrected to "do" at a space tapped high below "n", then "ner": the merge asks about "di" with "do"
+    /// shown, deletes "do ner" and puts "dinner". Delete right after puts back "do ner", as it was shown.
+    private static func testAMergeAfterACorrectionReplacesWhatWasShown() {
+        let rig = AutocorrectRig.typingASpace(after: "x", corrections: ["di": "do"])
+        rig.corrector.merges = ["di ner": "dinner"]
+        let point = TapPoint(x: 160, y: 171)
+        rig.tap("di")
+        rig.tapSpace(at: point)
+        TestSupport.expectEqual(rig.text, "x do ")
+        rig.tap("ner")
+        rig.press(.space)
+        TestSupport.expectEqual(rig.text, "x dinner ")
+        TestSupport.expectEqual(rig.corrector.mergeCalls.last?.previous, "di")
+        TestSupport.expectEqual(rig.corrector.mergeCalls.last?.shown, "do")
+        TestSupport.expectEqual(rig.corrector.mergeCalls.last?.space, point)
+        TestSupport.expectEqual(rig.corrector.mergePoints.last?.count, 2)
+        TestSupport.expectEqual(rig.strip, SwipeStrip(candidates: ["do ner", "dinner"], inserted: 1))
+        rig.heldDelete()
+        TestSupport.expectEqual(rig.text, "x do ner")
+        TestSupport.expectEqual(rig.editor.revertedWords, ["di ner"])
+        // A correction at a space without a point (another layer) keeps nothing to merge.
+        let plain = AutocorrectRig.typingASpace(after: "x", corrections: ["di": "do"])
+        plain.corrector.merges = ["di ner": "dinner"]
+        plain.tap("di")
+        plain.press(.space)
+        plain.tap("ner")
+        plain.press(.space)
+        TestSupport.expectEqual(plain.text, "x do ner ")
+        TestSupport.expect(plain.corrector.mergeCalls.isEmpty, "merged without a point")
+        // A Delete of the corrected word's space reverts the correction: no merge across the space typed again.
+        let reverted = AutocorrectRig.typingASpace(after: "x", corrections: ["di": "do"])
+        reverted.corrector.merges = ["di ner": "dinner"]
+        reverted.tap("di")
+        reverted.tapSpace(at: point)
+        reverted.heldDelete()
+        TestSupport.expectEqual(reverted.text, "x di")
+        reverted.tapSpace(at: point)
+        reverted.tap("ner")
+        reverted.press(.space)
+        TestSupport.expectEqual(reverted.text, "x di ner ")
+    }
+
+    /// A split of three letters typed with a capital is not made ("Ina" stays), in the commit and the strip; lowercase it is.
+    private static func testASplitOfThreeLettersTypedWithACapitalIsNotMade() {
+        let corrector = FakeCorrector([:])
+        corrector.splits = ["ina": "in a"]
+        TestSupport.expectEqual(WordAutocorrect.review(before: "x ina", record: record("ina"), reverted: [], setup: setup(corrector))?
+            .correction?.replacement, "in a")
+        TestSupport.expectEqual(WordAutocorrect.review(before: "x Ina", record: record("Ina"), reverted: [], setup: setup(corrector))?
+            .correction, nil)
+        corrector.predicted = ["ina": WordPredictions(words: [], isWord: false, split: "in a")]
+        let typing = WordAutocorrect.typingStrip(before: "x Ina", record: record("Ina"), reverted: [], setup: setup(corrector))
+        TestSupport.expectEqual(typing?.strip.live?.marked, nil)
     }
 }

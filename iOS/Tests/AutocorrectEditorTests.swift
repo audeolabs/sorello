@@ -1599,7 +1599,10 @@ final class FakeCorrector: WordCorrecting {
     private(set) var splitCalls: [Call] = []
     /// The merges of an accidental space, by "previous word"; none for any other.
     var merges: [String: String] = [:]
-    private(set) var mergeCalls: [(context: String, previous: String, space: TapPoint, word: String, correction: String?)] = []
+    private(set) var mergeCalls: [(context: String, previous: String, shown: String?, space: TapPoint, word: String,
+                                   correction: String?)] = []
+    /// The points of the word before the space, per merge call.
+    private(set) var mergePoints: [[TapPoint?]] = []
 
     func split(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
                params: AutocorrectParams) -> String? {
@@ -1607,9 +1610,11 @@ final class FakeCorrector: WordCorrecting {
         return splits[word]
     }
 
-    func merge(context: String, previous: String, space: (x: Double, y: Double), word: String, correction: String?,
+    func merge(context: String, previous: String, points: [(x: Double, y: Double)?], shown: String?,
+               space: (x: Double, y: Double), word: String, wordPoints: [(x: Double, y: Double)?], correction: String?,
                keys: [PlacedKey], params: AutocorrectParams) -> String? {
-        mergeCalls.append((context, previous, TapPoint(x: space.x, y: space.y), word, correction))
+        mergeCalls.append((context, previous, shown, TapPoint(x: space.x, y: space.y), word, correction))
+        mergePoints.append(points.map { $0.map { TapPoint(x: $0.x, y: $0.y) } })
         return merges[previous + " " + word]
     }
 

@@ -4486,14 +4486,19 @@ make, swipe, dictation, undo, or hiding and showing (except as below).
   and every recorded point becomes none, as do the points a pending revert
   would restore. Points are never rebased.
 - **The space tap.** A space the space bar typed with a point (above), right
-  after an owned word kept as typed (no correction at that space), keeps
-  that point with the word it finished (`WordTapRecord.Finished.space`,
-  `noteSpace`). It goes wherever the finished word goes (anything that clears,
-  restarts or reopens the record), and with the points when the keys move. A
-  space typed any other way (another layer, VoiceOver, a strip choice, a
-  commit that corrected the word) has none, and neither has a space typed
-  again after a Delete of the word's space took it back
-  (`WordTapRecord.respaced`): that space was meant.
+  after an owned word, keeps that point with the word it finished
+  (`WordTapRecord.Finished.space`, `noteSpace`). When that space's commit
+  corrected the word, the finished word also keeps the word as typed, its
+  points and separator, and the text the correction put in
+  (`Finished.corrected`, `noteCorrectedSpace`; a split's words, "even I", end
+  with the finished word), for a merge of the word as typed ("Accidental
+  spaces"). It goes wherever the finished word goes (anything that clears,
+  restarts or reopens the record: a Delete of the space reopens the word the
+  correction put in, without it), and with the points when the keys move. A
+  space typed any other way (another layer, VoiceOver, a strip choice, a merge
+  across a space) has none, and neither has a space typed again after a Delete
+  of the word's space took it back (`WordTapRecord.respaced`): that space was
+  meant.
 - **Deletion.** Delete within the word removes its last characters. Deleting
   past the word's start, or any other edit, leaves no word owned until the
   keyboard's next own separator, with one exception:
@@ -4777,31 +4782,64 @@ word's own letters (an apostrophe put back).
 
 **Missed spaces** (`Autocorrector.split`, reported with the review as
 `WordReview.split` and while typing as `WordPredictions.split`; Sorello's own,
-the reference has none). Two words typed with the space left out ("seehow"),
-or with the space bar aimed at and a bottom-row letter typed instead
-("ofbthe"), become the two words:
+the reference has none). Words typed with the space left out ("seehow",
+"ontheway"), or with the space bar aimed at and a bottom-row letter typed
+instead ("ofbthe"), become the words:
 
 - **Which runs:** a word outside the lexicon (a lexicon word is never split:
-  "therapist"), of at least `splitLength` (4) letters, letters only. The
-  commit's other rules hold as for any word (owned, shown, not reverted,
-  never-correct or a chat word, not secure, ...).
+  "therapist"), of at least `splitLength` (4) letters, letters and
+  apostrophes. The commit's other rules hold as for any word (owned, shown,
+  not reverted, never-correct or a chat word, not secure, ...).
 - **Splits:** every position, the space either omitted between the two
   parts, or taken as the letter's tap (a letter strictly inside the run).
   Both parts are lexicon forms typed exactly, of two letters or more or "a"
-  or "i", not archaic, and not the same word twice ("hehe" stays).
+  or "i", not archaic, and not the same word twice ("hehe" stays). A part
+  typed with an apostrophe is that form exactly ("i'mgoing" → "i'm going");
+  one typed without may be any form of its letters ("dontknow" → "don't
+  know").
 - **Score:** the same channel and word model as a correction. The channel is
   keeping's (every typed letter matched at its tap), with log `pOmit` for an
   omitted space, or, for a letter typed for the space, match + that tap's
-  touch log likelihood at the space bar in place of the letter's (a letter
+  log likelihood as the space bar in place of the letter's (a letter
   without a point is never the space bar); plus `lmWeight` × (log P(first |
-  the sentence's words) + log P(second | those and first)).
+  the sentence's words) + log P(second | those and first)). A tap's
+  likelihood as the space bar is the touch model's at the space bar, and for
+  a letter on a key of the bottom row over the space bar (its centre within
+  the space bar's width) mixed with a slip up onto it (`slipSpace`, 0.3 × the
+  touch model's main Gaussian, without its tail, about the point where the
+  key's centre line meets the space bar's top edge). The touch model alone
+  makes a tap in the middle of "b" about e^-9 as likely the space bar as the
+  letter, and "thanksbagain" stayed.
 - **Margins:** a split is one more candidate for a word outside the
   lexicon: the best replaces the word only if it beats keeping it by the
   same margin a single-word correction needs (`marginOOV`; an infinite one
   never splits), and beats the best single-word candidate outright
-  (`splitOverCorrection`, 1): a likelier single-word correction wins. Fixed
-  corrections ("alot" → "a lot") come first; no vowel rival or apostrophe
-  twin is asked for a split.
+  (`splitOverCorrection`, 1): a likelier single-word correction wins. A split
+  with a letter taken for the space bar must also beat the best split keeping
+  every letter by `slipOverLetters` (20) when that one comes within 20 of
+  the margin: the touch model cannot tell a letter tapped in its middle
+  from a slip onto it, so "dead socall" stays "so call" although the model
+  finds "so all" 35 times likelier. Fixed corrections ("alot" → "a lot")
+  come first; no vowel rival or apostrophe twin is asked for a split.
+- **Three words** (`threeWordLength`, 6 letters or more): both spaces left
+  out (log `pOmit` + log `secondOmit`, 0.1: spaces left out come in runs),
+  each word common (lexicon frequency at least `commonFrequency`, 80: about
+  the 30,000 commonest forms of bundle b34's 157,373), by `threeWordRatio`
+  (20) against keeping the run and against the best single-word candidate,
+  and above the best two-word split ("ontheway" → "on the way", "wanttogo"
+  → "want to go"). With log `pOmit` twice "ontheway" after "i am" beat
+  keeping it by 5 to 1 and "letmeknow" by 3 to 1.
+- **A typo in one word** (`typoSplitLength`, 6 letters or more), only when no
+  split typed exactly wins: two common words, the space left out, one typed
+  exactly and the other (`typoPartLength`, 3 letters or more) one edit from
+  what was typed, scored with that word's correction channel, by
+  `typoSplitRatio` (10) against keeping the run and against the best
+  single-word candidate ("seehwo" → "see how", "dontknwo" → "don't know").
+- **Three letters** split only into "a" or "i" and a short function word
+  (`shortSplitWords`: "am", "in", "of", "to", ...), the space left out, by
+  `shortSplitRatio` (25) against keeping the run ("iam" → "I am", "ofa" →
+  "of a"), and never typed with a capital (`WordAutocorrect.allowedSplit`):
+  "Ina" and "Isa" are names.
 - **Commit:** a split is a correction like any other: one edit deleting the
   run's characters the keyboard typed, then the two words and the commit
   key's text; the strip offers the run as typed first; a Delete right after
@@ -4820,35 +4858,55 @@ or with the space bar aimed at and a bottom-row letter typed instead
   with no candidate was analyzed again at the commit).
 
 **Accidental spaces** (`Autocorrector.merge`, `WordAutocorrect.review`'s
-`merges`). Two words typed with a bottom-row letter's tap landing on the
-space bar ("deli ate", "a out") become one ("delicate", "about"):
+`merges`). Two words typed with a space where none was meant become one: a
+bottom-row letter's tap landing on the space bar ("deli ate", "a out" →
+"delicate", "about"), or a space tapped for nothing ("to morrow", "addre ss"
+→ "tomorrow", "address"). A space typed one letter early or late ("th ecar",
+"thec ar") moves:
 
 - **Which words:** at a commit key after an owned word, the word before its
   space and that space's point ("The space tap", Owned words) still owned
   with it, both words letters only, neither reverted, never-correct nor a
   chat word, the pair not reverted, and no fixed correction of the second
-  word.
-- **Merged words:** the lexicon forms (not archaic) of the first word, a
-  letter and the second word, of at least `mergeLength` (4) letters, for
-  each letter whose key the space tap is near: its touch likelihood at least
-  `mergeTouchFloor` (1 in 30) of the space bar's. The touch model's tails
-  flatten out across the space bar (at its bottom a tap is only about e^8
-  likelier the space bar than the letter above), so without the floor a sure
-  enough word model would merge wherever the space was tapped; with it,
-  only a tap within about the space bar's top quarter (10 of 43 points on a
-  402-point iPhone).
+  word. When the space's commit corrected the word before it, the word as
+  typed is the first word ("di ner", "do" shown, → "dinner"), and what the
+  correction put in is what the merge replaces.
+- **Merged words:** the lexicon forms (not archaic; none with an apostrophe
+  when the letters have a form without: "la ds" → "lands", not "land's") of
+  the first word, a letter and the second word, for each letter whose key the
+  space tap is near: its touch likelihood at least `mergeTouchFloor` (1 in
+  30) of the space bar's. The touch model's tails flatten out across the
+  space bar (at its bottom a tap is only about e^8 likelier the space bar than
+  the letter above), so without the floor a sure enough word model would
+  merge wherever the space was tapped; with it, only a tap within about the
+  space bar's top quarter (10 of 43 points on a 402-point iPhone). And the
+  same of the first and second words alone, the space typed for nothing:
+  never a pair of lexicon words in `keptPairs` ("every day", "may be", "in
+  to", "a lot", "set up", "log in", ...) or after "a" or "i"; a second word
+  of one letter only after a word outside the lexicon ("agai n", not "than
+  k": the "k" was more likely an "i"). Merged words have at least
+  `mergeLength` (4) letters, or three when either word is outside the
+  lexicon or a single letter other than "a" and "i" ("a n d" → "and").
+- **Moved spaces:** both words typed of two letters or more, the space one
+  letter earlier or later, both sides lexicon forms of two letters or more
+  or "a" or "i".
 - **Score:** the typed letters score the same either way and cancel. A
   merge scores the space tap's touch log likelihood at the letter plus
-  `lmWeight` × log P(merged | the sentence's words); keeping scores it at
+  `lmWeight` × log P(merged | the sentence's words); a space typed for
+  nothing the space bar's plus log `pInsert`, a moved space the space bar's
+  plus log `pTranspose` and the two words in turn. Keeping scores the tap at
   the space bar plus `lmWeight` × (log P(first | the words) + log P(second |
   those and first)), with log P("<unk>") + `logOOV` for a word outside the
-  lexicon. When a commit would otherwise correct or split the second word,
-  the first word with that correction (a split's two words in turn) is a
-  reading to beat too, scored the same way with the correction's letters as
-  if typed exactly (which only favours it).
-- **Margin:** the best merge (ties: higher frequency, then the first form)
-  replaces the words only if it beats the likelier reading by `mergeRatio`
-  (20). Otherwise the commit goes on as for the second word alone.
+  lexicon. The first word as the correction at its space put it in, and the
+  second as a commit would otherwise correct or split it, are readings to
+  beat too, each with its channel from its taps against keeping it, as a
+  correction is scored (a split's words with their spaces left out).
+- **Margin:** the best (ties: one word before two, higher frequency, then
+  the first form) replaces the words only if it beats the likelier reading
+  by `mergeRatio` (20), or `knownPairRatio` (100) for a space typed for
+  nothing or moved between two lexicon words (or a first word of one letter
+  before a lexicon word, "d inner"). Otherwise the commit goes on as for the
+  second word alone.
 - **Owned and shown.** A merge deletes across the space, so besides the
   second word being shown (above) the proxy's text before the caret must end
   with exactly the separator the first word began after, the first word, the
@@ -4860,8 +4918,9 @@ space bar ("deli ate", "a out") become one ("delicate", "about"):
   commits as usual: **a lagging proxy means a missed merge, never a wrong
   one.** The deletion counts the characters from the record, so it never
   touches text the keyboard did not type.
-- **Commit:** one edit deleting both words and the space and inserting the
-  merged word, cased as the two words typed together, then the commit key's
+- **Commit:** one edit deleting both words (the first as shown) and the
+  space and inserting the merged word (or the two words with the space
+  moved), cased as the two words typed together, then the commit key's
   text. The strip offers the two words as typed, then the merged word. A
   Delete right after (in the same field, while the commit record holds, not
   after Return) puts both words and the space back, the caret after them,
@@ -4870,10 +4929,9 @@ space bar ("deli ate", "a out") become one ("delicate", "about"):
   There is no "Never correct" offer for a pair. After a merge no word is
   finished: a Delete of the space after it does not take the merged word
   back.
-- **Cost:** one touch read-out of the space tap and up to 26 lexicon
-  lookups at a commit key after a space tap with a point (median 0.003 ms
-  on the same messages); three word-model calls only when a merged word
-  exists.
+- **Cost:** one touch read-out of the space tap and up to 31 lexicon
+  lookups at a commit key after a space tap with a point; word-model calls
+  only when a merged word or moved space exists.
 
 **Evaluation of spaces** (`Tests/SpaceEvaluation.swift`): 60 invented
 messages run through the whole commit with taps at the key centres. Each
@@ -4903,6 +4961,22 @@ and parts could repeat, a margin of 1 split all four; three-letter runs
 gained 2 and split names like "isa"; letting lexicon words split gained 4.
 Merges were the same at every margin from 1 to 20 (119), 117 at 1000, and
 no pair merged at any of them.
+
+Since then the evaluation also types each word of four letters or more with
+a space at the space bar's centre at each position inside it (939), and
+every pair of words with the space at the space bar's centre (388), which
+must neither merge nor have its space moved (a moved space counts as a merge
+for the pairs too). On bundle b34, with the slip onto the letters over the
+space bar, three-word and typo splits, spaces typed for nothing, moved
+spaces and three-letter merges: spaces left out 361 right, 2 wrong;
+letters for the space 383 right, none wrong; merges 123 right, none wrong;
+spaces typed inside a word 829 merged right, none wrong; no pair merged or
+moved, high or centred; clean words, slips, names and chat spellings
+unchanged. Chosen on these and on development cases typed through the whole
+keyboard: `slipSpace` 0.3 against 0.15 split 9 more letters tapped in their
+middle for the space; without `slipOverLetters` two runs typed as meant lost
+a letter ("socall" → "so all", "oncan" → "on an"); `knownPairRatio` 20
+merged 8 more spaces inside words and no pair, 100 is kept for room.
 
 **Word models** (`WordModel`; reference: `tap/wordlm.py`, `tap/wordlstm.py`).
 All give log P(word | the sentence's previous words) over the lexicon's forms

@@ -983,9 +983,15 @@ final class KeyboardEditor {
             offered = (review, edit.text, context)
             return (correction.typed.count, [correction.replacement, edit.text])
         }
-        // A space bar tap after a word kept as typed: its point stays with the word it finished, for a merge at the next
-        // commit key (ARCHITECTURE.md, "Word autocorrect", Accidental spaces).
-        if typed, made == nil, action == .space { wordTaps.noteSpace(at: point) }
+        // A space bar tap after a word: its point stays with the word it finished, for a merge at the next commit key, and so
+        // does the word as typed when the space corrected it (ARCHITECTURE.md, "Word autocorrect", Accidental spaces).
+        if typed, action == .space {
+            if let made {
+                wordTaps.noteCorrectedSpace(at: point, typed: made.correction.record, shown: made.correction.replacement)
+            } else {
+                wordTaps.noteSpace(at: point)
+            }
+        }
         guard let offered else { return }
         let review = offered.review
         let showsStrip = action != .returnKey && !review.choices.isEmpty

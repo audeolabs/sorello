@@ -43,13 +43,16 @@ protocol WordCorrecting: AnyObject {
     /// correction by the split margin; nil otherwise.
     func split(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
                params: AutocorrectParams) -> String?
-    /// An accidental space (ARCHITECTURE.md, "Word autocorrect", Accidental spaces): for `previous` and `word` (lowercase
-    /// letters) typed with a space between them tapped at `space`, the lexicon word `previous` + a letter + `word`
-    /// ("delicate" for "deli ate"), lowercase, when the space tap as that letter and the merged word beat keeping both
-    /// words, and `previous` with `correction` (what a commit would otherwise make of `word`, if anything: a word, or a
-    /// split's two words), by the merge
-    /// margin; nil otherwise. `context` is the normalized text before `previous`.
-    func merge(context: String, previous: String, space: (x: Double, y: Double), word: String, correction: String?,
+    /// An accidental space (ARCHITECTURE.md, "Word autocorrect", Accidental spaces): for `previous` (lowercase letters as
+    /// typed, with its taps' `points`) and `word` (lowercase letters) typed with a space between them tapped at `space`, one
+    /// lexicon word (`previous` + a letter + `word`, "delicate" for "deli ate", or `previous` + `word`, "tomorrow" for "to
+    /// morrow") or two with the space moved by one letter ("the car" for "th ecar"), lowercase, when that beats keeping both
+    /// words, `previous` read as `shown` (what a commit put in for it at its space, when it corrected it), and `word` read as
+    /// `correction` (what a commit would otherwise make of it, if anything: a word, or a split's words; `wordPoints` are its
+    /// taps), by the merge margin;
+    /// nil otherwise. `context` is the normalized text before `previous`.
+    func merge(context: String, previous: String, points: [(x: Double, y: Double)?], shown: String?,
+               space: (x: Double, y: Double), word: String, wordPoints: [(x: Double, y: Double)?], correction: String?,
                keys: [PlacedKey], params: AutocorrectParams) -> String?
     /// Drops every cache that holds context or words (the keyboard calls it when it hides). Results after it
     /// are the same as before.
