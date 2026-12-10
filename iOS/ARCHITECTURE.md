@@ -4151,6 +4151,15 @@ transient context caches (`Autocorrector.forgetContext()`, `TapPrior.clear()`)
 are cleared so swipe, soft key edges and autocorrect never silently turn off
 mid-sentence on a system-wide memory warning.
 
+What the typing models hold is mostly mapped files, whose pages stay clean:
+the swipe lexicon keeps no table of its own, the tap model computes only its
+input projections into memory, and a word model's read-out of a context holds
+what the model computes (the LSTM's V + 2 class values, not one per form). The
+corrector's search buffers and the read-out's storage are reused from key to
+key rather than allocated anew, because the allocator keeps the high-water
+mark of freed memory dirty: the process footprint follows the peak of
+allocations, not what is live.
+
 **Checking the bundle's files** (`LFBinaryFile.Validation`). A file read in
 place (the swipe lexicon, the autocorrect lexicon and its word model) is
 validated in full by default: every entry, so a corrupt or hostile file
@@ -5024,8 +5033,10 @@ finished, the strip shows up to three words for it
   read-out holds what the model computes and reads any form from it: the
   unigram's value per frequency, the LSTM's value per output class (V + 2), the
   n-gram's value per form; every form reads as
-  `WordModel.logProbs(context:allFormsOf:)` gives it, bit for bit. Its storage
-  is kept for the next context and released by `forgetContext`. Each key then scans the prefix's id range for the best few and
+  `WordModel.logProbs(context:allFormsOf:)` gives it, bit for bit. Its storage,
+  and the corrector's search buffers (the candidate keys' letters, the
+  channel's columns), are kept for the next key and released by
+  `forgetContext`. Each key then scans the prefix's id range for the best few and
   runs the corrector's search, ranking edit candidates from the cached
   read-out when present. The corrector also caches the last typed word's
   analysis in memory (dropped with `forgetContext`) so a following commit-key

@@ -92,6 +92,10 @@ final class Autocorrector: WordCorrecting {
     /// The last word analyzed by `predictions` (while typing), reused by `spellingMatches` in the same
     /// keystroke and by `review` when a commit key immediately follows. Dropped by `forgetContext`.
     private var lastWordAnalysis: CachedWordAnalysis?
+    /// A typed word's candidate keys and its channel's columns: buffers kept from word to word, released by
+    /// `forgetContext`.
+    private var keyMatches = KeyMatches()
+    private let channel = Channel()
 
     init(lexicon: WordLexicon, model: WordModel, touch: TapDecoder.TouchModel = .standard, spelling: SpellingTables? = nil) {
         self.lexicon = lexicon
@@ -168,7 +172,7 @@ final class Autocorrector: WordCorrecting {
             let spelled = known || limit <= 0 ? [] : spellingMatches(context: context, word: word, params: p, limit: limit)
             return WordReview(correction: word, suggestions: [], spellingMatches: spelled)
         }
-        let candidates = lexicon.keys(within: edits, of: typed.codes)
+        let candidates = candidateKeys(within: edits, of: typed.codes)
         let search = buildSearch(typed, candidates: candidates, points: points, layout: layout, edits: edits, constants: constants)
         let words = Self.sentenceWords(context)
         let hasReadOut = completionContext == words && completion.formCount == lexicon.formCount
@@ -197,7 +201,7 @@ final class Autocorrector: WordCorrecting {
         if known || limit <= 0 {
             spelled = []
         } else {
-            spelled = spellingMatches(from: candidates.map { ($0.node, $0.distance) }, words: words, limit: limit)
+            spelled = spellingMatches(from: candidates.matches.map { ($0.node, $0.distance) }, words: words, limit: limit)
         }
         return WordReview(correction: correction, suggestions: suggested, spellingMatches: spelled, split: split)
     }
@@ -279,7 +283,7 @@ final class Autocorrector: WordCorrecting {
         lastWordAnalysis = nil
         if points.count == typed.bytes.count, n >= p.minLength, let constants = Constants(p), self.limit(n, p) >= 0,
            let layout = layout(for: keys) {
-            let candidates = lexicon.keys(within: self.limit(n, p), of: typed.codes)
+            let candidates = candidateKeys(within: self.limit(n, p), of: typed.codes)
             let search = buildSearch(typed, candidates: candidates, points: points, layout: layout, edits: self.limit(n, p),
                                      constants: constants)
             let scored = candidates.isEmpty ? nil : hasReadOut ? scoredFormsFromReadOut(search, params: p, bar: nil)
@@ -310,7 +314,7 @@ final class Autocorrector: WordCorrecting {
                                   keep: keep, single: scored.map { Self.best($0.scores, except: $0.ids, own: own) } ?? -.infinity)
                 let suggestions = scored.map { rankedSuggestions(ids: $0.ids, scores: $0.scores, keep: keep, own: own, limit: limit) }
                     ?? []
-                let spellingCandidates = known ? [] : search.candidates.map { ($0.node, $0.distance) }
+                let spellingCandidates = known ? [] : search.candidates.matches.map { ($0.node, $0.distance) }
                 lastWordAnalysis = CachedWordAnalysis(
                     key: WordCacheKey(context: context, word: word, points: points, keys: keys, params: p),
                     words: words, known: known, correction: correction ?? word,
@@ -694,7 +698,7 @@ final class Autocorrector: WordCorrecting {
               !lexicon.contains(word) else { return [] }
         let edits = self.limit(typed.codes.count, p)
         guard edits >= 0 else { return [] }
-        let candidates = lexicon.keys(within: edits, of: typed.codes).map { ($0.node, $0.distance) }
+        let candidates = candidateKeys(within: edits, of: typed.codes).matches.map { ($0.node, $0.distance) }
         guard !candidates.isEmpty else { return [] }
         return spellingMatches(from: candidates, words: Self.sentenceWords(context), limit: limit)
     }
@@ -703,8 +707,10 @@ final class Autocorrector: WordCorrecting {
     private func spellingMatches(from candidates: [(node: Int, distance: Int)], words: [String], limit: Int) -> [String] {
         var ids: [Int] = []
         var distances: [Int] = []
+        let archaic = archaicIDs
         for candidate in candidates {
-            for id in lexicon.formIDs(ofNode: candidate.node) where !archaicIDs.contains(id) {
+            lexicon.forEachFormID(ofNode: candidate.node) { id in
+                guard !archaic.contains(id) else { return }
                 ids.append(id)
                 distances.append(candidate.distance)
             }
@@ -808,14 +814,17 @@ final class Autocorrector: WordCorrecting {
         return keep
     }
 
-    /// Drops the word model's caches of sentence contexts, the completions' ranking of the last one, and the
-    /// last typed word's analysis. Otherwise the corrector keeps only the letters layout it last saw.
+    /// Drops the word model's caches of sentence contexts, the completions' ranking of the last one, the last typed
+    /// word's analysis, and the buffers kept for the next word's search. Otherwise the corrector keeps only the letters
+    /// layout it last saw.
     func forgetContext() {
         model.forgetContext()
         completionContext = nil
         completion.removeAll()
         completionUnknownLogProb = nil
         lastWordAnalysis = nil
+        keyMatches = KeyMatches()
+        channel.release()
     }
 
     /// The lexicon keys a typed key's corrections are drawn from, sorted (`Corrector.candidates`); empty for
@@ -862,7 +871,7 @@ final class Autocorrector: WordCorrecting {
     /// The typed key's candidate keys within its edit limit, its taps' touch table and the channel that scores
     /// a candidate (none without a candidate: only keeping the word and a split read the touch table then).
     private struct Search {
-        let candidates: [(node: Int, codes: [Int], distance: Int)]
+        let candidates: KeyMatches
         let table: [Double]
         /// Each typed letter's tap log likelihood at the space bar (−∞ without a tap or a space bar).
         let space: [Double]
@@ -874,26 +883,32 @@ final class Autocorrector: WordCorrecting {
         let n = typed.codes.count
         let limit = limit(n, p)
         guard limit >= 0 else { return nil }
-        let candidates = lexicon.keys(within: limit, of: typed.codes)
+        let candidates = candidateKeys(within: limit, of: typed.codes)
         guard !candidates.isEmpty, let layout = layout(for: keys) else { return nil }
         return buildSearch(typed, candidates: candidates, points: points, layout: layout, edits: limit, constants: constants)
     }
 
-    private func buildSearch(_ typed: Typed, candidates: [(node: Int, codes: [Int], distance: Int)],
+    /// The lexicon's keys within `limit` of `codes`, into the corrector's reused buffers (`keyMatches`).
+    private func candidateKeys(within limit: Int, of codes: [Int]) -> KeyMatches {
+        lexicon.keys(within: limit, of: codes, into: &keyMatches)
+        return keyMatches
+    }
+
+    private func buildSearch(_ typed: Typed, candidates: KeyMatches,
                              points: [(x: Double, y: Double)?], layout: Layout, edits limit: Int,
                              constants: Constants) -> Search {
         let n = typed.codes.count
         let (table, space) = touchTable(typed: typed, points: points, layout: layout)
         // No candidate to score (the usual run with a space left out): no insertion or spelling terms, no channel.
-        guard !candidates.isEmpty else { return Search(candidates: [], table: table, space: space, channel: nil) }
+        guard !candidates.isEmpty else { return Search(candidates: candidates, table: table, space: space, channel: nil) }
         let inserted = insertions(table: table, rows: n, layout: layout, constants: constants)
         var spelled: SpellingTerms?
         if let spelling, let logWeight = constants.logSpelling {
             spelled = spellingTerms(typed: typed.codes, table: table, inserted: inserted, tables: spelling, logWeight: logWeight,
                                     constants: constants)
         }
-        let channel = Channel(typed: typed.codes, edits: limit + 1, longest: candidates.map(\.codes.count).max() ?? 0, table: table,
-                              inserted: inserted, spelled: spelled, constants: constants)
+        channel.prepare(typed: typed.codes, edits: limit + 1, longest: candidates.longest, table: table, inserted: inserted,
+                        spelled: spelled, constants: constants)
         return Search(candidates: candidates, table: table, space: space, channel: channel)
     }
 
@@ -904,11 +919,10 @@ final class Autocorrector: WordCorrecting {
         guard let channel = search.channel else { return nil }
         var ids: [Int] = []
         var scores: [Double] = []
-        for candidate in search.candidates {
-            let score = channel.score(candidate.codes)
-            guard score.isFinite else { continue }
-            if let bar, !(score >= bar - 1e-9 * (1 + abs(bar))) { continue }
-            for id in lexicon.formIDs(ofNode: candidate.node) where !archaicIDs.contains(id) {
+        let archaic = archaicIDs
+        forEachChannelScore(search, channel: channel, bar: bar) { node, score in
+            lexicon.forEachFormID(ofNode: node) { id in
+                guard !archaic.contains(id) else { return }
                 ids.append(id)
                 scores.append(score)
             }
@@ -929,16 +943,28 @@ final class Autocorrector: WordCorrecting {
         guard let channel = search.channel else { return nil }
         var ids: [Int] = []
         var scores: [Double] = []
-        for candidate in search.candidates {
-            let score = channel.score(candidate.codes)
-            guard score.isFinite else { continue }
-            if let bar, !(score >= bar - 1e-9 * (1 + abs(bar))) { continue }
-            for id in lexicon.formIDs(ofNode: candidate.node) where !archaicIDs.contains(id) {
+        let archaic = archaicIDs
+        forEachChannelScore(search, channel: channel, bar: bar) { node, score in
+            lexicon.forEachFormID(ofNode: node) { id in
+                guard !archaic.contains(id) else { return }
                 ids.append(id)
                 scores.append(score + p.lmWeight * completion[id])
             }
         }
         return ids.isEmpty ? nil : (ids, scores)
+    }
+
+    /// Each candidate key's node and channel score, in key order, for those with a finite score (that reaches `bar`,
+    /// when given).
+    private func forEachChannelScore(_ search: Search, channel: Channel, bar: Double?, _ body: (Int, Double) -> Void) {
+        search.candidates.codes.withUnsafeBufferPointer { codes in
+            for match in search.candidates.matches {
+                let score = channel.score(UnsafeBufferPointer(rebasing: codes[match.start ..< match.start + match.count]))
+                guard score.isFinite else { continue }
+                if let bar, !(score >= bar - 1e-9 * (1 + abs(bar))) { continue }
+                body(match.node, score)
+            }
+        }
     }
 
     private static let apostrophe = UInt8(ascii: "'")
@@ -1214,75 +1240,85 @@ final class Autocorrector: WordCorrecting {
 /// sum is formed in the reference's order, so scores match its bits whatever is reused. Plain pointers and
 /// comparisons: it runs for every candidate, and the keyboard may be built without optimization. With the
 /// spelling channel the same loops read its precomputed terms (`Autocorrector.SpellingTerms`) instead of the
-/// motor costs; without, they read only the motor costs.
+/// motor costs; without, they read only the motor costs. One per corrector: `prepare` sets it up for a typed word
+/// in buffers that only grow, kept from word to word until `release`.
 private final class Channel {
-    private let n: Int
-    private let edits: Int
+    private var n = 0
+    private var edits = 0
     /// Values per column: (n + 1) × edits, index t × edits + k.
-    private let stride: Int
-    private let columns: UnsafeMutablePointer<Double>
-    private let typed: UnsafeMutablePointer<Int>
-    private let table: UnsafeMutablePointer<Double>
-    private let inserted: UnsafeMutablePointer<Double>
-    private let match: Double, omit: Double, transpose: Double
-    /// The spelling channel's terms (nil: the motor channel): aligned and before (n × 26), omissions
+    private var stride = 0
+    private var columns = Scratch<Double>()
+    private var typed = Scratch<Int>()
+    private var table = Scratch<Double>()
+    private var inserted = Scratch<Double>()
+    private var match = 0.0, omit = 0.0, transpose = 0.0
+    /// The spelling channel's terms (`spelling` false: the motor channel): aligned and before (n × 26), omissions
     /// (27 × 26) and transpositions (26 × 26); `inserted` then holds its insertions.
-    private let spelled: (aligned: UnsafeMutablePointer<Double>, before: UnsafeMutablePointer<Double>, omits: UnsafeMutablePointer<Double>,
-                          transposes: UnsafeMutablePointer<Double>)?
-    private var previous: [Int] = []
+    private var spelling = false
+    private var aligned = Scratch<Double>()
+    private var before = Scratch<Double>()
+    private var omits = Scratch<Double>()
+    private var transposes = Scratch<Double>()
+    /// The last candidate scored.
+    private var previous = Scratch<Int>()
+    private var previousCount = 0
 
-    init(typed codes: [Int], edits: Int, longest: Int, table rows: [Double], inserted insertions: [Double],
-         spelled terms: Autocorrector.SpellingTerms?, constants: Autocorrector.Constants) {
+    deinit { release() }
+
+    /// Frees every buffer.
+    func release() {
+        for scratch in [columns, table, inserted, aligned, before, omits, transposes] { scratch.deallocate() }
+        typed.deallocate()
+        previous.deallocate()
+        columns = Scratch()
+        typed = Scratch()
+        table = Scratch()
+        inserted = Scratch()
+        aligned = Scratch()
+        before = Scratch()
+        omits = Scratch()
+        transposes = Scratch()
+        previous = Scratch()
+        previousCount = 0
+    }
+
+    func prepare(typed codes: [Int], edits: Int, longest: Int, table rows: [Double], inserted insertions: [Double],
+                 spelled terms: Autocorrector.SpellingTerms?, constants: Autocorrector.Constants) {
         n = codes.count
         self.edits = edits
         stride = (codes.count + 1) * edits
-        columns = .allocate(capacity: (longest + 1) * stride)
-        columns.initialize(repeating: -.infinity, count: (longest + 1) * stride)
-        typed = .allocate(capacity: max(codes.count, 1))
-        typed.initialize(from: codes, count: codes.count)
-        table = .allocate(capacity: max(rows.count, 1))
-        table.initialize(from: rows, count: rows.count)
-        let mixed = terms?.inserted ?? insertions
-        inserted = .allocate(capacity: max(mixed.count, 1))
-        inserted.initialize(from: mixed, count: mixed.count)
-        spelled = terms.map { terms in
-            func copy(_ values: [Double]) -> UnsafeMutablePointer<Double> {
-                let pointer = UnsafeMutablePointer<Double>.allocate(capacity: max(values.count, 1))
-                pointer.initialize(from: values, count: values.count)
-                return pointer
-            }
-            return (copy(terms.aligned), copy(terms.before), copy(terms.omits), copy(terms.transposes))
+        columns.fill(repeating: -.infinity, count: (longest + 1) * stride)
+        typed.fill(from: codes)
+        table.fill(from: rows)
+        inserted.fill(from: terms?.inserted ?? insertions)
+        spelling = terms != nil
+        if let terms {
+            aligned.fill(from: terms.aligned)
+            before.fill(from: terms.before)
+            omits.fill(from: terms.omits)
+            transposes.fill(from: terms.transposes)
         }
         match = constants.match
         omit = constants.omit
         transpose = constants.transpose
-    }
-
-    deinit {
-        columns.deallocate()
-        typed.deallocate()
-        table.deallocate()
-        inserted.deallocate()
-        if let spelled {
-            spelled.aligned.deallocate()
-            spelled.before.deallocate()
-            spelled.omits.deallocate()
-            spelled.transposes.deallocate()
-        }
+        previous.reserve(longest)
+        previousCount = 0
     }
 
     /// log P(taps | candidate key) within the edit limit; −∞ when no alignment fits.
-    func score(_ candidate: [Int]) -> Double {
+    func score(_ candidate: UnsafeBufferPointer<Int>) -> Double {
         let m = candidate.count, e = edits
         guard m > 0 else { return -.infinity }
+        let columns = self.columns.base, previous = self.previous.reserve(m)
         var shared = 0
-        while shared < m, shared < previous.count, candidate[shared] == previous[shared] { shared += 1 }
-        previous = candidate
+        while shared < m, shared < previousCount, candidate[shared] == previous[shared] { shared += 1 }
+        for index in 0 ..< m { previous[index] = candidate[index] }
+        previousCount = m
         if shared == 0 {
             // Column 0: insertions before the first candidate letter, judged against it.
             for index in 0 ..< stride { columns[index] = -.infinity }
             columns[0] = 0
-            let before = spelled?.before ?? inserted
+            let before = spelling ? self.before.base : inserted.base
             var i = 1
             while i <= n, i < e {
                 columns[i * e + i] = columns[(i - 1) * e + i - 1] + before[(i - 1) * 26 + candidate[0]]
@@ -1301,12 +1337,13 @@ private final class Channel {
     }
 
     /// Column j (candidate letter j − 1) from columns j − 1 and j − 2.
-    private func column(_ j: Int, _ candidate: [Int]) {
+    private func column(_ j: Int, _ candidate: UnsafeBufferPointer<Int>) {
         let e = edits, c = candidate[j - 1]
+        let columns = self.columns.base, typed = self.typed.base, table = self.table.base, inserted = self.inserted.base
         let current = columns + j * stride, before = columns + (j - 1) * stride
         for index in 0 ..< stride { current[index] = -.infinity }
         // A typed letter at candidate letter c: a match, or a substitution (one edit).
-        let aligned = spelled?.aligned
+        let aligned = spelling ? self.aligned.base : nil
         var t = 1
         while t <= n {
             let add: Double
@@ -1324,7 +1361,7 @@ private final class Channel {
         }
         guard e > 1 else { return }
         // Candidate letter c omitted (after candidate letter j − 2, START for the first).
-        let omitted = spelled.map { $0.omits[(j >= 2 ? candidate[j - 2] : SpellingTables.start) * 26 + c] } ?? omit
+        let omitted = spelling ? omits.base[(j >= 2 ? candidate[j - 2] : SpellingTables.start) * 26 + c] : omit
         t = 0
         while t <= n {
             var k = 1
@@ -1338,7 +1375,7 @@ private final class Channel {
         // Two different candidate letters typed in swapped order.
         if j >= 2, n >= 2, candidate[j - 2] != c {
             let cp = candidate[j - 2], before2 = columns + (j - 2) * stride
-            let transposed = spelled.map { $0.transposes[cp * 26 + c] } ?? transpose
+            let transposed = spelling ? transposes.base[cp * 26 + c] : transpose
             t = 2
             while t <= n {
                 if typed[t - 1] == cp, typed[t - 2] == c {
@@ -1366,4 +1403,38 @@ private final class Channel {
             t += 1
         }
     }
+}
+
+/// A buffer of a trivial type (`Double`, `Int`) that only grows: allocated by the first `reserve` that needs more, and
+/// freed by `deallocate` (its owner's).
+private struct Scratch<Element> {
+    private(set) var pointer: UnsafeMutablePointer<Element>?
+    private(set) var capacity = 0
+
+    /// The buffer; valid after a `reserve` or `fill`.
+    var base: UnsafeMutablePointer<Element> { pointer! }
+
+    /// At least `count` elements (1 at least), keeping none of them when it grows.
+    @discardableResult
+    mutating func reserve(_ count: Int) -> UnsafeMutablePointer<Element> {
+        if let pointer, capacity >= max(count, 1) { return pointer }
+        pointer?.deallocate()
+        capacity = max(count, 1, capacity * 2)
+        let grown = UnsafeMutablePointer<Element>.allocate(capacity: capacity)
+        pointer = grown
+        return grown
+    }
+
+    mutating func fill(from values: [Element]) {
+        let base = reserve(values.count)
+        values.withUnsafeBufferPointer { values in
+            if let source = values.baseAddress { base.update(from: source, count: values.count) }
+        }
+    }
+
+    mutating func fill(repeating value: Element, count: Int) {
+        reserve(count).update(repeating: value, count: count)
+    }
+
+    func deallocate() { pointer?.deallocate() }
 }

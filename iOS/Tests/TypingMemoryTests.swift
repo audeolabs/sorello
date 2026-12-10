@@ -2,7 +2,7 @@ import Foundation
 
 /// What autocorrect keeps in memory between keystrokes (ARCHITECTURE.md, "Word autocorrect", Suggestions while typing):
 /// a word model's read-out holds what the model computes, not a value per form, and reads every form as it would; the
-/// corrector's reused read-out serves the next word without changing a result. Synthetic data only.
+/// corrector's buffers serve the next word without changing a result. Synthetic data only.
 enum TypingMemoryTests {
     static var tests: [TestCase] {
         [
@@ -10,6 +10,7 @@ enum TypingMemoryTests {
             ("readOutHoldsOnlyWhatTheModelComputes", testReadOutHoldsOnlyWhatTheModelComputes),
             ("readOutAtLeastVisitsExactlyThePassingForms", testReadOutAtLeastVisitsExactlyThePassingForms),
             ("readOutForgetsWithItsModel", testReadOutForgetsWithItsModel),
+            ("keyMatchesReuseTheirBuffers", testKeyMatchesReuseTheirBuffers),
             ("reusedCorrectorBuffersChangeNoResult", testReusedCorrectorBuffersChangeNoResult),
         ]
     }
@@ -106,6 +107,22 @@ enum TypingMemoryTests {
     }
 
     // MARK: The corrector's buffers
+
+    /// One `KeyMatches` reused across typed keys of every length finds what a fresh call finds.
+    private static func testKeyMatchesReuseTheirBuffers() {
+        var matches = KeyMatches()
+        for word in ["teh", "a", "thier", "cst", "lvoe", "interstellar", "zork", "the", ""] {
+            let codes = word.utf8.map { Int($0 - UInt8(ascii: "a")) }
+            for limit in [0, 2, 1] {
+                lexicon.keys(within: limit, of: codes, into: &matches)
+                let fresh = lexicon.keys(within: limit, of: codes)
+                TestSupport.expectEqual(matches.matches.map(\.node), fresh.map(\.node), "\(word) \(limit)")
+                TestSupport.expectEqual(matches.matches.map { Array(matches.codes(of: $0)) }, fresh.map(\.codes), "\(word) \(limit)")
+                TestSupport.expectEqual(matches.matches.map(\.distance), fresh.map(\.distance), "\(word) \(limit)")
+                TestSupport.expectEqual(matches.longest, fresh.map(\.codes.count).max() ?? 0)
+            }
+        }
+    }
 
     /// A corrector that has typed other words, and forgotten its context between some, predicts and reviews each word as
     /// a new corrector does, with and without the spelling channel.
