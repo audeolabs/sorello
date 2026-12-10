@@ -1302,15 +1302,20 @@ final class Autocorrector: WordCorrecting {
         return result
     }
 
-    /// log Σ exp of the read-out's log probabilities of `forms` (a word's start reads every form), read in place.
+    /// log Σ exp of the read-out's log probabilities of `forms` (a word's start reads every form), read in place in one
+    /// pass: the sum is kept against the largest value so far and rescaled when a larger one comes.
     private func logSumExp(_ forms: Range<Int>) -> Double {
-        guard !forms.isEmpty else { return -.infinity }
         var top = -Double.infinity
-        completion.forEach(in: forms) { _, logProb in if logProb > top { top = logProb } }
-        guard top.isFinite else { return top }
         var sum = 0.0
-        completion.forEach(in: forms) { _, logProb in sum += exp(logProb - top) }
-        return top + log(sum)
+        completion.forEach(in: forms) { _, logProb in
+            if logProb > top {
+                sum = top.isFinite ? sum * exp(top - logProb) + 1 : 1
+                top = logProb
+            } else if top.isFinite {
+                sum += exp(logProb - top)
+            }
+        }
+        return top.isFinite ? top + log(sum) : top
     }
 
     private static func logSumExp(_ values: [Double]) -> Double {

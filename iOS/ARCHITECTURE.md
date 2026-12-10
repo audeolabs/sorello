@@ -4416,8 +4416,8 @@ log(w · P_word + (1 − w) · P_character) for each of a–z and space, w =
 alone. Without a word model, or where no form continues the word (a name, a
 word outside the lexicon), the character prior decides alone. No new model:
 one read-out per sentence context, which the strip already makes, and one
-sum over the forms at a word's start, read in place from that read-out
-(cached per word so far). On the benchmark's dev split, weights 0.1 to 0.7
+pass over the forms that continue the word (every form at a word's start),
+read in place from that read-out (cached per word so far). On the benchmark's dev split, weights 0.1 to 0.7
 all raised the letters typed right under autocorrect (92.98% to 93.14 to
 93.50% at high noise), but only 0.1 also kept every word: noisy sentences
 5,237 → 5,242 of 5,328 words right, 587 → 591 of 666 sentences exact, nothing
@@ -5431,7 +5431,9 @@ finished, the strip shows up to three words for it
   `review` reuses it directly. Measured in the iPhone
   17 Pro simulator (iOS 26.4, Messages, 157,373 forms), a whole key press:
   first letter of a word median 2.5 ms, other keys median 0.5 ms, p95 1.4 ms.
-  Memory: one Double per form for the context (1.3 MB).
+  Memory: the read-out's values (for the LSTM one per output class, not one
+  per form), the search buffers and the scored forms, all kept from key to
+  key and released by `forgetContext`.
 - **Evaluation.** 90 invented messages about shopping, plans, work and
   family, each cut after one to three letters of a word
   (`Tests/CompletionEvaluation.swift`). On
@@ -5509,14 +5511,13 @@ offers up to three likely next words (`WordCorrecting.nextWords`):
   keyboard appears gets its strip without another key.
 - **Closing:** any other key, a swipe, dictation, a caret move or outside
   edit, the trackpad, another field and hiding.
-- **Cost** (bundle b34, optimized build on an M-series Mac, 110 word
-  boundaries of invented messages): at the space, the model's step, its
-  read-out and the scan take median 1.47 ms (p95 1.66 ms); the scan reads only
-  the LSTM's model words when no rare form can reach the floor ("<unk>"'s
-  probability times the largest rare form's share below it); the read-out is
-  cached for the context (`WordCorrecting.forgetContext` drops it
-  on hiding), so the next word's first letter then takes 0.02 ms instead of
-  1.42 ms. The space adds about 0.08 ms to a word boundary, and no memory.
+- **Cost:** at the space, the model's step, its read-out (`WordModel.readOut`:
+  for the LSTM its output classes, not every form) and the scan; the scan
+  reads only the LSTM's model words when no rare form can reach the floor
+  ("<unk>"'s probability times the largest rare form's share below it); the
+  read-out is cached for the context (`WordCorrecting.forgetContext` drops
+  it on hiding), so the next word's first letter reads it instead of
+  computing it again. The space adds no memory.
 
 **Never correct.** A revert offers to keep the word uncorrected for good, and
 nothing is stored unless the user accepts:
