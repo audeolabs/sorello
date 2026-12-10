@@ -2458,8 +2458,10 @@ the stream held.
   wait. `forget` cancels every transcription under way; a result that
   arrives anyway names a line the state no longer holds.
 - **Shutting down.** `shutdown()` stops hearing and returns once the
-  microphone and the stream are released, a capture still starting
-  included. Quitting Sorello and turning the experiment off call it.
+  microphone and the stream of every capture there was when it was
+  called are released, a capture still starting included. A capture
+  started after that is not waited for. Quitting Sorello and turning the
+  experiment off call it.
 
 ### Copy, Save… and Clear…
 

@@ -52,11 +52,12 @@ public final class MeetingRuntime {
     /// itself.
     public func systemInterrupted() { send(.systemInterrupted) }
 
-    /// Stops hearing and returns once the microphone and the stream are released, a capture still starting included.
-    /// For quitting, and for the experiment being turned off.
+    /// Stops hearing and returns once the microphone and the stream of every capture there was when it was called are
+    /// released, a capture still starting included. A capture started after that is not waited for. For quitting, and
+    /// for the experiment being turned off.
     public func shutdown() async {
         send(.stopPressed)
-        while let capture = captures.values.first { await capture.value }
+        for capture in Array(captures.values) { await capture.value }
     }
 
     // MARK: Events and effects

@@ -250,6 +250,30 @@ struct MeetingRuntimeTests {
         #expect(late.isReleased, "shutdown returned only once the late capture was let go")
     }
 
+    @Test func shutdownDoesNotWaitForACaptureStartedAfterIt() async throws {
+        let rig = Rig()
+        rig.capturing.holdStarts = true
+        rig.runtime.start()
+        await eventually("the first start") { rig.capturing.waitingStarts == 1 }
+        let returned = Flag()
+        let shutdown = Task {
+            await rig.runtime.shutdown()
+            returned.value = true
+        }
+        await settle()
+        rig.runtime.start()
+        await eventually("the second start") { rig.capturing.waitingStarts == 2 }
+        let first = try #require(rig.capturing.finishStart())
+        await eventually("shutdown returned") { returned.value }
+        #expect(first.isReleased)
+        let second = try #require(rig.capturing.finishStart())
+        await eventually("the second capture live") { rig.attempt != nil }
+        #expect(!second.isReleased, "shutdown left the new meeting alone")
+        rig.runtime.stop()
+        await eventually("the second capture's stop") { second.isReleased }
+        await shutdown.value
+    }
+
     @Test func everyTurnBeganReachesTheStateBeforeItsText() async throws {
         let rig = Rig()
         rig.runtime.start()
@@ -265,6 +289,12 @@ struct MeetingRuntimeTests {
         rig.runtime.stop()
         await eventually("the stop") { capture.isReleased }
     }
+}
+
+/// A flag the test and a task it starts both see.
+@MainActor
+final class Flag {
+    var value = false
 }
 
 /// `seconds` of silence, a second of speech, then enough silence for the turn to end.
