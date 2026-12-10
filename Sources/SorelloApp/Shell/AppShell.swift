@@ -3,6 +3,7 @@ import DictationCore
 import Persistence
 import SorelloUI
 import SpeechEngine
+import VoiceIsolation
 
 /// The menu-bar app (ARCHITECTURE.md, section 8, "Windows"): a status item with its menu, the main window and setup,
 /// one running instance, and a Dock icon only while one of its windows is open. It builds the composition at launch,
@@ -84,7 +85,7 @@ final class AppShell: NSObject, NSApplicationDelegate {
             // Only a build with an update feed has an updater; it starts with the app.
             updater: Updates.updater(for: info) { SparkleUpdater(info: $0) },
             modelFitsThisMac: model.map { $0.build != nil } ?? true, pill: overlay, levels: levels,
-            screenNotes: .system())
+            screenNotes: .system(), voiceIsolation: Self.voiceIsolation(info: info, paths: paths))
         self.app = app
         let models = WindowModels(app: app, pauseClosedWindows: true)
         self.models = models
@@ -255,6 +256,36 @@ final class AppShell: NSObject, NSApplicationDelegate {
         }
         source.resume()
         terminationSignal = source
+    }
+}
+
+extension AppShell {
+    /// Labs' "Only my voice": the profile, the Core ML runtime over the pinned models' store, their download, and the
+    /// engine that isolates a dictation. Nothing is downloaded or loaded until the user acts in Labs.
+    static func voiceIsolation(info: AppInfo, paths: AppPaths) -> VoiceIsolationDependencies {
+        let pinned = info.voiceIsolationPin.map {
+            PinnedModel(pin: $0, storeDirectory: paths.voiceIsolationModelsDirectory)
+        }
+        let (events, reported) = AsyncStream<VoiceRuntimeEvent>.makeStream()
+        let quick: (@Sendable () -> URL?)? = pinned.map { pinned in { @Sendable in pinned.storedDirectory } }
+        let verify: (@Sendable () -> URL?)? = pinned.map { pinned in { @Sendable in pinned.verifiedStoredDirectory() } }
+        let runtime = CoreMLVoiceIsolationRuntime(
+            appModelsDirectory: paths.voiceIsolationModelsDirectory, quickPinnedDirectory: quick,
+            verifyPinnedDirectory: verify,
+            onCohortReloaded: { @Sendable cohort in reported.yield(.cohortReloaded(cohort)) },
+            onPinnedBundleCorrupt: { @Sendable in reported.yield(.bundleCorrupt) })
+        let profile = VoiceProfile(cohort: runtime.cohort)
+        return VoiceIsolationDependencies(
+            profile: profile, store: VoiceProfileStore(fileURL: paths.voiceProfileFile), runtime: runtime,
+            download: pinned.map { PinnedDownload(model: $0, version: info.version) }, events: events,
+            wrapSpeech: { inner, activation, report in
+                VoiceIsolatingSpeechEngine(
+                    inner: inner, activation: activation,
+                    sessionFactory: { @Sendable micID, separate in
+                        runtime.makeSession(micID: micID, separateOverlaps: separate, profile: profile)
+                    },
+                    onReport: report)
+            })
     }
 }
 

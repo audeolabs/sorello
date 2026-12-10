@@ -178,6 +178,20 @@ public extension LabsModel {
                           detail: "“the fourth of march” becomes “4 March”.", symbol: "calendar"),
         ], switches: ["sample-tidy": true])
     }
+
+    /// A sample Labs screen with "Only my voice" on, its models and enrollment as given.
+    static func sampleVoiceIsolation(_ models: LabsVoiceIsolationState.Models,
+                                     enrollment: LabsVoiceIsolationState.Enrollment = .notEnrolled) -> LabsModel {
+        var enrolled = false
+        if case .enrolled = enrollment { enrolled = true }
+        return LabsModel(
+            experiments: [LabExperiment(id: LabsVoiceIsolationState.experimentID, title: "Only my voice",
+                                        detail: "Leaves out the TV and other voices, using a voice profile kept on this Mac.",
+                                        symbol: "person.wave.2")],
+            switches: [LabsVoiceIsolationState.experimentID: true],
+            voiceIsolation: LabsVoiceIsolationState(models: models, separateOverlaps: true, enrollment: enrollment,
+                                                    hasProfile: enrolled))
+    }
 }
 
 /// A sample About screen.
@@ -192,6 +206,8 @@ public extension AboutModel {
                            detail: "The Urbanist Project Authors, SIL Open Font License 1.1."),
                 NoticeItem(id: "permission-card", title: "Permission card",
                            detail: "Adapted from Scrawl and AskForPermission, MIT License."),
+                NoticeItem(id: "voice-isolation", title: "Voice isolation models",
+                           detail: "pyannote (MIT), WeSpeaker and LibriSpeech (CC-BY-4.0), MossFormer2 (Apache-2.0)."),
             ])
     }
 }

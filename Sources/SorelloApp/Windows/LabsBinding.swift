@@ -22,7 +22,13 @@ struct Lab {
                 detail: String(localized:
                     "Dictionary words can list what Sorello mishears them as, and those are written as the word."),
                 symbol: "ear"),
-             setting: \.soundsLike)]
+             setting: \.soundsLike),
+         Lab(experiment: LabExperiment(
+                id: LabsVoiceIsolationState.experimentID,
+                title: String(localized: "Only my voice"),
+                detail: String(localized: "Leaves out the TV and other voices, using a voice profile kept on this Mac."),
+                symbol: "person.wave.2"),
+             setting: \.onlyMyVoice)]
     }
 }
 
@@ -41,5 +47,8 @@ extension WindowModels {
             guard let lab = all.first(where: { $0.experiment.id == id }) else { return }
             app.settings[keyPath: lab.setting] = on
         })
+        guard let voice = app.voiceIsolation else { return }
+        follow(for: .main) { labs.voiceIsolation = voice.labsUIState }
+        labs.voiceIsolationActions = { voice.perform($0) }
     }
 }

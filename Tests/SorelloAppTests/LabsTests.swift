@@ -68,6 +68,11 @@ struct ScientificUnitsLabTests {
         #expect(Lab.all.first?.setting == \SettingsStore.spokenUnits)
     }
 
+    @Test func onlyMyVoiceFollowsIt() {
+        #expect(Lab.all.map(\.experiment.id) == ["spokenUnits", LabsVoiceIsolationState.experimentID])
+        #expect(Lab.all.last?.setting == \SettingsStore.onlyMyVoice)
+    }
+
     @Test func aDictationWritesUnitsAsSymbolsOnlyWhileTheExperimentIsOn() throws {
         let suite = try TemporaryDefaults()
         let settings = SettingsStore(defaults: suite.defaults)

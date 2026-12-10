@@ -8,6 +8,7 @@ import SorelloUI
 import SpeechEngine
 import Synchronization
 import Testing
+import VoiceIsolation
 @testable import SorelloApp
 
 // Fakes for every adapter the composition is built from. None of them touches the keyboard, the pasteboard, the
@@ -338,7 +339,7 @@ final class Harness {
          compute: SpeechCompute = .neuralEngine, download: FakeDownload? = nil, readiness: EngineReadiness = .ready,
          microphone: any MicrophoneAuthorizing = GrantedMicrophone(), updater: FakeUpdater? = nil,
          microphones: any MicrophoneListing = FakeMicrophones(), screenNotes: ScreenNotePlatform? = nil,
-         clock: ManualClock = ManualClock(),
+         clock: ManualClock = ManualClock(), voiceIsolation: VoiceIsolationDependencies? = nil,
          keyboard: @escaping @MainActor () -> ShortcutFormatter = { ShortcutFormatter(layout: NoKeys()) }) {
         self.clock = clock
         let trust = FakeTrust(trusted)
@@ -358,7 +359,7 @@ final class Harness {
         let speech = self.speech
         app = AppComposition(info: info, storage: AppStorage(paths: AppPaths(root: directory), defaults: defaults),
                              platform: platform, speech: { _ in speech }, download: download, updater: updater,
-                             pill: pill, levels: LevelFeed(), screenNotes: screenNotes)
+                             pill: pill, levels: LevelFeed(), screenNotes: screenNotes, voiceIsolation: voiceIsolation)
         windows = WindowModels(app: app)
     }
 

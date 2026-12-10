@@ -28,7 +28,7 @@ import Testing
         let notice = try #require(notices.first { $0.title == "Urbanist" })
         #expect(notice.detail.contains("The Urbanist Project Authors"))
         #expect(notice.detail.contains("SIL Open Font License 1.1"))
-        #expect(notices.map(\.id) == [notice.id, "permission-card", "sparkle"],
+        #expect(notices.map(\.id) == [notice.id, "permission-card", "sparkle", "voice-isolation"],
                 "a notice for work the app does not ship, or none for work it does")
 
         let shown = ShownNotices()
@@ -61,6 +61,40 @@ import Testing
                      "Orson Peters", "Mark Hamlin"] {
             #expect(shipped.contains(part), "\(part)")
         }
+    }
+}
+
+/// Labs' voice-isolation models are credited in every build, since any build can download them, and their notice opens
+/// their own NOTICE and licences, with the CC-BY-4.0 text the speech model already ships.
+@MainActor
+@Suite struct VoiceIsolationNoticeTests {
+    @Test func aboutOpensTheVoiceModelsNoticesFromTheBundle() throws {
+        let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
+        let app = directory.url.appendingPathComponent("Example.app", isDirectory: true)
+        let resources = app.appendingPathComponent("Contents/Resources", isDirectory: true)
+        let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: resources.appendingPathComponent("ModelNotices"),
+                                                withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: repository.appendingPathComponent("Resources/VoiceIsolationNotices"),
+                                         to: resources.appendingPathComponent("VoiceIsolationNotices"))
+        try FileManager.default.copyItem(at: repository.appendingPathComponent("Resources/ModelNotices/LICENSE"),
+                                         to: resources.appendingPathComponent("ModelNotices/LICENSE"))
+        try FileManager.default.copyItem(at: repository.appendingPathComponent("Models/voice-isolation.lock.json"),
+                                         to: resources.appendingPathComponent("voice-isolation.lock.json"))
+        let plist: [String: Any] = ["CFBundleIdentifier": "com.example.dictation", "CFBundleName": "Example",
+                                    "CFBundlePackageType": "APPL"]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        let info = AppInfo(bundle: try #require(Bundle(url: app)))
+        #expect(info.voiceIsolationPin?.model == "sorello-voice-isolation-1")
+        #expect(info.voiceIsolationNotices.map { $0.pathComponents.suffix(2).joined(separator: "/") }
+                == ["VoiceIsolationNotices/NOTICE", "VoiceIsolationNotices/LICENSE-MIT",
+                    "VoiceIsolationNotices/LICENSE-APACHE-2.0", "ModelNotices/LICENSE"])
+
+        let harness = Harness(directory: directory.url, defaults: suite.defaults)
+        let notice = try #require(harness.windows.main.about.thirdPartyNotices.first { $0.id == "voice-isolation" })
+        for part in ["pyannote (MIT)", "CC-BY-4.0", "MossFormer2 (Apache-2.0)"] { #expect(notice.detail.contains(part)) }
     }
 }
 

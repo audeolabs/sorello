@@ -192,6 +192,8 @@ final class WindowModels {
                 app.navigation.showNotice("Urbanist", app.info.fontLicence.map { [$0] } ?? [])
             case "sparkle":
                 app.navigation.showNotice("Sparkle", app.info.thirdPartyNotices.map { [$0] } ?? [])
+            case "voice-isolation":
+                app.navigation.showNotice(String(localized: "Voice isolation models"), app.info.voiceIsolationNotices)
             default:
                 app.navigation.showNotice(String(localized: "Permission card"),
                                           app.info.thirdPartyNotices.map { [$0] } ?? [])
@@ -216,6 +218,9 @@ final class WindowModels {
                                    comment: "About: the permission card's notice")),
          NoticeItem(id: "sparkle", title: "Sparkle",
                     detail: String(localized: "Andy Matuschak and the Sparkle Project, MIT License.",
-                                   comment: "About: the updater's notice"))]
+                                   comment: "About: the updater's notice")),
+         NoticeItem(id: "voice-isolation", title: String(localized: "Voice isolation models"),
+                    detail: String(localized: "pyannote (MIT), WeSpeaker and LibriSpeech (CC-BY-4.0), MossFormer2 (Apache-2.0).",
+                                   comment: "About: Labs' optional voice-isolation models' notice"))]
     }
 }

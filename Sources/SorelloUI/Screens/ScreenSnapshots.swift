@@ -64,6 +64,23 @@ public enum ScreenSnapshots {
             main("runlog-off", height: 640, window(.runLog) { $0.runLogReplaced(RunLogModel(items: [], isEnabled: false)) }),
             main("labs", height: 640, .sample(section: .labs)),
             main("labs-empty", height: 640, window(.labs) { $0.labsReplaced(LabsModel()) }),
+            main("labs-voice-download", height: 760,
+                 window(.labs) { $0.labsReplaced(.sampleVoiceIsolation(.download(.notStarted(size: 137_384_470)))) }),
+            main("labs-voice-downloading", height: 760, window(.labs) {
+                $0.labsReplaced(.sampleVoiceIsolation(.download(.downloading(received: 64_000_000, size: 137_384_470))))
+            }),
+            main("labs-voice-download-failed", height: 760, window(.labs) {
+                $0.labsReplaced(.sampleVoiceIsolation(.download(.failed(.connection, size: 137_384_470))))
+            }),
+            main("labs-voice-missing", height: 760, window(.labs) { $0.labsReplaced(.sampleVoiceIsolation(.missing)) }),
+            main("labs-voice-recording", height: 760, window(.labs) {
+                $0.labsReplaced(.sampleVoiceIsolation(.ready(overlapAvailable: true),
+                    enrollment: .recording(elapsedSeconds: 5.5, targetSeconds: 10, level: 0.6)))
+            }),
+            main("labs-voice-enrolled", height: 760, window(.labs) {
+                $0.labsReplaced(.sampleVoiceIsolation(.ready(overlapAvailable: true),
+                                                      enrollment: .enrolled(micCount: 2, hasTemporaryShift: true)))
+            }),
             main("about", height: 860, .sample(section: .about)),
             main("about-updates", height: 860, window(.about) { window in
                 window.about.checksForUpdates = true

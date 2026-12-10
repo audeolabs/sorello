@@ -22,6 +22,10 @@ nonisolated struct AppInfo: Sendable, Equatable {
     var modelName: String?
     /// The model's notices, `ModelNotices` in the app's resources, which ship whether or not the app carries the model.
     var modelNoticesDirectory: URL?
+    /// The pin for Labs' optional voice-isolation models, `voice-isolation.lock.json` in the app's resources.
+    var voiceIsolationPin: ModelPin?
+    /// Their notices, `VoiceIsolationNotices` in the app's resources.
+    var voiceIsolationNoticesDirectory: URL?
     /// `ThirdPartyNotices.md` in the app's resources.
     var thirdPartyNotices: URL?
     /// The display font's licence, `Fonts/Urbanist-OFL.txt` in the app's resources.
@@ -35,7 +39,8 @@ nonisolated struct AppInfo: Sendable, Equatable {
 
     init(name: String, version: String, build: String, copyright: String? = nil, bundleIdentifier: String? = nil,
          modelDirectory: URL? = nil, pin: ModelPin? = nil, modelName: String? = nil,
-         modelNoticesDirectory: URL? = nil, thirdPartyNotices: URL? = nil, fontLicence: URL? = nil,
+         modelNoticesDirectory: URL? = nil, voiceIsolationPin: ModelPin? = nil,
+         voiceIsolationNoticesDirectory: URL? = nil, thirdPartyNotices: URL? = nil, fontLicence: URL? = nil,
          updateFeed: URL? = nil) {
         self.name = name
         self.version = version
@@ -46,6 +51,8 @@ nonisolated struct AppInfo: Sendable, Equatable {
         self.pin = pin
         self.modelName = modelName ?? pin?.model
         self.modelNoticesDirectory = modelNoticesDirectory
+        self.voiceIsolationPin = voiceIsolationPin
+        self.voiceIsolationNoticesDirectory = voiceIsolationNoticesDirectory
         self.thirdPartyNotices = thirdPartyNotices
         self.fontLicence = fontLicence
         self.updateFeed = updateFeed
@@ -61,6 +68,9 @@ nonisolated struct AppInfo: Sendable, Equatable {
         let hasModel = model.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("bundle.json").path) }
             ?? false
         let pin = resources.flatMap { try? ModelPin(contentsOf: $0.appendingPathComponent("model.lock.json")) }
+        let voicePin = resources.flatMap {
+            try? ModelPin(contentsOf: $0.appendingPathComponent("voice-isolation.lock.json"))
+        }
         self.init(name: string("CFBundleDisplayName") ?? string("CFBundleName")
                       ?? bundle.executableURL?.lastPathComponent ?? ProcessInfo.processInfo.processName,
                   version: string("CFBundleShortVersionString") ?? "",
@@ -71,6 +81,9 @@ nonisolated struct AppInfo: Sendable, Equatable {
                   pin: pin,
                   modelName: pin?.model ?? (hasModel ? model.flatMap(Self.modelName(in:)) : nil),
                   modelNoticesDirectory: resources?.appendingPathComponent("ModelNotices", isDirectory: true),
+                  voiceIsolationPin: voicePin,
+                  voiceIsolationNoticesDirectory: resources?.appendingPathComponent("VoiceIsolationNotices",
+                                                                                    isDirectory: true),
                   thirdPartyNotices: resources?.appendingPathComponent("ThirdPartyNotices.md"),
                   fontLicence: resources?.appendingPathComponent("Fonts/Urbanist-OFL.txt"),
                   updateFeed: isApp ? string("SUFeedURL").flatMap(URL.init(string:)) : nil)
@@ -96,6 +109,16 @@ nonisolated struct AppInfo: Sendable, Equatable {
     var modelNotices: [URL] {
         guard let modelNoticesDirectory else { return [] }
         return ["NOTICE", "LICENSE", "Software-LICENSE"].map { modelNoticesDirectory.appendingPathComponent($0) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    /// The voice-isolation models' notices and licences. WeSpeaker's and LibriSpeech's CC-BY-4.0 is the speech model's
+    /// own licence text, so it is opened from `ModelNotices` rather than shipped twice.
+    var voiceIsolationNotices: [URL] {
+        let own = ["NOTICE", "LICENSE-MIT", "LICENSE-APACHE-2.0"].compactMap {
+            voiceIsolationNoticesDirectory?.appendingPathComponent($0)
+        }
+        return (own + [modelNoticesDirectory?.appendingPathComponent("LICENSE")].compactMap { $0 })
             .filter { FileManager.default.fileExists(atPath: $0.path) }
     }
 }

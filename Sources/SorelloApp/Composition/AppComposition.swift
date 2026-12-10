@@ -8,6 +8,7 @@ import Persistence
 import SorelloUI
 import SpeechEngine
 import Synchronization
+import VoiceIsolation
 
 /// Where the app keeps its data: the directory and the settings' defaults. The app's are under its bundle
 /// identifier; tests and the self-test pass temporary ones.
@@ -54,6 +55,21 @@ struct Navigation {
     var quit: @MainActor () -> Void = {}
 }
 
+/// What Labs' "Only my voice" is made from. `wrapSpeech` wraps the engine for the session only, given what the
+/// experiment is set to when a stream opens and where each dictation's report goes; files, screen notes, Run Log
+/// retries and a recovered dictation are transcribed by the engine itself.
+struct VoiceIsolationDependencies {
+    var profile: VoiceProfile
+    var store: VoiceProfileStore
+    var runtime: any VoiceIsolationRuntimeProviding
+    /// The models' download, which only the user's Download in Labs starts; nil in a copy with no pin for them.
+    var download: (any ModelDownloading)?
+    var events: AsyncStream<VoiceRuntimeEvent>?
+    var wrapSpeech: (_ inner: any SpeechTranscribing,
+                     _ activation: @escaping @Sendable () -> VoiceIsolationActivation,
+                     _ report: @escaping @Sendable (VoiceIsolationReport) -> Void) -> any SpeechTranscribing
+}
+
 /// The composition root (ARCHITECTURE.md, section 2): the only place that knows every module. It builds each object
 /// once, from the stores to the session, and passes it where it is needed; there are no singletons. The app shell
 /// owns one of these for the app's whole life, and with it the session runtime, which nothing else holds strongly.
@@ -83,6 +99,8 @@ final class AppComposition {
     let notes: ScreenNoteCoordinator?
     /// Their adapters.
     let screenNotes: ScreenNotePlatform?
+    /// Labs' "Only my voice"; nil in a graph given no dependencies for it, and then dictation is not wrapped.
+    let voiceIsolation: VoiceIsolationCoordinator?
     /// What the windows ask of the shell; the shell fills it in.
     var navigation = Navigation()
 
@@ -98,10 +116,12 @@ final class AppComposition {
     /// - `modelFitsThisMac`: whether the app's pin has a build for this Mac, so a file's transcription can tell a model
     ///   not yet downloaded from none at all. A copy without a pin, given its model directly, has one.
     /// - `pill`: where the pill is drawn; `levels` is the feed it draws the voice from.
+    /// - `voiceIsolation`: Labs' "Only my voice", which wraps only the session's speech.
     init(info: AppInfo, storage: AppStorage, platform: AppPlatform,
          speech makeSpeech: (DictionaryStore) -> any AppSpeech, download: (any ModelDownloading)? = nil,
          updater: (any Updating)? = nil, modelFitsThisMac: Bool = true, pill: any PillPresenting,
-         levels: LevelFeed, screenNotes: ScreenNotePlatform? = nil) {
+         levels: LevelFeed, screenNotes: ScreenNotePlatform? = nil,
+         voiceIsolation voiceDeps: VoiceIsolationDependencies? = nil) {
         self.info = info
         self.updater = updater
         defaults = storage.defaults
@@ -134,7 +154,22 @@ final class AppComposition {
         self.pill = pill
 
         let live = self.live
-        let ports = SessionPorts(capture: platform.capture, speech: speech, inserter: platform.inserter,
+        let textRules: @MainActor @Sendable () -> any TranscriptProcessing = {
+            TextRulesSnapshot(settings: settings, macros: macros.macros)
+        }
+        let voice = voiceDeps.map { deps in
+            VoiceIsolationCoordinator(settings: settings, deps: deps, platform: platform, speech: speech, micID: {
+                MicrophoneChoice.resolve(live.microphones, chosenID: settings.microphoneID,
+                                         avoidBluetooth: settings.avoidBluetoothMicrophone)?.device.id ?? "default"
+            }, textRules: textRules)
+        }
+        voiceIsolation = voice
+        let sessionSpeech = voice.map { voice in
+            voice.deps.wrapSpeech(speech, { voice.activation.withLock { $0 } }, { report in
+                Task { @MainActor in voice.handleReport(report) }
+            })
+        } ?? speech
+        let ports = SessionPorts(capture: platform.capture, speech: sessionSpeech, inserter: platform.inserter,
                                  microphone: platform.microphone, frontmostApp: platform.frontmostApp, history: history,
                                  levels: LevelFeedSink(feed: levels), clock: platform.clock)
         let runtime = SessionRuntime(
@@ -143,8 +178,9 @@ final class AppComposition {
                 SessionSettings(settings: settings, dictionaryEditable: dictionary.canEdit,
                                 accessibilityTrusted: live.accessibilityTrusted)
             },
-            textRules: { TextRulesSnapshot(settings: settings, macros: macros.macros) })
+            textRules: textRules)
         self.runtime = runtime
+        voice?.isDictating = { [weak runtime] in runtime.map { $0.state.capture != CaptureState.idle } ?? false }
         let relay = TriggerRelay(runtime: runtime)
         self.relay = relay
         let corrections = CorrectionCoordinator(
@@ -174,18 +210,32 @@ final class AppComposition {
         self.notes = notes
         relay.notes = notes
 
-        runtime.onStart = { [weak corrections] id, app in corrections?.dictationStarted(id, app: app) }
+        runtime.onStart = { [weak corrections, weak voice] id, app in
+            voice?.onDictationStarted()
+            corrections?.dictationStarted(id, app: app)
+        }
         runtime.willInsert = { [weak corrections] id, _, destination in
             await corrections?.willInsert(id, destination: destination)
         }
-        runtime.onCompletion = { [weak corrections] in corrections?.dictationCompleted($0) }
+        runtime.onCompletion = { [weak corrections, weak voice] completion in
+            corrections?.dictationCompleted(completion)
+            if completion.ending == .insertion(.inserted) {
+                voice?.onDictationPasted()
+            } else {
+                voice?.onDictationDiscarded()
+            }
+        }
         dictionary.didChange = { [weak corrections] in corrections?.dictionaryChanged() }
         platform.shortcuts.handler = relay
 
         let clock = platform.clock
         pill.onStop = { [weak runtime] in runtime?.handle(.pillStopClicked, at: clock.now) }
         pill.onCancel = { [weak runtime] in runtime?.handle(.pillCancelClicked, at: clock.now) }
-        pill.onNoticeAction = { [weak corrections, weak notes] notice, action in
+        pill.onNoticeAction = { [weak corrections, weak notes, weak voice] notice, action in
+            if VoiceNoticeID.owns(notice) {
+                voice?.noticeAction(notice, action: action)
+                return
+            }
             if NoteNoticeID.owns(notice) {
                 notes?.noticeAction(action)
                 return
@@ -204,6 +254,7 @@ final class AppComposition {
         live.microphones = platform.microphones.current()
         live.screenRecordingGranted = screenNotes?.permission.isGranted ?? false
         notes?.start()
+        voiceIsolation?.start()
         let history = self.history
         watching.append(Task { await history.load() })
         runtime.start()
@@ -256,6 +307,7 @@ final class AppComposition {
         for task in watching { task.cancel() }
         watching = []
         corrections.quitting()
+        voiceIsolation?.stop()
         platform.shortcuts.stop()
         // A recording is discarded by the first cancel, the pipeline by the second (rule 6). A paste already under
         // way is never retracted; it finishes, and its clipboard is restored, before the wait below returns.
@@ -290,13 +342,17 @@ final class AppComposition {
 
     private func follow() {
         let runtime = self.runtime, corrections = self.corrections, pill = self.pill, settings = self.settings
-        let notes = self.notes
+        let notes = self.notes, voice = voiceIsolation
         // The pill: the session's content first; the app's own notices only when the session shows nothing, a
-        // suggestion before a screen note's.
+        // suggestion before "Only my voice"'s offer, and that before a screen note's. The offer replaces the
+        // session's "Nothing heard", which is what a suppressed dictation would otherwise say.
         following.append(Following {
             let session = runtime.pill
+            var nothingHeard = false
+            if case .notice(let notice) = session, notice.message == .nothingHeard { nothingHeard = true }
             let choice = Self.pill(session: session == .hidden ? nil : PillDisplay(session), suggestion: corrections.notice,
-                                   note: notes?.notice, noteInProgress: notes.map { $0.phase != .idle } ?? false)
+                                   note: notes?.notice, noteInProgress: notes.map { $0.phase != .idle } ?? false,
+                                   voiceNotice: voice?.notice, sessionIsNothingHeard: nothingHeard)
             if choice.preemptsSuggestion { corrections.preempt() }
             pill.show(choice.display)
         })
@@ -327,14 +383,18 @@ final class AppComposition {
         })
     }
 
-    /// What the pill shows, first of: the session's content; a screen note's notice while one records or is made;
-    /// a dictionary suggestion; a screen note's other notices; nothing. The session's content and a note in progress
-    /// withdraw a suggestion.
+    /// What the pill shows, first of: "Only my voice"'s offer in place of the session's "Nothing heard"; the
+    /// session's content; a screen note's notice while one records or is made; a dictionary suggestion; "Only my
+    /// voice"'s offer; a screen note's other notices; nothing. The session's content (or the offer in its place) and
+    /// a note in progress withdraw a suggestion.
     nonisolated static func pill(session: PillDisplay?, suggestion: PillDisplay.Notice?, note: PillDisplay.Notice?,
-                                 noteInProgress: Bool) -> (display: PillDisplay, preemptsSuggestion: Bool) {
+                                 noteInProgress: Bool, voiceNotice: PillDisplay.Notice? = nil,
+                                 sessionIsNothingHeard: Bool = false) -> (display: PillDisplay, preemptsSuggestion: Bool) {
+        if sessionIsNothingHeard, let voiceNotice { return (.notice(voiceNotice), true) }
         if let session { return (session, true) }
         if noteInProgress, let note { return (.notice(note), true) }
         if let suggestion { return (.notice(suggestion), false) }
+        if let voiceNotice { return (.notice(voiceNotice), false) }
         if let note { return (.notice(note), false) }
         return (.hidden, false)
     }
