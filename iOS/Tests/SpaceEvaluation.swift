@@ -110,7 +110,7 @@ enum SpaceEvaluation {
     /// The counts on bundle b34 (ARCHITECTURE.md, "Word autocorrect", Evaluation of spaces): at least `right` put in as
     /// meant and at most `wrong` changed otherwise; for the kinds that must stay, at most `wrong` split or merged.
     static let guards: [String: (right: Int, wrong: Int)] = [
-        "omitted": (361, 2), "slipped": (383, 0), "merged": (123, 0), "extra": (829, 0),
+        "omitted": (365, 2), "slipped": (387, 0), "merged": (123, 0), "extra": (829, 0),
         "clean": (0, 0), "typos": (0, 0), "names": (0, 0), "compounds": (0, 2), "slang": (0, 0), "pairs": (0, 0), "spaced": (0, 0),
     ]
 
