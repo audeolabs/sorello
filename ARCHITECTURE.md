@@ -47,10 +47,10 @@ two apps share and what keeps them apart.
   decides because it has the highest impact factor of the journals
   compared (Nature, Science, JACS), with one exception the owner chose:
   the litre is a capital L, the SI's other symbol for it and the one the
-  recognizer, ACS journals and NIST write. The units are SI's and a few
-  that labs use beside them (ångström, dalton, base pair, electronvolt,
-  bar), each with the SI prefixes it is used with, so a unit is a row in
-  a table and its prefixed forms follow from it.
+  recognizer, ACS journals and NIST write. The units are the SI units labs
+  use most and a few they use beside them (ångström, dalton, base pair,
+  electronvolt, bar), each with the SI prefixes it is used with, so a unit
+  is a row in a table and its prefixed forms follow from it.
   It runs after numbers and before spoken delimiters, and
   `SpokenUnitFormatter` says exactly what it changes. All of these are
   small deterministic rules.

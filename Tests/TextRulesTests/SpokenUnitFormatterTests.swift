@@ -131,8 +131,11 @@ import TextRules
             ("20 uA", "20 μA"), ("5 µF", "5 μF"), ("10 uV", "10 μV"), ("3 \u{2126}", "3 Ω"),
             ("10 k\u{2126}", "10 kΩ"), ("5 kHz", "5 kHz"), ("2 MPa", "2 MPa"), ("50 kDa", "50 kDa"),
             ("3 mSv", "3 mSv"), ("5 dl", "5 dL"), ("at 70 mv", "at 70 mV"),
+            ("10 centigrays", "10 cGy"), ("10 cGy", "10 cGy"), ("3 \u{212B}", "3 Å"),
         ])
         unchanged(["5 V", "2 A", "grade 5 A/B", "a 5 S/N ratio", "5 J/g", "5 um", "the 3 us", "at 5 pm", "two mv"])
+        // "kb" and "Mb" written are as often data as base pairs.
+        unchanged(["a 100 Mb/s link", "download at 10 kb/s"])
     }
 
     /// A written symbol with a prefix is a unit after a number said in words too; one without stays.
@@ -140,7 +143,8 @@ import TextRules
         check([
             ("Dissolve one mg per milliliter in water.", "Dissolve 1 mg mL⁻¹ in water."),
             ("Add a hundred and five mL of ethanol.", "Add 105 mL of ethanol."), ("two kHz", "2 kHz"),
-            ("five µL", "5 μL"),
+            ("five µL", "5 μL"), ("Add one mcg of protein", "Add 1 μg of protein"),
+            ("Hold at seventy mV", "Hold at 70 mV"),
         ])
         unchanged(["He makes a hundred K a year", "set two min values", "two Hz"])
     }
@@ -227,6 +231,7 @@ import TextRules
             ("100 minus 20 degrees Celsius", "100 minus 20 °C"), ("20 °C minus 5 °C", "20 °C minus 5 °C"),
             ("37 degrees Celsius minus 2 degrees Celsius", "37 °C minus 2 °C"), ("a -50 K drop", "a -50 K drop"),
             ("minus 50 K in revenue", "minus 50 K in revenue"), ("minus 50 kelvin", "−50 K"),
+            ("a change of minus five millikelvin", "a change of −5 mK"), ("at -20 mK", "at −20 mK"),
         ])
         // Only a temperature: elsewhere "minus" is arithmetic.
         check([("10 milliliters minus two milliliters", "10 mL minus 2 mL")])

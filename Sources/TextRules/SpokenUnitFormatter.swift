@@ -29,10 +29,10 @@ import Foundation
 ///   (°C, °F, K), time (h, min, s), frequency (Hz), energy (J, eV), power (W), electricity (A, V, Ω, C, F, S),
 ///   magnetic field (T), force (N), pressure (Pa, bar), radioactivity and dose (Bq, Gy, Sv), molecular mass (Da) and
 ///   sequence length (bp, kb, Mb), each with the SI prefixes it is used with: "kilojoules" → "kJ", "microamps" →
-///   "μA". Names that are everyday words or names too count only with a prefix: "amps", "Teslas", "grays",
-///   "Siemens", "daltons" and "bars" stay, "milliamps" → "mA". The recognizer's own one-letter symbols for the newer
-///   units (V, A, W, J, N, C, F, S, T) are left as written: each is already the symbol, and a capital after a
-///   number is often something else ("grade 5 A", "5 S/N").
+///   "μA". Six names are everyday words or names too, so they count only with a prefix: "amps", "Teslas",
+///   "grays", "Siemens", "daltons" and "bars" stay, "milliamps" → "mA". The recognizer's own one-letter symbols
+///   for the newer units (V, A, W, J, N, C, F, S, T) are left as written: each is already the symbol, and a
+///   capital after a number is often something else ("grade 5 A", "5 S/N").
 /// - "squared" or "cubed" after a unit is its power ("m²"). "per" and a unit, or a slash and a unit, after the unit
 ///   become a negative exponent: "mg/kg/h" → "mg kg⁻¹ h⁻¹", "meters per second squared" → "m s⁻²".
 /// - Before a temperature, "minus" or "negative", or a hyphen, that does not follow a number is the minus sign, at
@@ -50,15 +50,16 @@ public enum SpokenUnitFormatter {
             guard let symbol = symbol(unit) else { continue }
             let written = symbols.written[unit] != nil
             // A written "K" is as often a thousand ("50 K in revenue") as a kelvin, so it takes no sign.
-            let temperature = symbol == "\u{B0}C" || symbol == "\u{B0}F" || (symbol == "K" && !written)
+            let temperature = ["\u{B0}C", "\u{B0}F", "mK"].contains(symbol) || (symbol == "K" && !written)
             guard let quantity = Quantity(before: match.range(at: 1).location, in: source, numberWords: numberWords,
                                           tight: unit.hasPrefix("\u{B0}") || unit.hasPrefix("\u{BA}"),
                                           temperature: temperature, after: copied),
                   quantity.start >= copied,
                   // The recognizer writes a symbol after digits; after words it is something else ("two min values").
-                  // One with a prefix is plainly a unit ("one mg").
+                  // One with a prefix is plainly a unit ("one mg", "one mcg").
                   quantity.isDigits
-                      || !(written && !symbols.prefixed.contains(unit) || digitsOnly.contains(unit.lowercased())),
+                      || !(written && !symbols.prefixed.contains(symbol)
+                           || digitsOnly.contains(written ? unit : unit.lowercased())),
                   // "second" is also the ordinal ("2024 second quarter"); as a unit it follows one or a fraction.
                   unit.lowercased() != "second" || quantity.number == "1" || quantity.number.contains(".")
             else { continue }
@@ -106,9 +107,11 @@ public enum SpokenUnitFormatter {
     private static let notMicro: Set<String> = ["um", "us"]
 
     private static let units: [Unit] = [
+        // No picometre: "pm" is the afternoon.
         Unit(["meter", "meters", "metre", "metres"], "m", prefixes: "n\u{3BC}mck", written: ["m"]),
         Unit(["micron", "microns"], "\u{3BC}m"),
-        Unit(["angstrom", "angstroms", "\u{E5}ngstr\u{F6}m", "\u{E5}ngstr\u{F6}ms"], "\u{C5}", written: ["\u{C5}"]),
+        Unit(["angstrom", "angstroms", "\u{E5}ngstr\u{F6}m", "\u{E5}ngstr\u{F6}ms"], "\u{C5}",
+             written: ["\u{C5}", "\u{212B}"]),
         Unit(["liter", "liters", "litre", "litres"], "L", prefixes: "n\u{3BC}md", written: ["L", "l"]),
         Unit(["gram", "grams"], "g", prefixes: "fpn\u{3BC}mk", written: ["g"]),
         Unit([], "\u{3BC}g", written: ["mcg"]),
@@ -142,16 +145,17 @@ public enum SpokenUnitFormatter {
         Unit(["pascal", "pascals"], "Pa", prefixes: "mkMG", written: ["Pa"]),
         Unit(["bar", "bars"], "bar", prefixes: "mk", bare: false),
         Unit(["becquerel", "becquerels"], "Bq", prefixes: "kMG", written: ["Bq"]),
-        Unit(["gray", "grays"], "Gy", prefixes: "\u{3BC}m", written: ["Gy"], bare: false),
+        Unit(["gray", "grays"], "Gy", prefixes: "\u{3BC}cm", written: ["Gy"], bare: false),
         Unit(["sievert", "sieverts"], "Sv", prefixes: "\u{3BC}m", written: ["Sv"]),
         Unit(["dalton", "daltons"], "Da", prefixes: "kM", written: ["Da"], bare: false),
         Unit(["base pair", "base pairs"], "bp", written: ["bp"]),
-        Unit(["kilobase", "kilobases", "kilobase pair", "kilobase pairs"], "kb", written: ["kb"]),
-        Unit(["megabase", "megabases", "megabase pair", "megabase pairs"], "Mb", written: ["Mb"]),
+        // Not written "kb" or "Mb": those are as often data ("10 kb/s").
+        Unit(["kilobase", "kilobases", "kilobase pair", "kilobase pairs"], "kb"),
+        Unit(["megabase", "megabases", "megabase pair", "megabase pairs"], "Mb"),
     ]
 
     /// Spoken forms, lowercased with one space between words, and written forms as written, to their symbols; and
-    /// the written forms with a prefix, which count after a number said in words.
+    /// the symbols with a prefix, whose written forms count after a number said in words.
     private static let symbols: (spoken: [String: String], written: [String: String], prefixed: Set<String>) = {
         var spoken: [String: String] = [:], written: [String: String] = [:], prefixed: Set<String> = []
         for unit in units {
@@ -159,12 +163,12 @@ public enum SpokenUnitFormatter {
             for form in unit.written { written[form] = unit.symbol }
             for prefix in prefixes where unit.prefixes.contains(prefix.symbol) {
                 let symbol = String(prefix.symbol) + unit.symbol
+                prefixed.insert(symbol)
                 for name in unit.names { spoken[prefix.name + name] = symbol }
                 let marks = prefix.name == "micro" ? [prefix.symbol, "\u{B5}", "u"] : [prefix.symbol]
                 for mark in marks {
                     for form in Set(unit.written + [unit.symbol]) where !notMicro.contains(String(mark) + form) {
                         written[String(mark) + form] = symbol
-                        prefixed.insert(String(mark) + form)
                     }
                 }
             }
@@ -172,9 +176,10 @@ public enum SpokenUnitFormatter {
         return (spoken, written, prefixed)
     }()
 
-    /// Spoken units that are everyday words as well, so a number said in words before them is not enough.
+    /// Units that are everyday words as well, so a number said in words before them is not enough: spoken names in
+    /// any case, and "mv", the shell's move, only as written.
     private static let digitsOnly: Set<String> = [
-        "mole", "moles", "molar", "hour", "hours", "minute", "minutes", "second", "seconds",
+        "mole", "moles", "molar", "hour", "hours", "minute", "minutes", "second", "seconds", "mv",
     ]
 
     /// A unit's symbol from its form as matched: a written form exactly, a spoken one in any case with any spaces
