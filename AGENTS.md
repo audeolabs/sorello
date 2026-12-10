@@ -9,14 +9,14 @@ is the contract the code is written against, and it says where each kind of code
 make check        # rule checks, build, tests. Every commit passes this. Needs no model.
 make snapshots    # every pill state and screen as PNG files in build/snapshots
 make app          # build/Sorello Dev.app, which downloads its model; SORELLO_MODEL_DIR=<copy> puts it inside
-make -C iOS check # the iPhone app's own checks. CI does not run them (see "The iPhone app" below)
+make -C iOS check # the iPhone app's own checks. CI runs them too (see "The iPhone app" below)
 ```
 
 The package builds only on macOS 26 or later with Xcode 27 (Swift 6.4). There is no Xcode project.
 
-GitHub Actions runs `make check` on every pull request and on every push to `main`. It also builds the nightly
-and release apps, signed and notarized (ARCHITECTURE.md, section 10). All of that is the Mac app's. Their credentials are repository secrets:
-they are never in the repository or in a log.
+GitHub Actions runs `make check` and `make -C iOS check` on every pull request and on every push to `main`. It
+also builds the nightly and release apps, signed and notarized (ARCHITECTURE.md, section 10); those are the Mac
+app's. Their credentials are repository secrets: they are never in the repository or in a log.
 
 ## How changes are made
 
@@ -45,8 +45,9 @@ build ([iOS/README.md](iOS/README.md)). ARCHITECTURE.md, section 13, says how it
 
 - It links the package's `SpeechEngine`, `DictionaryKit` and `TextRules`. A change to one of them is a change to
   both apps: run `make -C iOS check` on a Mac as well as `make check`.
-- Neither `make check` nor GitHub Actions builds or tests it. Run `make -C iOS check` before merging a change to
-  `iOS/`.
+- `make check` does not build or test it; `make -C iOS check` does. GitHub Actions runs both on every pull
+  request, so a change to `iOS/` or to a shared module cannot merge with the iPhone app broken unnoticed. Run
+  `make -C iOS check` yourself before pushing such a change: CI is the backstop, not the first look.
 - It keeps the bundle identifiers, App Group, URL scheme, universal link and stored names it was first published
   with, so that an update replaces the app people already have and keeps their settings. Never rename one.
 

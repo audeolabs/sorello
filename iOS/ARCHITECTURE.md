@@ -5325,7 +5325,10 @@ app reads only the count. The models are fixed.
   states `NSMicrophoneUsageDescription` in its Info.plist, with the app's
   sentence. The Live Activity is universal
   too.
-- The repository's CI runs the macOS `make check` only. The iOS checks run
+- The repository's CI (`.github/workflows/check.yml`) runs `make -C iOS
+  check` on every pull request and push to `main`, beside the macOS
+  `make check`. Nothing else here runs in CI: device builds, signing, the
+  simulator smoke and end-to-end runs, and the App Store targets run
   locally.
 
 ### App Store packaging
