@@ -56,7 +56,7 @@ let package = Package(
             name: "SorelloApp",
             dependencies: ["DictationCore", "TextRules", "DictionaryKit", "DesignCore", "SpeechEngine", "Persistence",
                            "FileTranscription", "SorelloUI", "MacPlatform", "ScreenNotes", "VoiceIsolation",
-                           .product(name: "Sparkle", package: "Sparkle")],
+                           "MeetingTranscription", .product(name: "Sparkle", package: "Sparkle")],
             swiftSettings: mainActor
         ),
         .executableTarget(name: "Sorello", dependencies: ["SorelloApp"], swiftSettings: mainActor),
@@ -97,7 +97,7 @@ let package = Package(
         .testTarget(name: "SorelloAppTests",
                     dependencies: ["SorelloApp", "DictationCore", "TextRules", "DictionaryKit", "DesignCore",
                                    "SpeechEngine", "Persistence", "FileTranscription", "SorelloUI", "MacPlatform",
-                                   "ScreenNotes", "VoiceIsolation", "TestSupport"],
+                                   "ScreenNotes", "VoiceIsolation", "MeetingTranscription", "TestSupport"],
                     swiftSettings: strict),
     ],
     swiftLanguageModes: [.v6]

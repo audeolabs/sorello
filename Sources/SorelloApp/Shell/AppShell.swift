@@ -85,7 +85,7 @@ final class AppShell: NSObject, NSApplicationDelegate {
             // Only a build with an update feed has an updater; it starts with the app.
             updater: Updates.updater(for: info) { SparkleUpdater(info: $0) },
             modelFitsThisMac: model.map { $0.build != nil } ?? true, pill: overlay, levels: levels,
-            screenNotes: .system(), voiceIsolation: Self.voiceIsolation(info: info, paths: paths))
+            screenNotes: .system(), meeting: .system(), voiceIsolation: Self.voiceIsolation(info: info, paths: paths))
         self.app = app
         let models = WindowModels(app: app, pauseClosedWindows: true)
         self.models = models

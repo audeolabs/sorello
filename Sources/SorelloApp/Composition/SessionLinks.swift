@@ -1,5 +1,6 @@
 import DictationCore
 import Foundation
+import MeetingTranscription
 import SorelloUI
 
 // The small objects that sit between the session and the rest of the app.
@@ -9,11 +10,13 @@ import SorelloUI
 /// called from inside the event tap, and so is `SessionRuntime.handle`, which only reduces and returns.
 ///
 /// Screen notes' triggers go to `notes` and never to the session; Escape goes to the session first and to `notes` only
-/// when the session cancelled nothing (ARCHITECTURE.md, section 14, "Recording").
+/// when the session cancelled nothing (ARCHITECTURE.md, section 14, "Recording"). A lock or sleep also stops a meeting
+/// (section 15).
 @MainActor
 final class TriggerRelay: TriggerHandling {
     private weak var runtime: SessionRuntime?
     weak var notes: ScreenNoteCoordinator?
+    weak var meeting: MeetingRuntime?
     /// Sees each trigger before the session does.
     var observer: (@MainActor (TriggerEvent) -> Void)?
     /// Whether a Hold to Talk key is down: a shortcut session is under way, so no suggestion may appear.
@@ -36,6 +39,7 @@ final class TriggerRelay: TriggerHandling {
         case .holdReleased, .holdAbandoned: holdIsDown = false
         default: break
         }
+        if trigger == .systemInterrupted { meeting?.systemInterrupted() }
         observer?(trigger)
         let handled = runtime?.handle(trigger, at: time) ?? false
         if !handled, trigger == .cancelPressed { return notes?.cancel() ?? false }

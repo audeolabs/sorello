@@ -322,6 +322,8 @@ final class SystemLog {
     var copied: [String] = []
     var opened: [URL] = []
     var grants = 0
+    /// How many times the microphone's pane of System Settings was opened.
+    var microphoneSettings = 0
 }
 
 /// The fakes together, and the composition over them in temporary directories.
@@ -348,13 +350,15 @@ final class Harness {
     /// `download`: the model's download, when the app has a pin; `readiness`: the engine's at launch.
     /// `microphone`: the microphone's permission, granted unless a test needs to ask.
     /// `updater`: the app's updater, in a build with an update feed; none otherwise.
-    /// `microphones`: the input devices the platform lists, and their changes.
+    /// `microphones`: the input devices the platform lists, and their changes. `meeting`: meeting transcripts' adapters;
+    /// without them the app has no meeting at all.
     init(directory: URL, defaults: UserDefaults, model: URL? = nil, trusted: Bool = true, fontLicence: URL? = nil,
          thirdPartyNotices: URL? = nil, modelNoticesDirectory: URL? = nil, voiceIsolationNoticesDirectory: URL? = nil,
          compute: SpeechCompute = .neuralEngine, download: FakeDownload? = nil, readiness: EngineReadiness = .ready,
          microphone: any MicrophoneAuthorizing = GrantedMicrophone(), updater: FakeUpdater? = nil,
          microphones: any MicrophoneListing = FakeMicrophones(), screenNotes: ScreenNotePlatform? = nil,
-         clock: ManualClock = ManualClock(), voiceIsolation: VoiceIsolationDependencies? = nil,
+         meeting: MeetingPlatform? = nil, clock: ManualClock = ManualClock(),
+         voiceIsolation: VoiceIsolationDependencies? = nil,
          keyboard: @escaping @MainActor () -> ShortcutFormatter = { ShortcutFormatter(layout: NoKeys()) }) {
         self.clock = clock
         let trust = FakeTrust(trusted)
@@ -372,11 +376,12 @@ final class Harness {
             microphones: microphones, keyboard: keyboard, clock: clock,
             system: SystemActions(open: { system.opened.append($0) }, copy: { system.copied.append($0) },
                                   chooseApp: { nil }, grantAccessibility: { _ in system.grants += 1 },
-                                  openMicrophoneSettings: {}))
+                                  openMicrophoneSettings: { system.microphoneSettings += 1 }))
         let speech = self.speech
         app = AppComposition(info: info, storage: AppStorage(paths: AppPaths(root: directory), defaults: defaults),
                              platform: platform, speech: { _ in speech }, download: download, updater: updater,
-                             pill: pill, levels: LevelFeed(), screenNotes: screenNotes, voiceIsolation: voiceIsolation)
+                             pill: pill, levels: LevelFeed(), screenNotes: screenNotes, meeting: meeting,
+                             voiceIsolation: voiceIsolation)
         windows = WindowModels(app: app)
     }
 
