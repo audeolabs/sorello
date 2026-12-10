@@ -119,7 +119,7 @@ nonisolated public struct StatusMenuRow: Equatable, Sendable {
             let title = String(localized: "Meeting Transcript…")
             rows.append(StatusMenuRow(
                 id: .meeting, kind: .command(.openMeeting), title: title,
-                trailing: listening ? MeetingWords.listening : nil, image: .symbol("person.2.wave.2"),
+                trailing: listening ? MeetingWords.listening : nil, image: .symbol(MainSection.meeting.symbol),
                 accessibilityLabel: listening ? String(localized: "\(title), \(MeetingWords.listening)",
                                                        comment: "VoiceOver: the meeting's row while one is heard")
                     : nil,

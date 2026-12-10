@@ -28,14 +28,16 @@ public enum MainSection: CaseIterable, Hashable, Sendable {
         }
     }
 
-    var symbol: String {
+    /// The section's glyph, an SF Symbol name. Meeting's is the meeting's glyph wherever it has one: the menu's
+    /// row, the empty screen and its Labs row.
+    nonisolated public var symbol: String {
         switch self {
         case .general: "gearshape"
         case .shortcuts: "command"
         case .dictionary: "character.book.closed"
         case .macros: "text.bubble"
         case .transcribe: "waveform"
-        case .meeting: "person.2.wave.2"
+        case .meeting: "bubble.left.and.bubble.right"
         case .runLog: "clock.arrow.circlepath"
         case .labs: "flask"
         case .about: "info.circle"
@@ -46,8 +48,11 @@ public enum MainSection: CaseIterable, Hashable, Sendable {
 /// The main window's values: which section shows, and each section's model.
 @Observable
 public final class MainWindowModel {
-    /// The section showing. The app layer sets it to open the window at a section.
-    public var section: MainSection
+    /// The section showing. The app layer sets it to open the window at a section. Meeting, while the sidebar does
+    /// not list it, shows Labs instead.
+    public var section: MainSection {
+        didSet { if section == .meeting && !showsMeeting { section = .labs } }
+    }
     /// General's values.
     public let general: GeneralModel
     /// Shortcuts' values.
@@ -62,10 +67,8 @@ public final class MainWindowModel {
     public let meeting: MeetingModel
     /// Whether the sidebar lists Meeting: while meeting transcripts are on. Turning it off while Meeting is showing
     /// shows Labs.
-    public var showsMeeting = false {
-        didSet {
-            if !showsMeeting && section == .meeting { section = .labs }
-        }
+    public var showsMeeting: Bool {
+        didSet { if section == .meeting && !showsMeeting { section = .labs } }
     }
     /// The Run Log's values.
     public let runLog: RunLogModel
@@ -74,11 +77,13 @@ public final class MainWindowModel {
     /// About's values.
     public let about: AboutModel
 
-    /// The main window's values, opening at `section`. Meeting's values are empty unless given.
-    public init(section: MainSection = .general, general: GeneralModel, shortcuts: ShortcutsModel,
+    /// The main window's values, opening at `section`, with Meeting listed when `showsMeeting`. Meeting's values are
+    /// empty unless given.
+    public init(section: MainSection = .general, showsMeeting: Bool = false, general: GeneralModel, shortcuts: ShortcutsModel,
                 dictionary: DictionaryModel, macros: MacrosModel, transcribe: TranscribeModel,
                 meeting: MeetingModel? = nil, runLog: RunLogModel, labs: LabsModel = LabsModel(), about: AboutModel) {
-        self.section = section
+        self.showsMeeting = showsMeeting
+        self.section = section == .meeting && !showsMeeting ? .labs : section
         self.general = general
         self.shortcuts = shortcuts
         self.dictionary = dictionary

@@ -47,7 +47,7 @@ public struct MeetingScreen: View {
     /// The centred message, as Transcribe's drop area is, without a drop target.
     private var intro: some View {
         VStack(spacing: 12) {
-            Image(systemName: "person.2.wave.2")
+            Image(systemName: MainSection.meeting.symbol)
                 .font(.system(size: 30, weight: .light))
                 .foregroundStyle(Theme.secondaryInk)
                 .padding(.bottom, 2)

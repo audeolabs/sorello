@@ -185,7 +185,7 @@ public extension LabsModel {
         labs.experiments.append(LabExperiment(
             id: "meetingTranscripts", title: "Meeting transcripts",
             detail: "Writes down a call live, as you and the other side. Nothing leaves this Mac, and no audio is kept.",
-            symbol: "person.2.wave.2"))
+            symbol: MainSection.meeting.symbol))
         labs.switches["meetingTranscripts"] = true
         return labs
     }
@@ -226,11 +226,9 @@ public extension MainWindowModel {
     static func sample(section: MainSection = .general, status: AppStatus = .sampleReady,
                        transcribe: TranscribeState = .empty,
                        meeting: MeetingModel = .sample(.stopped, problem: .screenRecording)) -> MainWindowModel {
-        let window = MainWindowModel(section: section, general: .sample(status: status), shortcuts: .sample(),
-                                     dictionary: .sample(), macros: .sample(), transcribe: .sample(transcribe),
-                                     meeting: meeting, runLog: .sample(), labs: .sample(), about: .sample())
-        window.showsMeeting = section == .meeting
-        return window
+        MainWindowModel(section: section, showsMeeting: section == .meeting, general: .sample(status: status),
+                        shortcuts: .sample(), dictionary: .sample(), macros: .sample(), transcribe: .sample(transcribe),
+                        meeting: meeting, runLog: .sample(), labs: .sample(), about: .sample())
     }
 }
 

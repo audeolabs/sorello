@@ -1251,8 +1251,8 @@ which `SorelloSnapshots` writes.
   opened that way opens the main window at Transcribe with that file.
 - **Meeting**: the main window's screen for a meeting transcript (section
   15), there only while meeting transcripts are on. Its title is
-  "Meeting" and its glyph `person.2.wave.2`. It has these stages, each
-  drawn by `SorelloUI` from a value:
+  "Meeting" and its glyph `bubble.left.and.bubble.right`. It has these
+  stages, each drawn by `SorelloUI` from a value:
   - *empty*: a centred message, as Transcribe's drop area is: the glyph,
     "Transcribe a meeting", the sentence "Sorello writes down what you say
     and what your Mac plays, as two speakers. Nothing leaves this Mac, and

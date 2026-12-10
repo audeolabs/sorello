@@ -26,7 +26,7 @@ struct StatusMenuMeetingRowTests {
         }
         #expect(summary == ["information | Ready", "separator"] + expected)
         let row = Self.rows(false).first { $0.id == .meeting }
-        #expect(row?.image == .symbol("person.2.wave.2"))
+        #expect(row?.image == .symbol(MainSection.meeting.symbol))
         #expect(row?.isEnabled == true && row?.keyEquivalent == nil && row?.trailing == nil)
         #expect(row?.help?.isEmpty == false)
     }

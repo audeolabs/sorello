@@ -49,6 +49,23 @@ struct MainSectionTests {
         #expect(elsewhere.section == .runLog)
     }
 
+    /// Meeting never shows while the sidebar does not list it: whatever sets the section then gets Labs.
+    @Test func meetingCannotShowWhileTheExperimentIsOff() {
+        let window = Self.window(section: .runLog)
+        window.section = .meeting
+        #expect(window.section == .labs)
+
+        #expect(MainWindowModel.sample(section: .meeting).section == .meeting)
+        let opened = MainWindowModel(section: .meeting, general: .sample(), shortcuts: .sample(),
+                                     dictionary: .sample(), macros: .sample(), transcribe: .sample(),
+                                     runLog: .sample(), about: .sample())
+        #expect(opened.section == .labs)
+
+        let on = Self.window(showsMeeting: true, section: .runLog)
+        on.section = .meeting
+        #expect(on.section == .meeting)
+    }
+
     /// The screen is titled as its row is.
     @Test func theTranscribeScreenIsTitledAsItsRow() {
         #expect(TranscribeWords.title == MainSection.transcribe.title)
@@ -60,6 +77,6 @@ struct MainSectionTests {
 
     @Test func theMeetingScreenIsTitledAsItsRow() {
         #expect(MeetingWords.title == MainSection.meeting.title)
-        #expect(MainSection.meeting.symbol == "person.2.wave.2")
+        #expect(MainSection.meeting.symbol == "bubble.left.and.bubble.right")
     }
 }
