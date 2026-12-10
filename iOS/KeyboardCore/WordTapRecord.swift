@@ -47,6 +47,9 @@ struct WordTapRecord: Equatable, Sendable {
         var space: TapPoint? = nil
         /// The word was finished by a space typed again after a Delete of its first: `noteSpace` keeps no point.
         var respaced = false
+        /// Its rivals for a retroactive repair at the next commit key (`noteRivals`; ARCHITECTURE.md, "Word autocorrect",
+        /// Retroactive repair): none unless autocorrect kept it as typed at its space.
+        var rivals: [RetroactiveCandidate] = []
         /// The word as typed, when the commit key that typed the space corrected it (`noteCorrectedSpace`); nil otherwise.
         var corrected: Corrected? = nil
 
@@ -117,6 +120,13 @@ struct WordTapRecord: Equatable, Sendable {
     mutating func noteSpace(at point: TapPoint?) {
         guard owned, entries.isEmpty, boundary == " ", let word = finished, !word.respaced else { return }
         finished?.space = point
+    }
+
+    /// Autocorrect kept the `finished` word as typed at the space after it, with these rivals (`WordCorrecting.retroactiveRivals`): kept
+    /// with the word until anything clears, restarts or reopens the record.
+    mutating func noteRivals(_ rivals: [RetroactiveCandidate]) {
+        guard owned, entries.isEmpty, boundary == " ", finished != nil else { return }
+        finished?.rivals = rivals
     }
 
     /// The space after the `finished` word was typed by a commit key that corrected the word: `typed`, the record as it

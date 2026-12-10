@@ -102,6 +102,8 @@ final class Autocorrector: WordCorrecting {
     /// beside the typed word's search.
     private var spareMatches = KeyMatches()
     private let spareChannel = Channel()
+    /// The rivals of the last word analyzed (`predictions` or a cold `review`), for `retroactiveRivals` at its commit key.
+    private var lastRivals: (key: WordCacheKey, rivals: [RetroactiveCandidate])?
 
     init(lexicon: WordLexicon, model: WordModel, touch: TapDecoder.TouchModel = .standard, spelling: SpellingTables? = nil,
          guards: AutocorrectGuards = .reference) {
@@ -195,6 +197,8 @@ final class Autocorrector: WordCorrecting {
             ? min(constants.thresholdKnown, constants.thresholdApostrophe) : constants.thresholdKnown
         var correction = word
         var suggested: [String] = []
+        lastRivals = (key, scored.map { retroactiveRivals(ids: $0.ids, scores: $0.scores, keep: keep, own: own, typedKey: typed.key) }
+            ?? [])
         if let scored {
             if lowest != .infinity,
                let chosen = choice(ids: scored.ids, scores: scored.scores, keep: keep, own: own,
@@ -377,6 +381,9 @@ final class Autocorrector: WordCorrecting {
                 let suggestions = scored.map { rankedSuggestions(ids: $0.ids, scores: $0.scores, keep: keep, own: own, limit: limit) }
                     ?? []
                 let spellingCandidates = known ? [] : search.candidates.matches.map { ($0.node, $0.distance) }
+                let key = WordCacheKey(context: context, word: word, points: points, keys: keys, params: p)
+                lastRivals = (key, scored.map { retroactiveRivals(ids: $0.ids, scores: $0.scores, keep: keep, own: own,
+                                                                  typedKey: typed.key) } ?? [])
                 lastWordAnalysis = CachedWordAnalysis(
                     key: WordCacheKey(context: context, word: word, points: points, keys: keys, params: p),
                     words: words, known: known, correction: correction ?? word,
@@ -954,6 +961,76 @@ final class Autocorrector: WordCorrecting {
         return score.isFinite && kept.isFinite ? score - kept : 0
     }
 
+    // MARK: Retroactive repair
+
+    /// The least posterior odds against keeping a word at which another form is kept as its rival for a retroactive
+    /// repair (ARCHITECTURE.md, "Word autocorrect", Retroactive repair): 1 in 1000. The next word must then make it
+    /// `retroactiveRatio` times likelier than the word.
+    static let retroactiveFloor = log(0.001)
+    /// The most rivals kept with a word.
+    static let retroactiveLimit = 3
+    /// The odds over keeping the word, the next word's evidence included, that a retroactive repair needs: 15 for another
+    /// word, and for the word's apostrophe twin (its letters and taps are the word's own) 6, what a commit asks of a twin
+    /// (`twinRatio`). Chosen on the benchmark's dev split, where every word meant as typed scored under 1 to 2.5 and the
+    /// repairs 1.8 to 20 (ARCHITECTURE.md, "Word autocorrect", Retroactive repair).
+    static let retroactiveRatio = 15.0
+    static let retroactiveTwinRatio = 6.0
+
+    /// A lexicon word's rivals among the scored forms (channel plus weighted model, against `keep`): its apostrophe twin,
+    /// the likelier if several, then the best others at least `retroactiveFloor`, at most `retroactiveLimit`. None for a
+    /// word outside the lexicon or a keep without a score.
+    private func retroactiveRivals(ids: [Int], scores: [Double], keep: Double, own: Int?, typedKey: String) -> [RetroactiveCandidate] {
+        guard own != nil, keep.isFinite else { return [] }
+        let twins = Set(lexicon.node(ofKey: typedKey).map(lexicon.formIDs(ofNode:)) ?? [])
+        var twin: (id: Int, score: Double, frequency: Int)?
+        var others: [(id: Int, score: Double, frequency: Int)] = []
+        for index in ids.indices where ids[index] != own && scores[index].isFinite {
+            let item = (id: ids[index], score: scores[index], frequency: lexicon.frequency(ofFormAt: ids[index]))
+            if twins.contains(item.id) {
+                if twin.map({ Self.precedes(item.score, item.frequency, item.id, $0.score, $0.frequency, $0.id) }) ?? true { twin = item }
+            } else if item.score - keep >= Self.retroactiveFloor {
+                others.append(item)
+            }
+        }
+        others.sort { Self.precedes($0.score, $0.frequency, $0.id, $1.score, $1.frequency, $1.id) }
+        var rivals = twin.map { [RetroactiveCandidate(form: lexicon.form(at: $0.id), logOdds: $0.score - keep, isTwin: true)] } ?? []
+        for item in others where rivals.count < Self.retroactiveLimit {
+            rivals.append(RetroactiveCandidate(form: lexicon.form(at: item.id), logOdds: item.score - keep, isTwin: false))
+        }
+        return rivals
+    }
+
+    /// From the analysis `predictions` or `review` made of the same inputs (the commit key's), else from a review now.
+    func retroactiveRivals(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
+                           params: AutocorrectParams) -> [RetroactiveCandidate] {
+        let key = WordCacheKey(context: context, word: word, points: points, keys: keys, params: params)
+        if let last = lastRivals, last.key == key { return last.rivals }
+        lastWordAnalysis = nil
+        _ = review(context: context, word: word, points: points, keys: keys, params: params, limit: 0)
+        if let last = lastRivals, last.key == key { return last.rivals }
+        return []
+    }
+
+    func retroactive(context: String, word: String, rivals: [RetroactiveCandidate], next: String,
+                     params p: AutocorrectParams) -> RetroactiveCandidate? {
+        guard !rivals.isEmpty, p.lmWeight > 0, p.lmWeight.isFinite, lexicon.contains(word), Typed(next) != nil,
+              !next.isEmpty else { return nil }
+        let words = Self.sentenceWords(context)
+        let token = lexicon.contains(next) ? next : Self.unknown
+        guard let kept = model.logProbs(context: words + [word], words: [token]).first, kept.isFinite else { return nil }
+        var best: (rival: RetroactiveCandidate, excess: Double)?
+        for rival in rivals where rival.logOdds.isFinite && lexicon.contains(rival.form) {
+            let needed = log(rival.isTwin ? Self.retroactiveTwinRatio : Self.retroactiveRatio)
+            // log P(next | the words, rival) is at most 0: a rival that could not reach the margin even then costs no model call.
+            guard rival.logOdds - p.lmWeight * kept >= needed else { continue }
+            guard let read = model.logProbs(context: words + [rival.form], words: [token]).first, read.isFinite else { continue }
+            let odds = rival.logOdds + p.lmWeight * (read - kept)
+            let excess = odds - needed
+            if excess >= 0, best.map({ excess > $0.excess }) ?? true { best = (rival, excess) }
+        }
+        return best?.rival
+    }
+
     // MARK: Next letters
 
     /// The last `nextLetterLogProbs` result, by sentence words and prefix: one read per word so far.
@@ -998,6 +1075,15 @@ final class Autocorrector: WordCorrecting {
     private static func logSumExp(_ values: [Double]) -> Double {
         guard let top = values.max(), top.isFinite else { return values.max() ?? -.infinity }
         return top + log(values.reduce(0) { $0 + exp($1 - top) })
+    }
+
+    func spaceTapMayBeLetter(x: Double, y: Double, keys: [PlacedKey]) -> Bool {
+        guard x.isFinite, y.isFinite, let layout = layout(for: keys), let bar = layout.space else { return false }
+        let likelihoods = layout.decoder.logLikelihoods(x: x, y: y, keys: layout.keys, pitch: layout.pitch)
+        guard likelihoods.count == layout.keys.count, likelihoods[bar].isFinite else { return false }
+        return layout.columns.contains { column in
+            column.map { likelihoods[$0] - likelihoods[bar] >= log(Self.mergeTouchFloor) } ?? false
+        }
     }
 
     // MARK: Archaic forms
@@ -1243,6 +1329,7 @@ final class Autocorrector: WordCorrecting {
         channel.release()
         spareMatches = KeyMatches()
         spareChannel.release()
+        lastRivals = nil
     }
 
     /// The lexicon keys a typed key's corrections are drawn from, sorted (`Corrector.candidates`); empty for

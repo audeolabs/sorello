@@ -59,6 +59,21 @@ protocol WordCorrecting: AnyObject {
     /// log probabilities over `TapPrior.output` (a–z, then space: the word ends here) of the next character, from the word
     /// model's probabilities of the lexicon forms that continue `prefix`. Nil when no form continues it.
     func nextLetterLogProbs(context: String, prefix: String) -> [Double]?
+    /// Whether a space bar tap at `point` may have been meant for the bottom-row letter above it: a letter's touch
+    /// likelihood there at least the accidental space's floor of the space bar's (`Autocorrector.mergeTouchFloor`). A
+    /// second space there makes no double space's period (ARCHITECTURE.md, "Word autocorrect", Accidental spaces).
+    func spaceTapMayBeLetter(x: Double, y: Double, keys: [PlacedKey]) -> Bool
+    /// A lexicon word's rivals for a retroactive repair at the next word (ARCHITECTURE.md, "Word autocorrect", Retroactive
+    /// repair), for the same inputs as `correct`: other forms with their posterior log odds against keeping the word, as
+    /// `correct` scores them; its apostrophe twin first, if any, then the likeliest others. None for a word outside the
+    /// lexicon, or one `correct` keeps without looking.
+    func retroactiveRivals(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
+                           params: AutocorrectParams) -> [RetroactiveCandidate]
+    /// The rival of `word` that the word after it (`next`, as it is committed) makes likelier than keeping `word` by the
+    /// retroactive margins, or nil: each rival's odds plus `lmWeight` × (log P(next | the words, rival) − log P(next | the
+    /// words, word)). `context` is the normalized text before `word`.
+    func retroactive(context: String, word: String, rivals: [RetroactiveCandidate], next: String,
+                     params: AutocorrectParams) -> RetroactiveCandidate?
     /// Drops every cache that holds context or words (the keyboard calls it when it hides). Results after it
     /// are the same as before.
     func forgetContext()
@@ -76,6 +91,14 @@ extension WordCorrecting {
     func isWord(_ word: String) -> Bool { false }
     func nextLetterLogProbs(context: String, prefix: String) -> [Double]? { nil }
 
+    func spaceTapMayBeLetter(x: Double, y: Double, keys: [PlacedKey]) -> Bool { false }
+
+    func retroactiveRivals(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
+                           params: AutocorrectParams) -> [RetroactiveCandidate] { [] }
+
+    func retroactive(context: String, word: String, rivals: [RetroactiveCandidate], next: String,
+                     params: AutocorrectParams) -> RetroactiveCandidate? { nil }
+
     func review(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
                 params: AutocorrectParams, limit: Int) -> WordReview {
         WordReview(
@@ -85,6 +108,17 @@ extension WordCorrecting {
             split: split(context: context, word: word, points: points, keys: keys, params: params)
         )
     }
+}
+
+/// Another reading of a word kept as typed, kept with the word after its space until the next word is committed
+/// (ARCHITECTURE.md, "Word autocorrect", Retroactive repair). In memory only.
+struct RetroactiveCandidate: Equatable, Sendable {
+    /// The lexicon form, lowercase.
+    var form: String
+    /// Its posterior log odds against keeping the word, given the words before it (channel plus weighted model).
+    var logOdds: Double
+    /// The same letters as the word with an apostrophe ("we're" for "were").
+    var isTwin: Bool
 }
 
 /// Combined commit-key result from `WordCorrecting.review`, lowercase lexicon forms.

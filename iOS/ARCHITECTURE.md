@@ -4417,11 +4417,11 @@ alone. Without a word model, or where no form continues the word (a name, a
 word outside the lexicon), the character prior decides alone. No new model:
 one read-out per sentence context, which the strip already makes, and one
 sum over the forms at a word's start, read in place from that read-out
-(cached per word so far). On
-the benchmark's dev split, weights 0.1 to 0.7 all raised the letters typed
-right under autocorrect (92.98% to 93.14 to 93.50% at high noise), but only
-0.1 also kept every word: noisy sentences 5,237 → 5,242 of 5,328 words right,
-587 → 591 of 666 sentences exact, nothing else changed.
+(cached per word so far). On the benchmark's dev split, weights 0.1 to 0.7
+all raised the letters typed right under autocorrect (92.98% to 93.14 to
+93.50% at high noise), but only 0.1 also kept every word: noisy sentences
+5,237 → 5,242 of 5,328 words right, 587 → 591 of 666 sentences exact, nothing
+else changed.
 
 **Predictive keypress** (`TapDecoder.Predictive`; off). An opt-in rule on top
 of the reference's: the centre box centred where a finger aiming at the key
@@ -4641,6 +4641,14 @@ or a lexicon form.
   log(margin): `marginOOV` for a word outside the lexicon, `marginKnown` for a
   lexicon word, `marginApostrophe` when the best is the same word with
   apostrophes ("cant" → "can't"). An infinite margin never replaces.
+- **Re-decided taps** (`WordAutocorrect.params(for:setup:)`). A word with a
+  tap soft key edges re-decided (its point's nearest letter key is not the
+  letter typed, `isRedecided`) is the tap prior's guess, not the finger's: a
+  lexicon word it made needs only `softKeyMargin` (2, the bundle's margin for a
+  word outside the lexicon) instead of `marginKnown`, at the commit and in the
+  strip while it is typed, so the full touch evidence can undo the guess. On
+  the benchmark's dev split: 5 more motor slips fixed, none made wrong; a
+  margin of about 1 broke a word.
 - **Keep.** A result equal to the typed word ignoring case keeps the word,
   except the pronoun I and the names below.
 - **Fixed corrections.** "cant" → "can't", "wont" → "won't", "whats" →
@@ -4764,8 +4772,9 @@ and no hold stops an apostrophe being put back ("DONT" → "DON'T").
   are not: a short typo is typed the same way again ("teh ... teh").
 - **Profanity** (`WordAutocorrect.profanity`): a commit never puts a profane
   word in for a word that is not one ("i was ducking" stays), as a
-  correction, a split or a merge, and the strip never offers one for it. A
-  profane word typed is corrected as any other ("fuckin" → "fucking").
+  correction, a split, a merge or a retroactive repair, and the strip never
+  offers one for it. A profane word typed is corrected as any other ("fuckin"
+  → "fucking").
 - **Merges** need both words free of a hold other than "primed", and never
   merge into profanity.
 
@@ -4976,6 +4985,55 @@ bottom-row letter's tap landing on the space bar ("deli ate", "a out" →
 - **Cost:** one touch read-out of the space tap and up to 31 lexicon
   lookups at a commit key after a space tap with a point; word-model calls
   only when a merged word or moved space exists.
+- **Double space.** A second space tapped where a bottom-row letter's tap
+  lands (a letter's touch likelihood there at least `mergeTouchFloor` of the
+  space bar's, `WordCorrecting.spaceTapMayBeLetter`) types a space, not the
+  double space's period, where autocorrect runs: "to buy" with the b on the
+  space bar went out as "to. uy". On the benchmark's dev split 14 of 8,991
+  messages got such a period; the rule took 2 words and 2 sentences back.
+
+**Retroactive repair** (`WordCorrecting.retroactiveRivals`, `retroactive`;
+`WordAutocorrect.review`'s `retroactive`). Before the next word is typed
+nothing tells "Were you" from "We're going"; the next word does. One word
+back, never further:
+
+- **Rivals.** A lexicon word kept as typed at a space (not corrected, split,
+  fixed, held as typed by an intent guard, reverted, never-correct or a chat
+  word) keeps up to three rivals with
+  it after its space (`WordTapRecord.Finished.rivals`, in memory): its
+  apostrophe twin, if any ("were" and "we're", "its" and "it's"), then the
+  likeliest other forms at least `retroactiveFloor` (1 in 1000) against
+  keeping it, each with its posterior log odds as the commit scored it
+  (channel plus `lmWeight` × model). From the keystroke's analysis: no model
+  call.
+- **The next word.** At the commit key after the next word, when that word is
+  kept as typed, the word before still has its rivals and the proxy shows
+  both words exactly as a merge needs (`finishedIsShown`, the same text after
+  the caret), each rival scores its odds + `lmWeight` × (log P(next | the
+  words, rival) − log P(next | the words, word)). The likeliest that beats
+  keeping the word by `retroactiveTwinRatio` (6, what a commit asks of a twin)
+  for the twin, `retroactiveRatio` (15) for another form, replaces it. A merge
+  wins over it. Never for a word before with any hold (`CorrectionHold`,
+  judged on its own text before it: an acronym, inner capital, name, stretch
+  or primed word is typed as meant), nor to a rival that brings in profanity
+  (`introducesProfanity`: such rivals are dropped before scoring). A rival
+  that could not reach its margin even if the next word were certain after
+  it is not read: in ordinary text most cost no model call, and at most three
+  LSTM steps otherwise.
+- **Commit:** one edit deleting both words and the space the keyboard typed
+  and inserting the rival, cased as the word was, a space and the next word as
+  typed, then the commit key's text. The strip offers both readings. A Delete
+  right after (as for any correction) puts both words back as typed, the caret
+  after them, and remembers the first as reverted; so does choosing the typed
+  words on the strip. No "Never correct" offer. The next word stays the
+  keyboard's own, as after a split, with no rivals.
+- **Chosen on the benchmark's dev split**, with right context: every word
+  meant as typed scored at most 1 to 2.6 against its rival ("Were you" 1 to
+  27, "the dog wants its own" 1 to 10, "sign the form please" "forum" 1 to
+  20), the repairs 1.8 to 20 ("Were going" 20, "Well be" 13, "one if them"
+  17, "a gift form my" 17, "I think its fine" 2.4, "Its raining" 1.8). At 6
+  and 15 the right-context cases went 0 → 4 of 6 and one left-context case
+  more, with no word typed as meant changed anywhere in the split.
 
 **Evaluation of spaces** (`Tests/SpaceEvaluation.swift`): 60 invented
 messages run through the whole commit with taps at the key centres. Each

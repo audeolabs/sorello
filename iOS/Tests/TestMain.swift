@@ -94,6 +94,7 @@ struct SorelloIOSTests {
             ("ParkedWord", ParkedWordTests.tests),
             ("ReopenedWord", ReopenedWordTests.tests),
             ("SpaceCorrection", SpaceCorrectionTests.tests),
+            ("RetroactiveRepair", RetroactiveRepairTests.tests),
             ("CompletionEvaluation", CompletionEvaluation.tests),
             ("CorrectionEvaluation", CorrectionEvaluation.tests),
             ("CorrectionGuards", CorrectionGuardsTests.tests),

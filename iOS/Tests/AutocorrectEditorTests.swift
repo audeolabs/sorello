@@ -1618,13 +1618,35 @@ final class FakeCorrector: WordCorrecting {
         return merges[previous + " " + word]
     }
 
+    /// A kept word's rivals for a retroactive repair, by word; none for any other.
+    var reviewRivals: [String: [RetroactiveCandidate]] = [:]
+    /// The rival a retroactive repair picks, by "word next"; none for any other.
+    var repairs: [String: String] = [:]
+    private(set) var repairCalls: [(context: String, word: String, rivals: [RetroactiveCandidate], next: String)] = []
     /// The next letters of the word prior, by prefix; none for any other.
     var letters: [String: [Double]] = [:]
     private(set) var letterCalls: [(context: String, prefix: String)] = []
+    /// Whether a space bar tap may be a bottom-row letter's, by its point.
+    var letterSpaces: [TapPoint] = []
+
+    func retroactiveRivals(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
+                           params: AutocorrectParams) -> [RetroactiveCandidate] {
+        reviewRivals[word] ?? []
+    }
+
+    func retroactive(context: String, word: String, rivals: [RetroactiveCandidate], next: String,
+                     params: AutocorrectParams) -> RetroactiveCandidate? {
+        repairCalls.append((context, word, rivals, next))
+        return repairs[word + " " + next].flatMap { form in rivals.first { $0.form == form } }
+    }
 
     func nextLetterLogProbs(context: String, prefix: String) -> [Double]? {
         letterCalls.append((context, prefix))
         return letters[prefix]
+    }
+
+    func spaceTapMayBeLetter(x: Double, y: Double, keys: [PlacedKey]) -> Bool {
+        letterSpaces.contains(TapPoint(x: x, y: y))
     }
 
     func forgetContext() {}
