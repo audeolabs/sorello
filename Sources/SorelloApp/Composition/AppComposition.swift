@@ -180,7 +180,6 @@ final class AppComposition {
             },
             textRules: textRules)
         self.runtime = runtime
-        voice?.isDictating = { [weak runtime] in runtime.map { $0.state.capture != CaptureState.idle } ?? false }
         let relay = TriggerRelay(runtime: runtime)
         self.relay = relay
         let corrections = CorrectionCoordinator(
@@ -193,7 +192,11 @@ final class AppComposition {
                                                                   onAbandon: onAbandon))
             })
         self.corrections = corrections
-        relay.observer = { [weak corrections] in corrections?.triggerArrived($0) }
+        relay.observer = { [weak corrections, weak voice] trigger in
+            corrections?.triggerArrived(trigger)
+            // Escape and a lock or sleep end an enrollment's recording as they would a dictation's.
+            if trigger == .cancelPressed || trigger == .systemInterrupted { voice?.cancelEnrollment() }
+        }
         self.screenNotes = screenNotes
         let noteStore = ScreenNoteStore(directory: storage.paths.screenNotesDirectory), noteClock = platform.clock
         let notes = screenNotes.map { notePlatform in
@@ -209,9 +212,14 @@ final class AppComposition {
         }
         self.notes = notes
         relay.notes = notes
+        // An enrollment waits while a dictation or a screen note has the microphone.
+        voice?.isDictating = { [weak runtime, weak notes] in
+            (runtime.map { $0.state.capture != CaptureState.idle } ?? false) || (notes.map { $0.phase != .idle } ?? false)
+        }
 
         runtime.onStart = { [weak corrections, weak voice] id, app in
-            voice?.onDictationStarted()
+            // Before the session opens the dictation's stream, so the stream carries its id.
+            voice?.onDictationStarted(id)
             corrections?.dictationStarted(id, app: app)
         }
         runtime.willInsert = { [weak corrections] id, _, destination in
@@ -219,11 +227,7 @@ final class AppComposition {
         }
         runtime.onCompletion = { [weak corrections, weak voice] completion in
             corrections?.dictationCompleted(completion)
-            if completion.ending == .insertion(.inserted) {
-                voice?.onDictationPasted()
-            } else {
-                voice?.onDictationDiscarded()
-            }
+            voice?.onDictationCompleted(completion.id, pasted: completion.ending == .insertion(.inserted))
         }
         dictionary.didChange = { [weak corrections] in corrections?.dictionaryChanged() }
         platform.shortcuts.handler = relay
@@ -313,10 +317,10 @@ final class AppComposition {
         // way is never retracted; it finishes, and its clipboard is restored, before the wait below returns.
         runtime.handle(.cancelPressed, at: platform.clock.now)
         runtime.handle(.cancelPressed, at: platform.clock.now)
-        // Whichever comes first: the inserter idle and a screen note still recording stopped and deleted (one being
-        // made finishes if it can before the app is gone), or the limit. Neither wait can be cancelled, so they are
-        // left behind rather than waited for.
-        let inserter = platform.inserter, notes = self.notes
+        // Whichever comes first: the inserter idle, a screen note still recording stopped and deleted (one being
+        // made finishes if it can before the app is gone) and the voice profile's saves written, or the limit. None of
+        // the waits can be cancelled, so they are left behind rather than waited for.
+        let inserter = platform.inserter, notes = self.notes, voice = voiceIsolation
         // At once, whatever the inserter is doing: the screen stops being recorded now.
         notes?.cancel()
         let clock = platform.clock
@@ -328,6 +332,7 @@ final class AppComposition {
             Task {
                 async let idle: Void = inserter.waitUntilIdle()
                 await notes?.quitting()
+                await voice?.saved()
                 await idle
                 finish()
             }
@@ -356,6 +361,12 @@ final class AppComposition {
             if choice.preemptsSuggestion { corrections.preempt() }
             pill.show(choice.display)
         })
+        // A screen note starting takes the microphone from an enrollment.
+        if let notes, let voice {
+            following.append(Following {
+                if notes.phase != .idle { voice.cancelEnrollment() }
+            })
+        }
         // The shortcuts the monitor matches follow the settings.
         let shortcuts = platform.shortcuts
         var applied = settings.shortcutBindings

@@ -92,9 +92,24 @@ import Testing
                 == ["VoiceIsolationNotices/NOTICE", "VoiceIsolationNotices/LICENSE-MIT",
                     "VoiceIsolationNotices/LICENSE-APACHE-2.0", "ModelNotices/LICENSE"])
 
-        let harness = Harness(directory: directory.url, defaults: suite.defaults)
+        let harness = Harness(directory: directory.url, defaults: suite.defaults,
+                              modelNoticesDirectory: info.modelNoticesDirectory,
+                              voiceIsolationNoticesDirectory: info.voiceIsolationNoticesDirectory)
         let notice = try #require(harness.windows.main.about.thirdPartyNotices.first { $0.id == "voice-isolation" })
         for part in ["pyannote (MIT)", "CC-BY-4.0", "MossFormer2 (Apache-2.0)"] { #expect(notice.detail.contains(part)) }
+
+        // Clicking it opens every one of those files, each of which the bundle carries.
+        let shown = ShownNotices()
+        harness.app.navigation.showNotice = { shown.notices.append(($0, $1)) }
+        harness.windows.main.about.showNotice(notice.id)
+        #expect(shown.notices.map(\.title) == ["Voice isolation models"])
+        let files = try #require(shown.notices.first?.files)
+        #expect(files.map { $0.pathComponents.suffix(2).joined(separator: "/") }
+                == ["VoiceIsolationNotices/NOTICE", "VoiceIsolationNotices/LICENSE-MIT",
+                    "VoiceIsolationNotices/LICENSE-APACHE-2.0", "ModelNotices/LICENSE"])
+        for file in files { #expect(FileManager.default.fileExists(atPath: file.path), "\(file.lastPathComponent)") }
+        let ccBy = try String(contentsOf: try #require(files.last), encoding: .utf8)
+        #expect(ccBy.hasPrefix("Attribution 4.0 International"), "the CC-BY-4.0 text WeSpeaker and LibriSpeech need")
     }
 }
 

@@ -83,6 +83,7 @@ extension WindowModels {
         let app = self.app
         player.stop()
         app.corrections.runLogCleared()
+        app.voiceIsolation?.runLogCleared()
         app.runtime.forgetLast()
         Task {
             guard await !app.history.clear() else { return }

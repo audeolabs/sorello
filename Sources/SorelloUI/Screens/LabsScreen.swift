@@ -252,7 +252,7 @@ private struct VoiceIsolationCard: View {
     let perform: (LabsVoiceIsolationAction) -> Void
 
     var body: some View {
-        CardGroup(String(localized: "Only My Voice")) {
+        CardGroup(String(localized: "Only my voice")) {
             Card(dividerInset: Metrics.wordsInset) {
                 SettingRow(String(localized: "Voice models"), detail: state.modelsDetail,
                            symbol: state.modelsReady ? "checkmark.seal" : "shippingbox") { modelsTrailing }
@@ -285,6 +285,8 @@ private struct VoiceIsolationCard: View {
                 StatusIndicator(.problem)
                 Button(String(localized: "Try Again")) { perform(.download) }.buttonStyle(PrimaryButtonStyle(size: .compact))
             }
+        // Never offered (`Models` says so), but a caller that passes it gets no Download for a Mac with no build.
+        case .download(.unavailable): EmptyView()
         case .download: button(.download, primary: true)
         case .missing, .failed: HStack(spacing: 6) { button(.revealModelsFolder); button(.reloadModels) }
         }
@@ -321,7 +323,7 @@ private struct VoiceIsolationCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                     GlacierBar(fraction: recording.progress)
                     // The microphone's level: a short aurora bar.
-                    Capsule().fill(Color.white.opacity(0.08)).frame(width: 120, height: 3)
+                    Capsule().fill(Theme.controlFill).frame(width: 120, height: 3)
                         .overlay(alignment: .leading) {
                             Capsule().fill(Theme.aurora).frame(width: max(3, 120 * recording.level), height: 3)
                         }

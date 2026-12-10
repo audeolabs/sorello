@@ -76,7 +76,10 @@ final class FakeSpeech: AppSpeech {
     }
 
     func transcribeWords(file: URL) async throws(FileSpeechFailure) -> [TimedWord] {
-        try state.withLock { $0.timedWords }.get()
+        try state.withLock { state in
+            state.wordRequests += 1
+            return state.timedWords
+        }.get()
     }
 
     func fileTranscriber(modelFitsThisMac: Bool) -> any FileTranscribing {
@@ -107,6 +110,11 @@ final class FakeSpeech: AppSpeech {
         var suggestion: DictionarySuggestion?
         var retried = "a retried transcript"
         var retries = 0
+        var retryFailure: SpeechFailure?
+        var holdsRetries = false
+        var retryWaiters: [CheckedContinuation<Void, Never>] = []
+        var retriesReturned = 0
+        var wordRequests = 0
         var readiness: EngineReadiness
         /// What the engine becomes when it is asked to prepare, one for each time it is asked, then the last for
         /// ever; empty leaves it as it is.
@@ -132,6 +140,27 @@ final class FakeSpeech: AppSpeech {
     }
     /// How many Run Log retries reached the engine.
     var retries: Int { state.withLock { $0.retries } }
+    /// How many of them have returned.
+    var retriesReturned: Int { state.withLock { $0.retriesReturned } }
+    /// How many screen notes' narrations reached the engine.
+    var wordRequests: Int { state.withLock { $0.wordRequests } }
+    /// What a retry fails with instead of hearing `retried`.
+    var retryFailure: SpeechFailure? {
+        get { state.withLock { $0.retryFailure } }
+        set { state.withLock { $0.retryFailure = newValue } }
+    }
+
+    /// A retry waits, once it has reached the engine, until `releaseRetries()`, as a long one would.
+    func holdRetries() { state.withLock { $0.holdsRetries = true } }
+
+    func releaseRetries() {
+        let waiting = state.withLock { state in
+            state.holdsRetries = false
+            defer { state.retryWaiters = [] }
+            return state.retryWaiters
+        }
+        for waiter in waiting { waiter.resume() }
+    }
     var opened: [SpeechStreamOptions] { state.withLock { $0.opened } }
     var released: [UInt64] { state.withLock { $0.released } }
     var discards: Int { state.withLock { $0.discards } }
@@ -189,10 +218,21 @@ final class FakeSpeech: AppSpeech {
     }
 
     func transcribe(_ samples: [Float], appBundleID: String?) async throws(SpeechFailure) -> String {
-        state.withLock { state in
-            state.retries += 1
-            return state.retried
+        await withCheckedContinuation { continuation in
+            let now = state.withLock { state -> Bool in
+                state.retries += 1
+                guard state.holdsRetries else { return true }
+                state.retryWaiters.append(continuation)
+                return false
+            }
+            if now { continuation.resume() }
         }
+        let (heard, failure) = state.withLock { state in
+            state.retriesReturned += 1
+            return (state.retried, state.retryFailure)
+        }
+        if let failure { throw failure }
+        return heard
     }
 
     func correctionCheck(typed: String, edited: String, correctionID: UInt64, ignore: Set<DictionaryKey>,

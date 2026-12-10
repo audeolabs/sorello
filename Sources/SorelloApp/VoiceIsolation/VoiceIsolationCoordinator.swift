@@ -16,17 +16,21 @@ enum VoiceRuntimeEvent: Sendable {
 /// Labs' "Only my voice" on the app's side (ARCHITECTURE.md, section 9, invariants 1 and 3).
 ///
 /// - The models download only when the user presses Download; once they arrive the runtime reloads and warms them.
-/// - Enrollment records up to 10 s from the chosen microphone, makes the profile off the main actor, saves it and
-///   lets the audio go. A dictation starting cancels it, so only one capture holds the microphone.
+/// - Enrollment records up to 10 s from the microphone chosen when it starts, makes the profile off the main actor,
+///   saves it and lets the audio go. A dictation, a screen note, Escape, a system interruption or closing the main
+///   window cancels it while it holds the microphone, so only one capture holds it.
 /// - A suppressed dictation with at least 0.8 s of speech is held in memory, never on disk, for 90 s at most and
-///   offered on the pill.
-/// - The latest isolated dictation's embedding waits in one slot: a paste teaches the profile, anything else drops it.
+///   offered on the pill, unless a newer dictation has started since.
+/// - An isolated dictation's embedding waits, without its audio, beside its dictation's id: a paste teaches the
+///   profile, anything else drops it, whichever of the report and the dictation's end arrives first.
 @MainActor
 @Observable
 final class VoiceIsolationCoordinator {
     static let enrollmentSeconds = 10.0
     static let minimumSuppressedSpeech = 0.8
     static let recoveryLifetime: TimeInterval = 90
+    /// How many dictations' learning may wait at once; the oldest goes first.
+    static let pendingCapacity = 8
 
     /// What the offer's buttons are called back with.
     enum ActionID {
@@ -35,19 +39,34 @@ final class VoiceIsolationCoordinator {
         static let dismiss = "voice-dismiss"
     }
 
+    /// How a dictation left the session, as far as learning is concerned.
+    enum Outcome: Equatable {
+        case pasted, discarded
+    }
+
+    /// One dictation's side of learning: its outcome and its report, whichever has arrived.
+    struct PendingDictation {
+        var outcome: Outcome?
+        var report: VoiceIsolationReport?
+    }
+
     /// The pill notice: a suppressed dictation's offer, or a recovery that failed.
     private(set) var notice: PillDisplay.Notice?
     private(set) var enrollment: LabsVoiceIsolationState.Enrollment = .notEnrolled
     private(set) var bundleStatus: VoiceIsolationBundleStatus
     /// The models' download as it last reported; nil in a copy with no pin for them.
     private(set) var modelDownload: ModelDownloadState?
+    /// The runtime discarded the pinned download while the download still says it is installed.
+    private(set) var pinnedBundleFailed = false
     private var recovery: (id: UInt64, report: VoiceIsolationReport)?
-    /// Whether a suppressed dictation's audio is in memory.
-    var holdsRecoveryAudio: Bool { recovery != nil }
+    /// A recovered dictation being transcribed and pasted.
+    private var recovering: (id: UInt64, task: Task<Void, Never>)?
+    /// Whether a suppressed dictation's audio is in memory, offered or being transcribed.
+    var holdsRecoveryAudio: Bool { recovery != nil || recovering != nil }
 
     /// What the session's speech reads, off the main actor, when a stream opens.
     nonisolated let activation: Mutex<VoiceIsolationActivation>
-    /// True while a dictation holds the microphone, so an enrollment waits; the composition sets it.
+    /// True while a dictation or a screen note holds the microphone, so an enrollment waits; the composition sets it.
     @ObservationIgnored var isDictating: @MainActor () -> Bool = { false }
 
     @ObservationIgnored private let settings: SettingsStore
@@ -58,10 +77,21 @@ final class VoiceIsolationCoordinator {
     @ObservationIgnored private let textRules: @MainActor () -> any TranscriptProcessing
     @ObservationIgnored private var capture: (any AudioCapture)?
     @ObservationIgnored private var enrolling: Task<Void, Never>?
+    /// Counts enrollments started and ended, so one that ends late cannot touch the profile.
+    @ObservationIgnored private var enrollmentGeneration: UInt64 = 0
+    /// The recording is over and the profile is being made: the microphone is free, so only a forget stops it.
+    @ObservationIgnored private var makingProfile = false
+    /// The dictation that started last.
+    @ObservationIgnored private var activeDictationID: DictationID?
+    @ObservationIgnored private var pendingDictations: [DictationID: PendingDictation] = [:]
+    /// Counts forgets, turnings off and clears, so nothing from before one can teach the profile after it.
+    @ObservationIgnored private var learningGeneration: UInt64 = 0
+    /// A report with no dictation id, as a direct caller sends: it waits for the next dictation's end.
     @ObservationIgnored private var learning: VoiceIsolationReport?
     @ObservationIgnored private var watching: [Task<Void, Never>] = []
     @ObservationIgnored private var following: Following?
-    @ObservationIgnored private var expiry: Task<Void, Never>?
+    @ObservationIgnored private var offerExpiry: Task<Void, Never>?
+    @ObservationIgnored private var errorExpiry: Task<Void, Never>?
     @ObservationIgnored private var saving: Task<Void, Never>?
     @ObservationIgnored private var ids = VoiceNoticeID()
 
@@ -86,7 +116,8 @@ final class VoiceIsolationCoordinator {
         refreshEnrollment()
     }
 
-    /// Follows the settings, the download and the runtime, and warms the models when the experiment is on.
+    /// Follows the settings, the download and the runtime, and warms the models when the experiment is on. A
+    /// download that says it is installed while the runtime finds nothing is checked again.
     func start() {
         guard following == nil else { return }
         if let states = deps.download?.states() {
@@ -94,6 +125,7 @@ final class VoiceIsolationCoordinator {
                 for await state in states {
                     guard let self else { return }
                     let arrived = state == .installed && modelDownload != .installed
+                    if state != .installed { pinnedBundleFailed = false }
                     modelDownload = state
                     if arrived { reloadModels() }
                 }
@@ -112,18 +144,23 @@ final class VoiceIsolationCoordinator {
         let settings = self.settings, micID = self.micID
         var applied = activation.withLock { $0 }
         following = Following { [weak self] in
-            let next = VoiceIsolationActivation(isEnabled: settings.onlyMyVoice,
-                                                separateOverlaps: settings.separateOverlappingVoices, micID: micID())
+            let on = settings.onlyMyVoice, separate = settings.separateOverlappingVoices, mic = micID()
             guard let self else { return }
-            activation.withLock { $0 = next }
+            // The dictation's id is the session's, which this loop never changes.
+            let next = activation.withLock { current in
+                current = VoiceIsolationActivation(isEnabled: on, separateOverlaps: separate, micID: mic,
+                                                   dictationID: current.dictationID)
+                return current
+            }
             defer { applied = next }
             if next.isEnabled != applied.isEnabled { setEnabled(next.isEnabled) }
             if next.separateOverlaps != applied.separateOverlaps { setSeparateOverlaps(next.separateOverlaps) }
         }
+        checkInstalledBundle()
         warm()
     }
 
-    /// Lets go of the loops, an enrollment's audio, a suppressed dictation's and the learning slot.
+    /// Lets go of the loops, an enrollment, a suppressed dictation's audio and whatever waits to teach the profile.
     func stop() {
         following?.stop()
         following = nil
@@ -139,7 +176,8 @@ final class VoiceIsolationCoordinator {
         case .cancelDownload: deps.download?.cancel()
         case .reloadModels: reloadModels()
         case .revealModelsFolder:
-            try? FileManager.default.createDirectory(at: runtime.modelsDirectory, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: runtime.modelsDirectory, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
             platform.system.open(runtime.modelsDirectory)
         case .separateOverlaps(let on): settings.separateOverlappingVoices = on
         case .enroll, .reEnroll: startEnrollment()
@@ -173,10 +211,12 @@ final class VoiceIsolationCoordinator {
         }
     }
 
-    /// The runtime discarded a damaged pinned bundle: the download looks again, so it is offered again.
+    /// The runtime discarded a damaged pinned bundle: the download looks again, so it is offered again. Until it
+    /// says otherwise, Labs shows the failure, with Reload, rather than preparing for ever.
     func handleCorruptBundle() {
         deps.download?.refresh()
         bundleStatus = runtime.status
+        pinnedBundleFailed = true
     }
 
     /// Looks for the models again off the main actor, then warms them.
@@ -187,8 +227,27 @@ final class VoiceIsolationCoordinator {
                 runtime.reload()
                 return runtime.status
             }.value
-            self?.bundleStatus = status
-            self?.warm()
+            guard let self else { return }
+            bundleStatus = status
+            if case .modelsMissing = status {
+                checkInstalledBundle()
+            } else {
+                pinnedBundleFailed = false
+            }
+            warm()
+        }
+    }
+
+    /// The download says the models are here but the runtime finds none: the runtime verifies what it can, and the
+    /// download looks again, so a broken bundle is discarded and offered again rather than left preparing.
+    private func checkInstalledBundle() {
+        guard case .modelsMissing = bundleStatus, modelDownload == .installed else { return }
+        let runtime = self.runtime
+        Task { [weak self] in
+            _ = await Task.detached(priority: .utility) { _ = await runtime.prepareModels() }.value
+            guard let self else { return }
+            deps.download?.refresh()
+            bundleStatus = runtime.status
         }
     }
 
@@ -206,11 +265,15 @@ final class VoiceIsolationCoordinator {
 
     // MARK: - Enrollment
 
-    /// Starts recording the sample, unless one is under way or a dictation holds the microphone.
+    /// Starts an enrollment, unless one is under way or a dictation or screen note holds the microphone. It shows
+    /// as processing until the microphone is recording, so the passage is never shown before it can be heard.
     func startEnrollment() {
         guard enrolling == nil, !isDictating() else { return }
-        enrollment = .recording(elapsedSeconds: 0, targetSeconds: Self.enrollmentSeconds, level: 0)
-        enrolling = Task { [weak self] in await self?.enroll() }
+        enrollmentGeneration &+= 1
+        let generation = enrollmentGeneration
+        makingProfile = false
+        enrollment = .processing
+        enrolling = Task { [weak self] in await self?.enroll(generation) }
     }
 
     /// Ends the recording now, with what it has, once it is long enough.
@@ -220,60 +283,89 @@ final class VoiceIsolationCoordinator {
         Task { await capture.stop() }
     }
 
-    /// Throws the recording away. Does nothing once the profile is being made.
+    /// Throws away an enrollment that is preparing or recording. Once the recording is over and the profile is being
+    /// made, the microphone is free, and only forgetting the voice stops it.
     func cancelEnrollment() {
-        guard case .recording = enrollment else { return }
-        capture?.abort()
-        capture = nil
-        enrolling?.cancel()
-        enrolling = nil
-        refreshEnrollment()
+        guard enrolling != nil, !makingProfile else { return }
+        endEnrollment()
     }
 
     /// A dictation is starting: it has the microphone to itself.
     func preemptEnrollmentForDictation() { cancelEnrollment() }
 
-    /// Runs in `enrolling`; a cancelled enrollment leaves everything to `cancelEnrollment`.
-    private func enroll() async {
+    /// Ends any enrollment, whatever it is doing: its recording is aborted and nothing it makes is kept.
+    private func endEnrollment() {
+        guard enrolling != nil else { return }
+        enrollmentGeneration &+= 1
+        capture?.abort()
+        capture = nil
+        enrolling?.cancel()
+        enrolling = nil
+        makingProfile = false
+        refreshEnrollment()
+    }
+
+    /// Runs in `enrolling`. Whatever ended it (`endEnrollment`) has already put the state right; this only stops.
+    private func enroll(_ generation: UInt64) async {
+        func current() -> Bool { !Task.isCancelled && generation == enrollmentGeneration }
         var access = platform.microphone.current()
         if access == .unknown { access = await platform.microphone.request() }
-        guard !Task.isCancelled else { return }
+        guard current() else { return }
         guard access == .granted else { return fail(String(localized: "Sorello needs microphone access to enroll your voice.")) }
         let (segmenter, embedder) = await runtime.prepareModels()
+        guard current() else { return }
         bundleStatus = runtime.status
-        guard !Task.isCancelled else { return }
         guard let segmenter, let embedder else { return fail(Self.message(for: VoiceIsolationError.modelsUnavailable)) }
+        // The microphone the recording is labelled with is the one chosen as it starts.
+        let capturedMicID = micID()
         let request = CaptureRequest(deviceID: settings.microphoneID, avoidBluetooth: settings.avoidBluetoothMicrophone)
         let started = try? await platform.capture.start(request)
-        guard !Task.isCancelled else { return started?.abort() ?? () }
+        guard current() else { return started?.abort() ?? () }
         guard let running = started else { return fail(String(localized: "The microphone could not start. Try again.")) }
         capture = running
-        var samples: [Float] = [], level = 0.0
+        enrollment = .recording(elapsedSeconds: 0, targetSeconds: Self.enrollmentSeconds, level: 0)
+        var samples: [Float] = [], level = 0.0, interrupted = false
         let target = Int(Self.enrollmentSeconds * AudioFormat.sampleRate)
-        for await event in running.events {
-            guard case .chunk(let chunk) = event else {
-                if event != .stalled { running.abort() }
+        listening: for await event in running.events {
+            guard current() else { return }
+            switch event {
+            case .chunk(let chunk):
+                samples += chunk.samples.prefix(max(0, target - samples.count))
+                level = 0.6 * level + 0.4 * Self.level(of: chunk.samples)
+                enrollment = .recording(elapsedSeconds: Double(samples.count) / AudioFormat.sampleRate,
+                                        targetSeconds: Self.enrollmentSeconds, level: level)
+                if samples.count >= target {
+                    await running.stop()
+                    break listening
+                }
+            case .stalled:
                 continue
+            case .interrupted, .failed:
+                running.abort()
+                interrupted = true
+                break listening
             }
-            samples += chunk.samples.prefix(max(0, target - samples.count))
-            level = 0.6 * level + 0.4 * Self.level(of: chunk.samples)
-            guard !Task.isCancelled else { return }
-            enrollment = .recording(elapsedSeconds: Double(samples.count) / AudioFormat.sampleRate,
-                                    targetSeconds: Self.enrollmentSeconds, level: level)
-            if samples.count >= target { await running.stop() }
         }
-        guard !Task.isCancelled else { return }
+        guard current() else { return }
         capture = nil
+        guard !interrupted else {
+            return fail(String(localized: "The microphone stopped while recording. Try again."))
+        }
         guard !samples.isEmpty else { return fail(String(localized: "Nothing was heard. Check the microphone and try again.")) }
         enrollment = .processing
-        let profile = self.profile, mic = micID()
-        // The recording goes to the profile and is never kept: the detached work's copy ends with it.
+        makingProfile = true
+        // The recording goes to a scratch profile and is never kept: the detached work's copy ends with it. Only an
+        // enrollment still current when it is made replaces the user's profile.
         let made = await Task.detached(priority: .userInitiated) { [samples] in
-            Result { try profile.enroll(samples: samples, micID: mic, segmenter: segmenter, embedder: embedder, at: Date()) }
+            Result { try VoiceProfile().enroll(samples: samples, micID: capturedMicID, segmenter: segmenter,
+                                               embedder: embedder, at: Date()) }
         }.value
+        guard current() else { return }
         enrolling = nil
+        makingProfile = false
         switch made {
-        case .success:
+        case .success(let data):
+            profile.replace(with: data)
             saveProfile()
             if settings.separateOverlappingVoices { setSeparateOverlaps(true) }
         case .failure(let error):
@@ -285,6 +377,7 @@ final class VoiceIsolationCoordinator {
         capture?.abort()
         capture = nil
         enrolling = nil
+        makingProfile = false
         enrollment = .failed(reason)
     }
 
@@ -305,111 +398,199 @@ final class VoiceIsolationCoordinator {
 
     // MARK: - A dictation's life
 
-    /// A dictation started: an enrollment recording is cancelled, an offer withdrawn with its audio, and the
-    /// learning slot emptied for this dictation's report.
-    func onDictationStarted() {
+    /// Dictation `id` is starting, before its stream opens: an enrollment recording is cancelled, an offer and a
+    /// recovery under way are withdrawn with their audio, and the stream will carry `id` into its report.
+    func onDictationStarted(_ id: DictationID) {
         preemptEnrollmentForDictation()
         withdrawRecovery()
+        cancelRecovering()
+        activeDictationID = id
+        activation.withLock { $0.dictationID = id }
         learning = nil
+        pendingDictations[id] = PendingDictation()
+        while pendingDictations.count > Self.pendingCapacity, let oldest = pendingDictations.keys.min() {
+            pendingDictations[oldest] = nil
+        }
     }
 
-    /// The isolating engine finished a dictation. A suppressed one with enough speech is offered back; any other
-    /// with an embedding waits, without its audio, for the dictation to be pasted or not.
+    /// The isolating engine finished a dictation, before or after the session did. A suppressed one with enough
+    /// speech is offered back unless a newer dictation has started; any other with an embedding waits, without its
+    /// audio, for its dictation to be pasted or not, or learns at once when that is already known.
     func handleReport(_ report: VoiceIsolationReport) {
         guard settings.onlyMyVoice else { return }
-        guard case .suppressed(let seconds) = report.decision else {
+        if case .suppressed(let seconds) = report.decision {
+            if let id = report.dictationID { pendingDictations[id] = nil } else { learning = nil }
+            if let id = report.dictationID, let active = activeDictationID, id != active { return }
+            guard seconds >= Self.minimumSuppressedSpeech, !report.rawSamples.isEmpty else { return }
+            return offer(report)
+        }
+        var report = report
+        report.rawSamples = []
+        guard let id = report.dictationID else {
             learning = report.candidateEmbedding == nil ? nil : report
-            learning?.rawSamples = []
             return
         }
-        learning = nil
-        guard seconds >= Self.minimumSuppressedSpeech, !report.rawSamples.isEmpty else { return }
-        let id = ids.make()
-        recovery = (id, report)
-        notice = PillDisplay.Notice(
-            id: id, symbol: "person.wave.2", tone: .information,
-            text: String(localized: "Filtered by Only My Voice", comment: "Pill notice: a dictation was filtered out"),
-            actions: [.init(id: ActionID.transcribeAnyway, title: String(localized: "Transcribe Anyway"), isPrimary: true),
-                      .init(id: ActionID.thatWasMe, title: String(localized: "That Was Me (72h)")),
-                      .init(id: ActionID.dismiss, title: String(localized: "Dismiss"))])
-        expire(id, after: Self.recoveryLifetime)
+        // A dictation not known, or forgotten since, teaches nothing.
+        guard var pending = pendingDictations[id] else { return }
+        guard report.candidateEmbedding != nil else {
+            pendingDictations[id] = nil
+            return
+        }
+        switch pending.outcome {
+        case .pasted:
+            pendingDictations[id] = nil
+            learn(from: report)
+        case .discarded:
+            pendingDictations[id] = nil
+        case nil:
+            pending.report = report
+            pendingDictations[id] = pending
+        }
     }
 
-    /// The last dictation was pasted: the profile may learn from it.
-    func onDictationPasted() {
-        defer { learning = nil }
-        guard settings.onlyMyVoice, let report = learning, let embedding = report.candidateEmbedding,
+    /// Dictation `id` left the session, pasted or not. Its report, if it is here, teaches the profile only when it
+    /// was pasted; if it is still coming, the outcome waits for it.
+    func onDictationCompleted(_ id: DictationID, pasted: Bool) {
+        if var pending = pendingDictations[id] {
+            if let report = pending.report {
+                pendingDictations[id] = nil
+                if pasted { learn(from: report) }
+                return
+            }
+            pending.outcome = pasted ? .pasted : .discarded
+            pendingDictations[id] = pending
+        }
+        guard let report = learning else { return }
+        learning = nil
+        if pasted { learn(from: report) }
+    }
+
+    private func learn(from report: VoiceIsolationReport) {
+        guard settings.onlyMyVoice, let embedding = report.candidateEmbedding,
               profile.observe(embedding: embedding, isPureForAdaptation: report.isPureForAdaptation,
                               micID: report.micID, at: Date()) else { return }
         saveProfile()
     }
 
-    /// The last dictation was thrown away or not pasted: nothing is learned from it.
-    func onDictationDiscarded() { learning = nil }
+    /// Nothing that has not yet taught the profile ever will.
+    private func forgetLearning() {
+        learningGeneration &+= 1
+        pendingDictations = [:]
+        learning = nil
+    }
+
+    private func offer(_ report: VoiceIsolationReport) {
+        let id = ids.make()
+        recovery = (id, report)
+        errorExpiry?.cancel()
+        errorExpiry = nil
+        notice = PillDisplay.Notice(
+            id: id, symbol: "person.wave.2", tone: .information,
+            text: String(localized: "Filtered by Only my voice", comment: "Pill notice: a dictation was filtered out"),
+            actions: [.init(id: ActionID.transcribeAnyway, title: String(localized: "Transcribe Anyway"), isPrimary: true),
+                      .init(id: ActionID.thatWasMe, title: String(localized: "That Was Me (72 h)")),
+                      .init(id: ActionID.dismiss, title: String(localized: "Dismiss"))])
+        offerExpiry?.cancel()
+        let clock = platform.clock
+        offerExpiry = Task { [weak self] in
+            guard (try? await clock.sleep(for: Self.recoveryLifetime)) != nil, let self, recovery?.id == id else { return }
+            withdrawRecovery()
+        }
+    }
 
     /// One of the offer's buttons. A click on an offer that has gone does nothing.
     func noticeAction(_ id: UInt64, action: String) {
         guard let report = recovery?.report, recovery?.id == id else { return }
         withdrawRecovery()
         guard action != ActionID.dismiss else { return }
-        paste(report.rawSamples)
-        if action == ActionID.thatWasMe, let embedding = report.candidateEmbedding,
-           profile.confirmThatWasMe(embedding: embedding, isPureForRecovery: report.isPureForRecovery, at: Date()) {
-            saveProfile()
-        }
+        recover(report, thatWasMe: action == ActionID.thatWasMe)
     }
 
-    /// Transcribes the recording with the engine itself and pastes it with the text rules now.
-    private func paste(_ samples: [Float]) {
+    /// Transcribes the recording with the engine itself and pastes it with the text rules now. "That Was Me" also
+    /// shifts the profile for 72 h. A new dictation, turning the experiment off, forgetting the voice, clearing the
+    /// Run Log or quitting cancels it, and then nothing is pasted, learned or shown.
+    private func recover(_ report: VoiceIsolationReport, thatWasMe: Bool) {
+        cancelRecovering()
         let speech = self.speech, inserter = platform.inserter, rules = textRules()
-        let restoreClipboard = settings.restoreClipboard
-        Task { [weak self] in
-            guard let heard = try? await speech.transcribe(samples, appBundleID: nil) else {
+        let restoreClipboard = settings.restoreClipboard, generation = learningGeneration
+        let id = ids.make()
+        let task = Task { [weak self] in
+            defer { self?.recoveryEnded(id) }
+            let heard = try? await speech.transcribe(report.rawSamples, appBundleID: nil)
+            guard !Task.isCancelled, let self else { return }
+            if thatWasMe, generation == learningGeneration, let embedding = report.candidateEmbedding,
+               profile.confirmThatWasMe(embedding: embedding, isPureForRecovery: report.isPureForRecovery, at: Date()) {
+                saveProfile()
+            }
+            guard let heard else {
                 Diagnostics.record("voiceIsolation.recoveryFailed")
-                guard let self else { return }
-                let id = ids.make()
-                notice = PillDisplay.Notice(id: id, symbol: "exclamationmark.triangle.fill", tone: .error,
-                                            text: String(localized: "Couldn\u{2019}t transcribe that recording"))
-                return expire(id, after: NoticeKind.error.lifetime)
+                return showError(String(localized: "Couldn\u{2019}t transcribe that recording"))
             }
             guard !heard.isEmpty else { return }
-            _ = await inserter.insert(restoreClipboard: restoreClipboard) { destination in
+            let outcome = await inserter.insert(restoreClipboard: restoreClipboard) { destination in
                 var context: InsertionContext?
                 if case .cursor(let read, _) = destination { context = read }
                 let processed = rules.process(heard, style: .plain, context: context)
                 return ComposedInsertion(text: processed.text, pressEnter: processed.pressEnter)
             }
+            guard !Task.isCancelled, case .failed = outcome else { return }
+            Diagnostics.record("voiceIsolation.recoveryNotPasted")
+            showError(String(localized: "Couldn\u{2019}t paste that recording"))
+        }
+        recovering = (id, task)
+    }
+
+    private func recoveryEnded(_ id: UInt64) {
+        if recovering?.id == id { recovering = nil }
+    }
+
+    private func cancelRecovering() {
+        recovering?.task.cancel()
+        recovering = nil
+    }
+
+    /// Shows an error on the pill for its usual time. Its expiry is its own, so an offer shown later keeps its 90 s.
+    private func showError(_ text: String) {
+        let id = ids.make()
+        notice = PillDisplay.Notice(id: id, symbol: "exclamationmark.triangle.fill", tone: .error, text: text)
+        errorExpiry?.cancel()
+        let clock = platform.clock
+        errorExpiry = Task { [weak self] in
+            guard (try? await clock.sleep(for: NoticeKind.error.lifetime)) != nil, let self, notice?.id == id else { return }
+            notice = nil
         }
     }
 
-    /// The offer is gone, and its audio with it.
+    /// The offer is gone, and its audio with it; so is any notice on the pill.
     private func withdrawRecovery() {
-        expiry?.cancel()
-        expiry = nil
+        offerExpiry?.cancel()
+        offerExpiry = nil
+        errorExpiry?.cancel()
+        errorExpiry = nil
         recovery = nil
         notice = nil
     }
 
-    /// Takes notice `id`, and an offer with it, down after `seconds`.
-    private func expire(_ id: UInt64, after seconds: TimeInterval) {
-        expiry?.cancel()
-        let clock = platform.clock
-        expiry = Task { [weak self] in
-            guard (try? await clock.sleep(for: seconds)) != nil, self?.notice?.id == id else { return }
-            self?.withdrawRecovery()
-        }
+    /// An enrollment, a suppressed dictation's audio, a recovery under way and whatever waits to teach the profile go.
+    private func dropHeld() {
+        endEnrollment()
+        withdrawRecovery()
+        cancelRecovering()
+        forgetLearning()
     }
 
-    /// An enrollment's recording, a suppressed dictation's and the learning slot go.
-    private func dropHeld() {
-        cancelEnrollment()
+    /// The Run Log was cleared: no dictation's audio is kept anywhere, including an offer's, and nothing said before
+    /// the clear teaches the profile.
+    func runLogCleared() {
         withdrawRecovery()
-        learning = nil
+        cancelRecovering()
+        forgetLearning()
     }
 
     // MARK: - The profile
 
-    /// Forgets the profile, in memory and on disk, and anything held for an offer or for learning.
+    /// Forgets the profile, in memory and on disk, and anything held for an offer or for learning. An enrollment
+    /// being made is dropped too, so it cannot bring the profile back.
     func forgetVoice() {
         dropHeld()
         profile.forgetAll()
@@ -440,11 +621,13 @@ final class VoiceIsolationCoordinator {
             : .notEnrolled
     }
 
-    /// What Labs shows of the experiment.
+    /// What Labs shows of the experiment. The temporary shift is read as of now, so its badge goes when it expires.
     var labsUIState: LabsVoiceIsolationState {
         let models: LabsVoiceIsolationState.Models = switch bundleStatus {
         case .ready(let overlap): .ready(overlapAvailable: overlap)
         case .failed(let reason): .failed(reason)
+        case .modelsMissing where pinnedBundleFailed && modelDownload == .installed:
+            .failed(String(localized: "The downloaded voice models are damaged."))
         // The download's state, as General shows the speech model's; installed means arrived and loading.
         case .modelsMissing:
             switch ModelStatus(.failed(.modelMissing), download: modelDownload, size: deps.download?.size ?? 0) {
@@ -452,6 +635,10 @@ final class VoiceIsolationCoordinator {
             case .notDownloaded(let status): .download(status)
             default: .preparing
             }
+        }
+        var enrollment = self.enrollment
+        if case .enrolled(let count, _) = enrollment {
+            enrollment = .enrolled(micCount: count, hasTemporaryShift: profile.hasActiveEphemeral(at: Date()))
         }
         return LabsVoiceIsolationState(models: models, separateOverlaps: settings.separateOverlappingVoices,
                                        enrollment: enrollment, hasProfile: profile.isEnrolled)

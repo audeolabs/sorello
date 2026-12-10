@@ -262,15 +262,19 @@ final class AppShell: NSObject, NSApplicationDelegate {
 extension AppShell {
     /// Labs' "Only my voice": the profile, the Core ML runtime over the pinned models' store, their download, and the
     /// engine that isolates a dictation. Nothing is downloaded or loaded until the user acts in Labs.
+    ///
+    /// The download's store is a folder of its own, so its clean-up never touches models put in the models folder by
+    /// hand; and only a development build, which has no update feed, reads `SORELLO_VOICE_ISOLATION_DIR`.
     static func voiceIsolation(info: AppInfo, paths: AppPaths) -> VoiceIsolationDependencies {
         let pinned = info.voiceIsolationPin.map {
-            PinnedModel(pin: $0, storeDirectory: paths.voiceIsolationModelsDirectory)
+            PinnedModel(pin: $0, storeDirectory: paths.voiceIsolationPinnedModelsDirectory)
         }
         let (events, reported) = AsyncStream<VoiceRuntimeEvent>.makeStream()
         let quick: (@Sendable () -> URL?)? = pinned.map { pinned in { @Sendable in pinned.storedDirectory } }
         let verify: (@Sendable () -> URL?)? = pinned.map { pinned in { @Sendable in pinned.verifiedStoredDirectory() } }
         let runtime = CoreMLVoiceIsolationRuntime(
-            appModelsDirectory: paths.voiceIsolationModelsDirectory, quickPinnedDirectory: quick,
+            appModelsDirectory: paths.voiceIsolationModelsDirectory,
+            environment: info.updateFeed == nil ? ProcessInfo.processInfo.environment : [:], quickPinnedDirectory: quick,
             verifyPinnedDirectory: verify,
             onCohortReloaded: { @Sendable cohort in reported.yield(.cohortReloaded(cohort)) },
             onPinnedBundleCorrupt: { @Sendable in reported.yield(.bundleCorrupt) })

@@ -99,6 +99,8 @@ final class WindowModels {
         case .main:
             if pauseClosedWindows { for loop in mainFollowing { loop.pause() } }
             transcribe.windowClosed()
+            // Labs is in the main window: an enrollment does not record with nobody reading the passage.
+            app.voiceIsolation?.cancelEnrollment()
         case .setup:
             if pauseClosedWindows { for loop in setupFollowing { loop.pause() } }
         case .notice:
