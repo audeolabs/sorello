@@ -206,7 +206,8 @@ enum WindowSnapshots {
         }
         let writing = rows + [MeetingRow(id: 600, time: "3:50:00", voice: .them, text: nil)]
         return [("empty", .empty, [], .screenRecording), ("starting", .starting, [], nil),
-                ("listening", .listening, writing, nil), ("stopped", .stopped, rows, .reachedLimit)]
+                ("listening", .listening, writing, nil), ("stopped", .stopped, rows, .reachedLimit),
+                ("resuming", .starting, rows, nil)]
     }
 
     /// What is wrong with `window`'s size once the run loop has turned, when the window's content may have asked it

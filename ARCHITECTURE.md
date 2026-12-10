@@ -1259,7 +1259,10 @@ which `SorelloSnapshots` writes.
     no audio is kept.", Start, and under it the quiet line "Wear
     headphones, so the other side is not heard twice.";
   - *starting*: the same, with Start unavailable and a small progress
-    indicator;
+    indicator. On Resume, while there are lines, the transcript stays:
+    the status line says "Starting" with that indicator, and Resume,
+    Copy, Save… and Clear… stay where they were, unavailable, so nothing
+    moves when listening begins or the start is blocked;
   - *listening*: a status line, the aurora dot and "Listening", with each
     speaker's name and a small dot that is lit while that speaker has a
     line without text; the transcript; and Stop;

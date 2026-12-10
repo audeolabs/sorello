@@ -272,10 +272,22 @@ public final class MeetingModel {
         self.actions = actions
     }
 
-    /// The buttons at the screen's foot, in order.
+    /// The status line over the transcript, or nil while the screen is the centred message: with no lines, empty or
+    /// starting. On Resume the transcript stays, and the line says "Starting".
+    public var status: String? {
+        switch stage {
+        case .empty: nil
+        case .starting: rows.isEmpty ? nil : MeetingWords.starting
+        case .listening: MeetingWords.listening
+        case .stopped: MeetingWords.stopped
+        }
+    }
+
+    /// The buttons at the screen's foot, in order. On Resume the stopped stage's stay in place while it starts.
     public var controls: [MeetingControl] {
         switch stage {
-        case .empty, .starting: [.start]
+        case .empty: [.start]
+        case .starting: rows.isEmpty ? [.start] : [.resume, .copy, .save, .clear]
         case .listening: [.stop]
         case .stopped: [.resume, .copy, .save, .clear]
         }
@@ -286,12 +298,11 @@ public final class MeetingModel {
         stage == .stopped && !rows.isEmpty && rows.allSatisfy { $0.text != nil }
     }
 
-    /// Whether `control` can be pressed now. Start waits while the meeting is starting.
+    /// Whether `control` can be pressed now. Nothing can while the meeting is starting.
     public func isEnabled(_ control: MeetingControl) -> Bool {
         switch control {
-        case .start: stage == .empty
         case .copy, .save: canCopyAndSave
-        case .stop, .resume, .clear: true
+        case .start, .stop, .resume, .clear: stage != .starting
         }
     }
 

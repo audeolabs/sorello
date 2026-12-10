@@ -73,6 +73,20 @@ struct MeetingPresentationTests {
         #expect(Self.model(.listening, rows: Self.written).isEnabled(.stop))
     }
 
+    /// Resume keeps the transcript: while it starts, the stopped stage's buttons stay, none of them available, and
+    /// the status line says so. With no lines, starting is the centred message, with no status line.
+    @Test func resumingKeepsTheTranscriptAndItsButtons() {
+        let resuming = Self.model(.starting, rows: Self.written)
+        #expect(resuming.controls == [.resume, .copy, .save, .clear])
+        #expect(MeetingControl.allCases.allSatisfy { !resuming.isEnabled($0) })
+        #expect(resuming.status == "Starting")
+
+        #expect(Self.model(.empty).status == nil)
+        #expect(Self.model(.starting).status == nil)
+        #expect(Self.model(.listening, rows: Self.written).status == "Listening")
+        #expect(Self.model(.stopped, rows: Self.written).status == "Stopped")
+    }
+
     /// Copy and Save… need a stopped transcript with at least one line, every line with its text.
     @Test func copyAndSaveWaitForEveryLinesText() {
         let stopped = Self.model(.stopped, rows: Self.written)

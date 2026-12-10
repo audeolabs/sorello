@@ -256,7 +256,7 @@ extension ScreenSnapshots {
 
     /// Every stage of the Meeting screen in the main window at its default size: empty, with a problem that has a
     /// remedy and one that has none, starting, listening with a line waiting for its text, stopped, stopped by
-    /// itself with its notice, and a long transcript; then the empty screen with a problem at the window's minimum
+    /// itself with its notice, resuming, and a long transcript; then the empty screen with a problem at the window's minimum
     /// size. The loop over the sections draws the stopped screen at the minimum size too.
     static var meeting: [SnapshotScene] {
         let scenes: [(String, MeetingModel)] = [
@@ -267,6 +267,7 @@ extension ScreenSnapshots {
             ("listening", .sample(.listening, rows: MeetingRow.sampleWaiting)),
             ("stopped", .sample(.stopped)),
             ("stopped-interrupted", .sample(.stopped, problem: .interrupted)),
+            ("resuming", .sample(.starting, rows: MeetingRow.sampleConversation)),
             ("long", .sample(.listening, rows: MeetingRow.sampleLong)),
         ]
         var all = scenes.map { name, meeting in

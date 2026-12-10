@@ -18,16 +18,15 @@ public struct MeetingScreen: View {
                 .displayType(.screenTitle)
                 .foregroundStyle(Theme.ink)
                 .accessibilityAddTraits(.isHeader)
-            switch model.stage {
-            case .empty, .starting:
-                intro
-            case .listening, .stopped:
-                statusLine
+            if let status = model.status {
+                statusLine(status)
                 if model.stage == .stopped, let problem = model.problem {
                     ProblemLine(problem: problem, perform: model.actions.perform)
                 }
                 TranscriptField(rows: model.rows, follows: model.stage == .listening)
                 footer
+            } else {
+                intro
             }
         }
         .padding(.horizontal, Metrics.pagePadding)
@@ -86,14 +85,14 @@ public struct MeetingScreen: View {
         .cardSurface(radius: 16)
     }
 
-    // MARK: Listening and stopped
+    // MARK: Listening, stopped, and resuming
 
-    /// "● Listening" with each speaker's dot, or "● Stopped".
-    private var statusLine: some View {
+    /// "● Listening" with each speaker's dot, "● Stopped", or "● Starting" with the glacier dot on Resume.
+    private func statusLine(_ status: String) -> some View {
         HStack(spacing: 6) {
             let listening = model.stage == .listening
-            StatusIndicator(listening ? .ready : .neutral)
-            Text(listening ? MeetingWords.listening : MeetingWords.stopped)
+            StatusIndicator(listening ? .ready : model.stage == .starting ? .preparing : .neutral)
+            Text(status)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Theme.ink)
             Spacer(minLength: 12)
@@ -117,7 +116,8 @@ public struct MeetingScreen: View {
         .frame(minHeight: 20)
     }
 
-    /// Stop while listening. Once stopped, Clear… on its own at the leading edge, and Resume, Copy and Save….
+    /// Stop while listening. Once stopped, and while resuming, Clear… on its own at the leading edge, and Resume, Copy
+    /// and Save….
     private var footer: some View {
         HStack(spacing: 10) {
             if model.controls.contains(.clear) {
