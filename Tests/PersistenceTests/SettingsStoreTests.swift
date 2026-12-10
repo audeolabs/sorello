@@ -28,6 +28,7 @@ import Testing
         #expect(settings.avoidBluetoothMicrophone)
         #expect(!settings.setupCompleted)
         #expect(!settings.screenNotes, "screen notes are off by default")
+        #expect(!settings.meetingTranscripts, "the meeting transcripts experiment is off by default")
         #expect(settings.screenNoteShortcut == .key(code: 1, modifiers: [.option, .shift]))
         #expect(settings.pasteScreenNoteShortcut == .key(code: 9, modifiers: [.option, .shift]), "⌥⇧V")
     }
@@ -55,6 +56,7 @@ import Testing
         settings.setupCompleted = true
         settings.screenNotes = true
         settings.screenNoteShortcut = toggle
+        settings.meetingTranscripts = true
 
         let reopened = SettingsStore(defaults: suite.defaults)
         #expect(reopened.holdToTalkShortcut == .modifiers([.rightOption]))
@@ -75,6 +77,7 @@ import Testing
         #expect(reopened.setupCompleted)
         #expect(reopened.screenNotes)
         #expect(reopened.screenNoteShortcut == toggle)
+        #expect(reopened.meetingTranscripts)
     }
 
     @Test func aRemovedShortcutStaysRemoved() throws {
@@ -136,11 +139,13 @@ import Testing
         settings.avoidBluetoothMicrophone = false
         settings.setupCompleted = true
         settings.spokenUnits = true
+        settings.meetingTranscripts = true
         let stored = Set(suite.defaults.persistentDomain(forName: suite.suiteName)?.keys.map { $0 } ?? [])
         #expect(stored == [
             "holdToTalkShortcut", "tapToToggleShortcut", "pasteAgainShortcut", "restoreClipboard", "spokenNumbers",
             "spokenDelimiters", "pressEnterCommand", "doubleTap", "promptTag", "correctionSuggestions", "keepRunLog",
             "launchAtLogin", "microphoneID", "avoidBluetoothMicrophone", "setupCompleted", "spokenUnits",
+            "meetingTranscripts",
         ])
     }
 

@@ -75,6 +75,12 @@ public final class SettingsStore {
         didSet { Keys.onlyMyVoice.write(onlyMyVoice, to: defaults) }
     }
 
+    /// Write down a call live, as the user and the other side (ARCHITECTURE.md, section 15). A Mac Labs experiment, off
+    /// by default.
+    public var meetingTranscripts: Bool {
+        didSet { Keys.meetingTranscripts.write(meetingTranscripts, to: defaults) }
+    }
+
     /// Separate overlapping voices with MossFormer2 while `onlyMyVoice` is on. On by default.
     public var separateOverlappingVoices: Bool {
         didSet { Keys.separateOverlappingVoices.write(separateOverlappingVoices, to: defaults) }
@@ -141,6 +147,7 @@ public final class SettingsStore {
         spokenUnits = Keys.spokenUnits.read(from: defaults)
         soundsLike = Keys.soundsLike.read(from: defaults)
         onlyMyVoice = Keys.onlyMyVoice.read(from: defaults)
+        meetingTranscripts = Keys.meetingTranscripts.read(from: defaults)
         separateOverlappingVoices = Keys.separateOverlappingVoices.read(from: defaults)
         pressEnterCommand = Keys.pressEnterCommand.read(from: defaults)
         doubleTap = Keys.doubleTap.read(from: defaults)
@@ -193,6 +200,7 @@ enum Keys {
     static let spokenUnits = PlainKey("spokenUnits", default: false)
     static let soundsLike = PlainKey("soundsLike", default: false)
     static let onlyMyVoice = PlainKey("onlyMyVoice", default: false)
+    static let meetingTranscripts = PlainKey("meetingTranscripts", default: false)
     static let separateOverlappingVoices = PlainKey("separateOverlappingVoices", default: true)
     static let pressEnterCommand = PlainKey("pressEnterCommand", default: false)
     static let doubleTap = PlainKey<DoubleTapAction>("doubleTap", default: .handsFree)
