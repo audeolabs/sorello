@@ -199,6 +199,8 @@ enum AutocorrectEditorTests {
 
     private static func testCorrectorGetsContextWordPointsLayoutAndParams() {
         let rig = AutocorrectRig.typingASpace(after: "Well, I \u{2019}said\u{2019}\nNo WAY 42")
+        // A field that capitalizes every word: the capital is the field's, not a name's (Intent guards).
+        rig.autocapitalization = .words
         rig.params.lmWeight = 1.7
         rig.tap("Teh", from: 20)
         rig.press(.space)
@@ -216,8 +218,12 @@ enum AutocorrectEditorTests {
 
     private static func testCorrectionKeepsTheTypedCase() {
         let rig = AutocorrectRig("", corrections: ["teh": "the", "wrld": "world"])
+        // Capitals the field puts in (every character, then every word's first letter) are no acronym or name (Intent
+        // guards), so the corrections are made, in the typed case.
+        rig.autocapitalization = .allCharacters
         rig.tap("TEH")
         rig.press(.space)
+        rig.autocapitalization = .words
         rig.tap("Wrld")
         rig.press(.character("!"))
         TestSupport.expectEqual(rig.text, "THE World!")
@@ -1406,9 +1412,11 @@ enum AutocorrectEditorTests {
 
     private static func testChoosingTheTypedWordRevertsTheCorrection() {
         let rig = AutocorrectRig.typingASpace(after: "so", alternatives: ["teh": ["the"]])
+        rig.autocapitalization = .words
         rig.tap("Teh")
         rig.press(.space)
         TestSupport.expectEqual(rig.text, "so The ")
+        rig.autocapitalization = .none
         rig.choose(0)
         TestSupport.expectEqual(rig.text, "so Teh ")
         TestSupport.expectEqual(rig.strip, SwipeStrip(candidates: ["Teh", "The"], inserted: 0))
@@ -1537,6 +1545,10 @@ final class FakeCorrector: WordCorrecting {
     private(set) var rivalCalls: [(context: String, word: String, correction: String)] = []
     /// The words kept over their apostrophe twin; every other is corrected as the corrections say.
     var keptOverTwin: Set<String> = []
+    /// The corrector's words (`isWord`); none by default.
+    var words: Set<String> = []
+
+    func isWord(_ word: String) -> Bool { words.contains(word) }
     private(set) var twinCalls: [(context: String, word: String, correction: String)] = []
 
     init(_ corrections: [String: String], alternatives: [String: [String]] = [:]) {
@@ -1587,7 +1599,10 @@ final class FakeCorrector: WordCorrecting {
     private(set) var splitCalls: [Call] = []
     /// The merges of an accidental space, by "previous word"; none for any other.
     var merges: [String: String] = [:]
-    private(set) var mergeCalls: [(context: String, previous: String, space: TapPoint, word: String, correction: String?)] = []
+    private(set) var mergeCalls: [(context: String, previous: String, shown: String?, space: TapPoint, word: String,
+                                   correction: String?)] = []
+    /// The points of the word before the space, per merge call.
+    private(set) var mergePoints: [[TapPoint?]] = []
 
     func split(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
                params: AutocorrectParams) -> String? {
@@ -1595,10 +1610,43 @@ final class FakeCorrector: WordCorrecting {
         return splits[word]
     }
 
-    func merge(context: String, previous: String, space: (x: Double, y: Double), word: String, correction: String?,
+    func merge(context: String, previous: String, points: [(x: Double, y: Double)?], shown: String?,
+               space: (x: Double, y: Double), word: String, wordPoints: [(x: Double, y: Double)?], correction: String?,
                keys: [PlacedKey], params: AutocorrectParams) -> String? {
-        mergeCalls.append((context, previous, TapPoint(x: space.x, y: space.y), word, correction))
+        mergeCalls.append((context, previous, shown, TapPoint(x: space.x, y: space.y), word, correction))
+        mergePoints.append(points.map { $0.map { TapPoint(x: $0.x, y: $0.y) } })
         return merges[previous + " " + word]
+    }
+
+    /// A kept word's rivals for a retroactive repair, by word; none for any other.
+    var reviewRivals: [String: [RetroactiveCandidate]] = [:]
+    /// The rival a retroactive repair picks, by "word next"; none for any other.
+    var repairs: [String: String] = [:]
+    private(set) var repairCalls: [(context: String, word: String, rivals: [RetroactiveCandidate], next: String)] = []
+    /// The next letters of the word prior, by prefix; none for any other.
+    var letters: [String: [Double]] = [:]
+    private(set) var letterCalls: [(context: String, prefix: String)] = []
+    /// Whether a space bar tap may be a bottom-row letter's, by its point.
+    var letterSpaces: [TapPoint] = []
+
+    func retroactiveRivals(context: String, word: String, points: [(x: Double, y: Double)?], keys: [PlacedKey],
+                           params: AutocorrectParams) -> [RetroactiveCandidate] {
+        reviewRivals[word] ?? []
+    }
+
+    func retroactive(context: String, word: String, rivals: [RetroactiveCandidate], next: String,
+                     params: AutocorrectParams) -> RetroactiveCandidate? {
+        repairCalls.append((context, word, rivals, next))
+        return repairs[word + " " + next].flatMap { form in rivals.first { $0.form == form } }
+    }
+
+    func nextLetterLogProbs(context: String, prefix: String) -> [Double]? {
+        letterCalls.append((context, prefix))
+        return letters[prefix]
+    }
+
+    func spaceTapMayBeLetter(x: Double, y: Double, keys: [PlacedKey]) -> Bool {
+        letterSpaces.contains(TapPoint(x: x, y: y))
     }
 
     func forgetContext() {}

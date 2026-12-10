@@ -15,6 +15,7 @@ enum TapCoreTests {
             ("cacheIsBoundedAndClears", testCacheIsBoundedAndClears),
             ("longContextsReadTheirLastWindow", testLongContextsReadTheirLastWindow),
             ("modelFileIsValidated", testModelFileIsValidated),
+            ("mappedModelReadsAsAnInMemoryOne", testMappedModelReadsAsAnInMemoryOne),
             ("touchLikelihoodsMatchTheReference", testTouchLikelihoodsMatchTheReference),
             ("decisionsMatchTheReference", testDecisionsMatchTheReference),
             ("centreBoxAndFunctionKeysAreNeverOverridden", testCentreBoxAndFunctionKeysAreNeverOverridden),
@@ -128,6 +129,25 @@ enum TapCoreTests {
         TestSupport.expect(prior.logProbs(context: String(window.dropFirst())) != long, "a shorter context starts at BOS")
         let fixture = TapFixtures.contexts.first { $0.normalized.count > 16 }!
         expectClose(prior.logProbs(context: "prefix " + fixture.text), fixture.logProbs, tolerance: 1e-4, "window")
+    }
+
+    /// A tap model mapped from its file (`load`), or read from a data slice at any alignment, predicts as the in-memory
+    /// model does, bit for bit.
+    private static func testMappedModelReadsAsAnInMemoryOne() {
+        let bytes = Data(base64Encoded: TapFixtures.gruBase64)!
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("sorello-tap-\(UUID().uuidString).bin")
+        try! bytes.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let models = [try! TapModel.load(from: url), try! TapModel(data: (Data([0, 0, 0]) + bytes).dropFirst(3))]
+        let reference = try! TapModel(data: bytes)
+        for model in models {
+            var a = TapPrior(model: model, surpriseWindow: 8), b = TapPrior(model: reference, surpriseWindow: 8)
+            for context in ["", "h", "hello wor", "the quick brown fox jumps over the lazy dog and keeps on running", "It's 9."] {
+                let x = a.prediction(context: context), y = b.prediction(context: context)
+                TestSupport.expect(x.logProbs.map(\.bitPattern) == y.logProbs.map(\.bitPattern), "log probs after \(context)")
+                TestSupport.expect(x.surprise.bitPattern == y.surprise.bitPattern, "surprise after \(context)")
+            }
+        }
     }
 
     private static func testModelFileIsValidated() {

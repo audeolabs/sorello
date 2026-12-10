@@ -4115,7 +4115,10 @@ generated from it.
    lowercased, apostrophes removed and repeated letters collapsed.
 5. **Decoder** (`SwipeDecoder`, `swipe/decode.py`): CTC prefix beam search
    over the trie in Float64, with `logaddexp(a, b) = max + log1p(exp(−|a −
-   b|))`. Each frame keeps the `beam` best prefixes (ties: the smaller key).
+   b|))`. Each frame keeps the `beam` best prefixes (ties: the smaller key in
+   byte order, a key before its extensions). The beam's keys are carried as
+   bytes beside it, so the decoder needs no table of the lexicon and works for
+   any numbering of a valid trie.
    Final score = ctc / len(key)^length_power + freq_weight × freq +
    length_bonus × len(key). Words are unique ignoring case, best first, and
    ties order by Unicode scalar values.
@@ -4146,7 +4149,21 @@ off the main thread when the keyboard next appears (`viewWillAppear`); when a
 controller is visible and no dictation is running (active typing), only
 transient context caches (`Autocorrector.forgetContext()`, `TapPrior.clear()`)
 are cleared so swipe, soft key edges and autocorrect never silently turn off
-mid-sentence on a system-wide memory warning.
+mid-sentence on a system-wide memory warning. When an in-keyboard dictation
+starts, the same caches are cleared and the corrector's reused buffers
+released, while the models stay loaded. When the dictation during which a
+warning evicted the models ends with the keyboard still shown, they are
+requested again at once, as on `viewWillAppear`, rather than staying off until
+the keyboard is hidden and shown.
+
+What the typing models hold is mostly mapped files, whose pages stay clean:
+the swipe lexicon keeps no table of its own, the tap model computes only its
+input projections into memory, and a word model's read-out of a context holds
+what the model computes (the LSTM's V + 2 class values, not one per form). The
+corrector's search buffers and the read-out's storage are reused from key to
+key rather than allocated anew, because the allocator keeps the high-water
+mark of freed memory dirty: the process footprint follows the peak of
+allocations, not what is live.
 
 **Checking the bundle's files** (`LFBinaryFile.Validation`). A file read in
 place (the swipe lexicon, the autocorrect lexicon and its word model) is
@@ -4157,7 +4174,7 @@ each file's SHA-256 before the extension was signed, so its files are loaded
 `trustedBundle`, which checks the header (magic, version, sizes, header
 values, the lexicon a model was made for), the data's length and the end
 points of a lexicon's offset tables but reads no entry, except the swipe
-lexicon's edges, which it walks to rank the keys.
+lexicon's edges, which it checks form a tree under the root.
 The mapped pages of a word list or model are then read only when used, and
 stay clean and evictable. Any other directory, and every caller that names no level,
 gets full validation. The encoder's output shape is checked from the model's
@@ -4355,8 +4372,22 @@ rule are the bundle's `tap` section's.
 - **Model.** A one-layer character GRU in the "LFTP" version 1 file format
   (`tap/export_ios.py`). A context shorter than its `context_length` is read
   as BOS then the context; a longer one as its last `context_length` symbols
-  from a zero state. The prior is log_softmax(logits / temperature) over a–z
-  and space.
+  from a zero state (`TapPrior.Reading.windowed`, the reference's). The
+  prior is log_softmax(logits / temperature) over a–z and space. The file is
+  mapped and its weights read in place; only the input projections
+  (W_ih · E + b_ih per input symbol) are computed into memory.
+- **Rolling reading** (`TapPrior.Reading.rolling`, the keyboard's). A window
+  is a new run of `context_length` (n) GRU steps for every character, and the
+  recent surprise reads up to `surprise_window` more: past n characters on a
+  line an off-centre tap cost 128 to 1,152 steps (2.4 ms on an M5 Pro Mac at
+  one off-centre tap every nine characters). The keyboard reads a context of
+  at least n symbols from a zero state at the last multiple of h = n / 2 that
+  leaves at least h symbols: its last h to 2h − 1 symbols, a run each new
+  character continues by one step, which starts again from a zero state h
+  symbols on every h characters. Within the length the model was trained on,
+  as a window is; shorter contexts read exactly as the reference. Measured
+  the same way: 17 steps, 0.13 ms median, 0.57 ms at most. The benchmark's
+  dev split has no line that long, so its accuracy is unchanged there.
 - **Recent surprise.** The mean, over the context's last `surprise_window`
   letters and spaces, of −log2 P(that character | the context before it),
   each computed the same way; 0 when there are none.
@@ -4365,11 +4396,50 @@ rule are the bundle's `tap` section's.
   context or running the prior; off-centre taps evaluate recent surprise
   lazily only when a rival key beats the nearest key by the margin. The prior
   caches log probabilities by normalized prefix in memory (at most
-  `TapPrior.cacheLimit`, 64 entries), bound to the field they came from, so an
-  off-centre tap typically costs one GRU step. Matrix products use Accelerate.
+  `TapPrior.cacheLimit`, 16 entries), bound to the field they came from, so an
+  off-centre tap typically costs one GRU step, past n characters too (the
+  rolling reading). Matrix products use Accelerate.
 - **Parity.** `iOS/Tests/TapFixtures.swift` is generated by
   `python -m tap.export_ios fixtures` from synthetic weights, contexts and
-  taps.
+  taps. The windowed reading and `TapDecoder` without `Predictive` are what
+  they pin.
+
+**Word-aware prior** (`SoftTap`, `WordCorrecting.nextLetterLogProbs`). Where
+autocorrect's word model is loaded and would correct the field, the prior an
+off-centre tap is decided with mixes in the next letters of the lexicon forms
+that continue the word being typed: for each letter, the summed word-model
+probabilities (the completions' read-out of the sentence before the word) of
+the forms starting with the word so far and that letter (a range of form ids);
+for the space, the word so far as a form; normalized. The decision's prior is
+log(w · P_word + (1 − w) · P_character) for each of a–z and space, w =
+`SoftTap.wordWeight` (0.1); the recent surprise is the character model's
+alone. Without a word model, or where no form continues the word (a name, a
+word outside the lexicon), the character prior decides alone. No new model:
+one read-out per sentence context, which the strip already makes, and one
+pass over the forms that continue the word (every form at a word's start),
+read in place from that read-out (cached per word so far). On the benchmark's dev split, weights 0.1 to 0.7
+all raised the letters typed right under autocorrect (92.98% to 93.14 to
+93.50% at high noise), but only 0.1 also kept every word: noisy sentences
+5,237 → 5,242 of 5,328 words right, 587 → 591 of 666 sentences exact, nothing
+else changed.
+
+**A capital inside a word** (`SoftTap.typesCapitalInsideWord`). A letter
+tapped with a one-time shift (not Caps Lock) after a letter of the word
+before the caret ("MyS", "AP" + "I") types its nearest key: no prior is read.
+Both priors know lowercase text only, and a capital typed by hand mid-word is
+deliberate (as autocorrect's acronym and inner-capital holds read it). A
+capital at a word's start, and every letter under Caps Lock, is decided as
+any other.
+
+**Predictive keypress** (`TapDecoder.Predictive`; off). An opt-in rule on top
+of the reference's: the centre box centred where a finger aiming at the key
+lands (`isInAimedBox`), only a letter within `reach` (1.65) pitches or the
+space bar right below a letter replacing the nearest key (`isPlausible`), and
+the best beating the runner-up by `runnerUp` (2) as well. Measured on the
+benchmark's dev split it gained nothing: the aimed box lost 16 dropped-space
+fixes (a letter's tap low on its key meant as the space bar), and without it
+the rest was within a word of the reference either way. The keyboard does not
+turn it on.
 
 **Bundle** (`SoftKeyEdgesManifest`). The models ride in the swipe bundle as
 `tap/gru-*.bin`, listed with their SHA-256 in `bundle.json` like every other
@@ -4468,14 +4538,23 @@ make, swipe, dictation, undo, or hiding and showing (except as below).
   and every recorded point becomes none, as do the points a pending revert
   would restore. Points are never rebased.
 - **The space tap.** A space the space bar typed with a point (above), right
-  after an owned word kept as typed (no correction at that space), keeps
-  that point with the word it finished (`WordTapRecord.Finished.space`,
-  `noteSpace`). It goes wherever the finished word goes (anything that clears,
-  restarts or reopens the record), and with the points when the keys move. A
-  space typed any other way (another layer, VoiceOver, a strip choice, a
-  commit that corrected the word) has none, and neither has a space typed
-  again after a Delete of the word's space took it back
-  (`WordTapRecord.respaced`): that space was meant.
+  after an owned word, keeps that point with the word it finished
+  (`WordTapRecord.Finished.space`, `noteSpace`). When that space's commit
+  corrected the word, the finished word also keeps the word as typed, its
+  points and separator, and the text the correction put in
+  (`Finished.corrected`, `noteCorrectedSpace`; a split's words, "even I", end
+  with the finished word), for a merge of the word as typed ("Accidental
+  spaces"). It goes wherever the finished word goes (anything that clears,
+  restarts or reopens the record: a Delete of the space reopens the word the
+  correction put in, without it), and with the points when the keys move. A
+  space typed any other way (another layer, VoiceOver, a strip choice) has
+  none, and neither has a space typed again after a Delete of the word's space
+  took it back (`WordTapRecord.respaced`): that space was meant. Nor has the
+  space of a commit that corrected across a space (a merge, a moved space or a
+  retroactive repair): it keeps no word as typed, as its record owns only the
+  second word ("one if them" repaired to "one of them" never merges "them" on
+  across "of"), and after a merge no word is finished
+  (`WordTapRecord.forgetFinished`).
 - **Deletion.** Delete within the word removes its last characters. Deleting
   past the word's start, or any other edit, leaves no word owned until the
   keyboard's next own separator, with one exception:
@@ -4574,6 +4653,14 @@ or a lexicon form.
   log(margin): `marginOOV` for a word outside the lexicon, `marginKnown` for a
   lexicon word, `marginApostrophe` when the best is the same word with
   apostrophes ("cant" → "can't"). An infinite margin never replaces.
+- **Re-decided taps** (`WordAutocorrect.params(for:setup:)`). A word with a
+  tap soft key edges re-decided (its point's nearest letter key is not the
+  letter typed, `isRedecided`) is the tap prior's guess, not the finger's: a
+  lexicon word it made needs only `softKeyMargin` (2, the bundle's margin for a
+  word outside the lexicon) instead of `marginKnown`, at the commit and in the
+  strip while it is typed, so the full touch evidence can undo the guess. On
+  the benchmark's dev split: 5 more motor slips fixed, none made wrong; a
+  margin of about 1 broke a word.
 - **Keep.** A result equal to the typed word ignoring case keeps the word,
   except the pronoun I and the names below.
 - **Fixed corrections.** "cant" → "can't", "wont" → "won't", "whats" →
@@ -4647,7 +4734,9 @@ or a lexicon form.
   rule trades silent meaning changes for one-tap choices, not accuracy.
 - **Case.** The result is lowercased, then takes the typed word's case: all
   capitals (two letters or more) → all capitals; a capital first letter →
-  capital first letter; otherwise lowercase.
+  capital first letter; otherwise lowercase. Capitals typed by hand (an
+  acronym, a capital inside the word, a name's capital within a sentence)
+  hold the word as typed instead ("Intent guards" below).
 - **The pronoun I.** A result that is "i", "i'm", "i'll", "i've" or "i'd"
   (`WordAutocorrect.pronounForms`) takes a capital first letter even when
   typed lowercase. Kept as typed (one letter is below `minLength`, so the
@@ -4663,35 +4752,178 @@ or a lexicon form.
 - **Two words** (a missed space split, a run-together word): the first takes
   the typed word's case as above, each later one its own capital if it
   always takes one ("iam" → "I am", "Seehow" → "See how", "SEEHOW" → "SEE
-  HOW").
+  HOW", where the field put the capitals).
+
+**Intent guards** (`CorrectionHold`, `WordAutocorrect.review` and
+`typingStrip`; Sorello's own). Signs in the word as typed, and in the field's
+text before it, that the word was meant. The commit still asks the corrector;
+a held word stays as typed and its correction is offered right after it on
+the strip, as for a vowel rival; while the word is typed no correction is
+pending. Read in memory from the record and the editor's text before the
+caret, never stored, logged or sent. Fixed corrections are made regardless,
+and no hold stops an apostrophe being put back ("DONT" → "DON'T").
+
+- **Acronym:** all capitals, two letters or more ("API", "SQL", "JSON"), unless
+  Caps Lock is on or the field capitalizes every character.
+- **A capital inside the word** ("iPhone", "macOS", "SwiftUI", "GitHub"), with
+  the same exception.
+- **A name's capital:** a capital first letter within a sentence (where
+  `AutoCapitalization` would not capitalize in a `.sentences` field: not at
+  the field's start, a new line, or after ".", "!" or "?"), in a field that does
+  not capitalize every word: Shift was pressed for a name ("i met Kieran").
+  A correction to a day or month name is made ("Firday" → "Friday").
+- **A stretched word:** three or more of one letter at the end, or four or
+  more anywhere, where the word with the stretch cut to one or two letters is
+  a lexicon word (`WordCorrecting.isWord`) or a chat word ("sooo", "yesss",
+  "heyyy", "lmaooo", "loooove"). A correction that only takes one letter out
+  of the stretch is made: a double tap ("threee" → "three"). Three of a letter
+  inside a word ("sunnny") is no stretch.
+- **Primed:** the same word, of four letters or more, ignoring case and outer
+  apostrophes, is already a word of its own in the field's text before it: a
+  name or term used in this message ("Sonder ... the sonder"). Shorter words
+  are not: a short typo is typed the same way again ("teh ... teh").
+- **Profanity** (`WordAutocorrect.profanity`): a commit never puts a profane
+  word in for a word that is not one ("i was ducking" stays), as a
+  correction, a split, a merge or a retroactive repair, and the strip never
+  offers one for it (a suggestion, a spelling match or a vowel rival; a
+  profane vowel rival is no rival, so it does not keep the word either). A
+  merge is judged against the words as typed ("di ck" never merges). A
+  profane word typed is corrected as any other ("fuckin"
+  → "fucking"). A profane word that soft key edges made
+  (`WordAutocorrect.softKeyRestoration`): when a tap of it was re-decided
+  (its point's nearest letter key is not the letter typed) and the nearest
+  keys' letters spell a lexicon word that is not profane ("duck" aimed, the
+  u's edge typed "i"), the commit puts that word in, cased as typed, as a
+  fixed correction (revertible; no hold, merge or repair applies to it), and
+  the strip while typing shows it pending as any fixed correction.
+- **Merges** need both words free of a hold other than "primed", and never
+  merge into profanity.
+
+**False-positive guards** (`AutocorrectGuards`; Sorello's own). Checks on the
+corrector's choice that only ever keep a word the reference would change.
+`AutocorrectGuards.reference` turns every one off and is the reference's
+choice bit for bit: `Autocorrector` defaults to it, and the generated
+fixtures and the brute-force transcription of the contract run against it.
+The keyboard's corrector (`AutocorrectLoader`) uses
+`AutocorrectGuards.standard`. A guard never applies to a form of the typed
+word's own letters (an apostrophe put back).
+
+- **Monotone keep** (`monotoneKeep`). Keeping a lexicon word scores at least
+  what keeping a word outside the lexicon would: its weighted model log
+  probability is floored at `lmWeight` × log P("<unk>") + `logOOV`. The LSTM
+  gives a rare form "<unk>"'s class times its frequency's share, which for
+  bundle b34's lexicon (u = 0.809, log Z_rare = 16.98, beta = 0.0722) is below
+  log P("<unk>") + `logOOV` (−16.12) for every rare form of frequency 31 or
+  less (55,326 of its 141,373 rare forms): a valid rare word was easier to
+  replace than gibberish.
+- **Crisp taps** (`crispReach`, `crispMargin`). When every tap of the word is
+  within `crispReach` letter pitches of its key's centre, a correction that
+  reads one of them as a slip needs `crispMargin` more: a letter typed for a
+  neighbour's of the same position ("sonder" → "wonder", "tine" → "time") or a
+  typed letter left out that repeats neither letter beside it ("xcode" →
+  "code"). Spelling's edits are left alone: two letters swapped, a letter
+  left out or doubled, a vowel far from the one meant. A tap at its key's
+  centre is rarely a slip onto the next key; the suggestion is still
+  offered.
+- **Runner-up gate** (`rivalMargin`, `unknownRivalMargin`,
+  `rivalModelLead`), the one check between corrections. The best correction
+  needs these odds over the best other form a commit may put in (none below
+  the tail tier's target floor, Refinements), each worth `crispMargin` less
+  where it reads a crisp tap as a slip; else the word stays as typed with
+  both offered. Forms of the best's key and of the typed word's own key
+  ("its", "it's") are no rivals. A lexicon word needs `rivalMargin`; a word
+  outside the lexicon, or a tail word (Refinements), the larger of
+  `rivalMargin` and `unknownRivalMargin`: no word typed as meant stands
+  against the corrections, so they must be further apart. Unless the word
+  model alone favours the best over that rival by `rivalModelLead`: the
+  sentence has decided ("Thanks for the halp" is "help", though the touch
+  model favours "halo").
+- **A run of words outside the lexicon** (`oovRunMargin`): a correction of a
+  word outside the lexicon right after another (not a chat word) needs these
+  odds more: foreign phrases, names and terms come in runs.
+- **Values** (`standard`): `monotoneKeep` on, `crispReach` 0.25,
+  `crispMargin` 3, `rivalMargin` 4, `unknownRivalMargin` 6,
+  `rivalModelLead` 300, `oovRunMargin` 3, chosen with the refinements'
+  `standard` on the development halves of two autocorrect benchmarks
+  (generated typing, and real phone taps replayed; bundle b34, iPhone
+  402-point letters layer; the held-out halves never tuned on).
+  `rivalMargin` 4 is the largest that keeps the correction evaluation's 36
+  cases (5 keeps "halp"). `unknownRivalMargin` keeps the 36 up to 9 (at 10
+  "sind" is kept with no correction for a vowel rival to stand beside, so
+  "send" is not offered); 6 corrected the most words less wrong ones, and
+  above it more real motor slips ("seminara") were kept. `rivalModelLead`
+  300 keeps "Thanks for the halp" (at 1,000 it is kept as typed).
+  `crispMargin` 3 is the least that keeps "try xcode" and "the sonder"; the
+  benchmark taps most typos at key centres, which a person rarely does, so
+  it overstates the cost. Monotone keep and `oovRunMargin` change little on
+  the benchmarks (few rare lexicon words typed as meant, no runs of foreign
+  words); both are kept for the contract above.
+- **One numeric path.** A commit's review scores every form from the
+  context's read-out (`WordModel.readOut`), as `predictions` does,
+  computing it when it is not cached, so what is cached never changes a
+  decision: the read-out's Float32 logits and a single word's Float64 dot
+  product differ in the last bits.
 
 **Missed spaces** (`Autocorrector.split`, reported with the review as
 `WordReview.split` and while typing as `WordPredictions.split`; Sorello's own,
-the reference has none). Two words typed with the space left out ("seehow"),
-or with the space bar aimed at and a bottom-row letter typed instead
-("ofbthe"), become the two words:
+the reference has none). Words typed with the space left out ("seehow",
+"ontheway"), or with the space bar aimed at and a bottom-row letter typed
+instead ("ofbthe"), become the words:
 
 - **Which runs:** a word outside the lexicon (a lexicon word is never split:
-  "therapist"), of at least `splitLength` (4) letters, letters only. The
-  commit's other rules hold as for any word (owned, shown, not reverted,
-  never-correct or a chat word, not secure, ...).
+  "therapist"), of at least `splitLength` (4) letters, letters and
+  apostrophes. The commit's other rules hold as for any word (owned, shown,
+  not reverted, never-correct or a chat word, not secure, ...).
 - **Splits:** every position, the space either omitted between the two
   parts, or taken as the letter's tap (a letter strictly inside the run).
   Both parts are lexicon forms typed exactly, of two letters or more or "a"
-  or "i", not archaic, and not the same word twice ("hehe" stays).
+  or "i", not archaic, and not the same word twice ("hehe" stays). A part
+  typed with an apostrophe is that form exactly ("i'mgoing" → "i'm going");
+  one typed without may be any form of its letters ("dontknow" → "don't
+  know").
 - **Score:** the same channel and word model as a correction. The channel is
   keeping's (every typed letter matched at its tap), with log `pOmit` for an
   omitted space, or, for a letter typed for the space, match + that tap's
-  touch log likelihood at the space bar in place of the letter's (a letter
+  log likelihood as the space bar in place of the letter's (a letter
   without a point is never the space bar); plus `lmWeight` × (log P(first |
-  the sentence's words) + log P(second | those and first)).
+  the sentence's words) + log P(second | those and first)). A tap's
+  likelihood as the space bar is the touch model's at the space bar, and for
+  a letter on a key of the bottom row over the space bar (its centre within
+  the space bar's width) mixed with a slip up onto it (`slipSpace`, 0.3 × the
+  touch model's main Gaussian, without its tail, about the point where the
+  key's centre line meets the space bar's top edge). The touch model alone
+  makes a tap in the middle of "b" about e^-9 as likely the space bar as the
+  letter, and "thanksbagain" stayed.
 - **Margins:** a split is one more candidate for a word outside the
   lexicon: the best replaces the word only if it beats keeping it by the
   same margin a single-word correction needs (`marginOOV`; an infinite one
   never splits), and beats the best single-word candidate outright
-  (`splitOverCorrection`, 1): a likelier single-word correction wins. Fixed
-  corrections ("alot" → "a lot") come first; no vowel rival or apostrophe
-  twin is asked for a split.
+  (`splitOverCorrection`, 1): a likelier single-word correction wins. A split
+  with a letter taken for the space bar must also beat the best split keeping
+  every letter by `slipOverLetters` (20) when that one comes within 20 of
+  the margin: the touch model cannot tell a letter tapped in its middle
+  from a slip onto it, so "dead socall" stays "so call" although the model
+  finds "so all" 35 times likelier. Fixed corrections ("alot" → "a lot")
+  come first; no vowel rival or apostrophe twin is asked for a split.
+- **Three words** (`threeWordLength`, 6 letters or more): both spaces left
+  out (log `pOmit` + log `secondOmit`, 0.1: spaces left out come in runs),
+  each word common (lexicon frequency at least `commonFrequency`, 80: about
+  the 30,000 commonest forms of bundle b34's 157,373), by `threeWordRatio`
+  (20) against keeping the run and against the best single-word candidate,
+  and above the best two-word split ("ontheway" → "on the way", "wanttogo"
+  → "want to go"). With log `pOmit` twice "ontheway" after "i am" beat
+  keeping it by 5 to 1 and "letmeknow" by 3 to 1.
+- **A typo in one word** (`typoSplitLength`, 6 letters or more), only when no
+  split typed exactly wins: two common words, the space left out, one typed
+  exactly and the other (`typoPartLength`, 3 letters or more) one edit from
+  what was typed, scored with that word's correction channel, by
+  `typoSplitRatio` (10) against keeping the run and against the best
+  single-word candidate ("seehwo" → "see how", "dontknwo" → "don't know").
+- **Three letters** split only into "a" or "i" and a short function word
+  (`shortSplitWords`: "am", "in", "of", "to", ...), the space left out, by
+  `shortSplitRatio` (25) against keeping the run ("iam" → "I am", "ofa" →
+  "of a"), and never typed with a capital (`WordAutocorrect.allowedSplit`):
+  "Ina" and "Isa" are names.
 - **Commit:** a split is a correction like any other: one edit deleting the
   run's characters the keyboard typed, then the two words and the commit
   key's text; the strip offers the run as typed first; a Delete right after
@@ -4710,35 +4942,60 @@ or with the space bar aimed at and a bottom-row letter typed instead
   with no candidate was analyzed again at the commit).
 
 **Accidental spaces** (`Autocorrector.merge`, `WordAutocorrect.review`'s
-`merges`). Two words typed with a bottom-row letter's tap landing on the
-space bar ("deli ate", "a out") become one ("delicate", "about"):
+`merges`). Two words typed with a space where none was meant become one: a
+bottom-row letter's tap landing on the space bar ("deli ate", "a out" →
+"delicate", "about"), or a space tapped for nothing ("to morrow", "addre ss"
+→ "tomorrow", "address"). A space typed one letter early or late ("th ecar",
+"thec ar") moves:
 
 - **Which words:** at a commit key after an owned word, the word before its
   space and that space's point ("The space tap", Owned words) still owned
   with it, both words letters only, neither reverted, never-correct nor a
   chat word, the pair not reverted, and no fixed correction of the second
-  word.
-- **Merged words:** the lexicon forms (not archaic) of the first word, a
-  letter and the second word, of at least `mergeLength` (4) letters, for
-  each letter whose key the space tap is near: its touch likelihood at least
-  `mergeTouchFloor` (1 in 30) of the space bar's. The touch model's tails
-  flatten out across the space bar (at its bottom a tap is only about e^8
-  likelier the space bar than the letter above), so without the floor a sure
-  enough word model would merge wherever the space was tapped; with it,
-  only a tap within about the space bar's top quarter (10 of 43 points on a
-  402-point iPhone).
+  word. When the space's commit corrected the word before it, the word as
+  typed is the first word ("di ner", "do" shown, → "dinner"), and what the
+  correction put in is what the merge replaces.
+- **Merged words:** the lexicon forms (not archaic; none with an apostrophe
+  when the letters have a form without: "la ds" → "lands", not "land's") of
+  the first word, a letter and the second word, for each letter whose key the
+  space tap is near: its touch likelihood at least `mergeTouchFloor` (1 in
+  30) of the space bar's. The touch model's tails flatten out across the
+  space bar (at its bottom a tap is only about e^8 likelier the space bar than
+  the letter above), so without the floor a sure enough word model would
+  merge wherever the space was tapped; with it, only a tap within about the
+  space bar's top quarter (10 of 43 points on a 402-point iPhone). And the
+  same of the first and second words alone, the space typed for nothing:
+  never a pair of lexicon words in `keptPairs` ("every day", "may be", "in
+  to", "a lot", "set up", "log in", ...) or after "a" or "i"; a second word
+  of one letter only after a word outside the lexicon ("agai n", not "than
+  k": the "k" was more likely an "i"). Merged words have at least
+  `mergeLength` (4) letters, or three when either word is outside the
+  lexicon or a single letter other than "a" and "i" ("a n d" → "and").
+- **Moved spaces:** both words typed of two letters or more, the space one
+  letter earlier or later, both sides lexicon forms of two letters or more
+  or "a" or "i".
 - **Score:** the typed letters score the same either way and cancel. A
   merge scores the space tap's touch log likelihood at the letter plus
-  `lmWeight` × log P(merged | the sentence's words); keeping scores it at
+  `lmWeight` × log P(merged | the sentence's words); a space typed for
+  nothing the space bar's plus log `pInsert`, a moved space the space bar's
+  plus log `pTranspose` and the two words in turn. Keeping scores the tap at
   the space bar plus `lmWeight` × (log P(first | the words) + log P(second |
   those and first)), with log P("<unk>") + `logOOV` for a word outside the
-  lexicon. When a commit would otherwise correct or split the second word,
-  the first word with that correction (a split's two words in turn) is a
-  reading to beat too, scored the same way with the correction's letters as
-  if typed exactly (which only favours it).
-- **Margin:** the best merge (ties: higher frequency, then the first form)
-  replaces the words only if it beats the likelier reading by `mergeRatio`
-  (20). Otherwise the commit goes on as for the second word alone.
+  lexicon. The first word as the correction at its space put it in, and the
+  second as a commit would otherwise correct or split it, are readings to
+  beat too, each with its channel from its taps against keeping it, as a
+  correction is scored (a split's words with their spaces left out).
+- **Margin:** the best (ties: one word before two, higher frequency, then
+  the first form) replaces the words only if it beats the likelier reading
+  by `mergeRatio` (20), or `knownPairRatio` (100) for a space typed for
+  nothing or moved between two lexicon words (or a first word of one letter
+  before a lexicon word, "d inner"), or `commonPairRatio` (10,000) for a
+  space typed for nothing between two common words: lexicon words of
+  `commonPairLength` (4) letters or more and AOSP frequency
+  `commonPairFrequency` (60) or more each ("earth quakes", "break fast"),
+  most likely typed as two however much likelier the word model finds the
+  compound (real taps of "earth quakes" merged at 100 and 1,000). Otherwise
+  the commit goes on as for the second word alone.
 - **Owned and shown.** A merge deletes across the space, so besides the
   second word being shown (above) the proxy's text before the caret must end
   with exactly the separator the first word began after, the first word, the
@@ -4750,8 +5007,9 @@ space bar ("deli ate", "a out") become one ("delicate", "about"):
   commits as usual: **a lagging proxy means a missed merge, never a wrong
   one.** The deletion counts the characters from the record, so it never
   touches text the keyboard did not type.
-- **Commit:** one edit deleting both words and the space and inserting the
-  merged word, cased as the two words typed together, then the commit key's
+- **Commit:** one edit deleting both words (the first as shown) and the
+  space and inserting the merged word (or the two words with the space
+  moved), cased as the two words typed together, then the commit key's
   text. The strip offers the two words as typed, then the merged word. A
   Delete right after (in the same field, while the commit record holds, not
   after Return) puts both words and the space back, the caret after them,
@@ -4760,10 +5018,62 @@ space bar ("deli ate", "a out") become one ("delicate", "about"):
   There is no "Never correct" offer for a pair. After a merge no word is
   finished: a Delete of the space after it does not take the merged word
   back.
-- **Cost:** one touch read-out of the space tap and up to 26 lexicon
-  lookups at a commit key after a space tap with a point (median 0.003 ms
-  on the same messages); three word-model calls only when a merged word
-  exists.
+- **Cost:** one touch read-out of the space tap and up to 31 lexicon
+  lookups at a commit key after a space tap with a point; word-model calls
+  only when a merged word or moved space exists.
+- **Double space.** A second space tapped where a bottom-row letter's tap
+  lands (a letter's touch likelihood there at least `mergeTouchFloor` of the
+  space bar's, `WordCorrecting.spaceTapMayBeLetter`) types a space, not the
+  double space's period, where autocorrect runs: "to buy" with the b on the
+  space bar went out as "to. uy". On the benchmark's dev split 14 of 8,991
+  messages got such a period; the rule took 2 words and 2 sentences back.
+  Not when it lands within half a letter pitch of the first space's tap
+  (`KeyboardEditor.isSameSpaceTap`): a double tap of the space bar's top edge
+  in one place is meant, and types the period. A first space without a point
+  (another key) decides nothing.
+
+**Retroactive repair** (`WordCorrecting.retroactiveRivals`, `retroactive`;
+`WordAutocorrect.review`'s `retroactive`). Before the next word is typed
+nothing tells "Were you" from "We're going"; the next word does. One word
+back, never further:
+
+- **Rivals.** A lexicon word kept as typed at a space (not corrected, split,
+  fixed, held as typed by an intent guard, reverted, never-correct or a chat
+  word) keeps up to three rivals with
+  it after its space (`WordTapRecord.Finished.rivals`, in memory): its
+  apostrophe twin, if any ("were" and "we're", "its" and "it's"), then the
+  likeliest other forms at least `retroactiveFloor` (1 in 1000) against
+  keeping it, each with its posterior log odds as the commit scored it
+  (channel plus `lmWeight` × model). From the keystroke's analysis: no model
+  call.
+- **The next word.** At the commit key after the next word, when that word is
+  a lexicon word kept as typed, the word before still has its rivals and the proxy shows
+  both words exactly as a merge needs (`finishedIsShown`, the same text after
+  the caret), each rival scores its odds + `lmWeight` × (log P(next | the
+  words, rival) − log P(next | the words, word)). The likeliest that beats
+  keeping the word by `retroactiveTwinRatio` (6, what a commit asks of a twin)
+  for the twin, `retroactiveRatio` (15) for another form, replaces it. A merge
+  wins over it. Never for a word before with any hold (`CorrectionHold`,
+  judged on its own text before it: an acronym, inner capital, name, stretch
+  or primed word is typed as meant), nor to a rival that brings in profanity
+  (`introducesProfanity`: such rivals are dropped before scoring). A rival
+  that could not reach its margin even if the next word were certain after
+  it is not read: in ordinary text most cost no model call, and at most three
+  LSTM steps otherwise.
+- **Commit:** one edit deleting both words and the space the keyboard typed
+  and inserting the rival, cased as the word was, a space and the next word as
+  typed, then the commit key's text. The strip offers both readings. A Delete
+  right after (as for any correction) puts both words back as typed, the caret
+  after them, and remembers the first as reverted; so does choosing the typed
+  words on the strip. No "Never correct" offer. The next word stays the
+  keyboard's own, as after a split, with no rivals.
+- **Chosen on the benchmark's dev split**, with right context: every word
+  meant as typed scored at most 1 to 2.6 against its rival ("Were you" 1 to
+  27, "the dog wants its own" 1 to 10, "sign the form please" "forum" 1 to
+  20), the repairs 1.8 to 20 ("Were going" 20, "Well be" 13, "one if them"
+  17, "a gift form my" 17, "I think its fine" 2.4, "Its raining" 1.8). At 6
+  and 15 the right-context cases went 0 → 4 of 6 and one left-context case
+  more, with no word typed as meant changed anywhere in the split.
 
 **Evaluation of spaces** (`Tests/SpaceEvaluation.swift`): 60 invented
 messages run through the whole commit with taps at the key centres. Each
@@ -4794,15 +5104,40 @@ gained 2 and split names like "isa"; letting lexicon words split gained 4.
 Merges were the same at every margin from 1 to 20 (119), 117 at 1000, and
 no pair merged at any of them.
 
+Since then the evaluation also types each word of four letters or more with
+a space at the space bar's centre at each position inside it (939), and
+every pair of words with the space at the space bar's centre (388), which
+must neither merge nor have its space moved (a moved space counts as a merge
+for the pairs too). On bundle b34, with the slip onto the letters over the
+space bar, three-word and typo splits, spaces typed for nothing, moved
+spaces and three-letter merges: spaces left out 361 right, 2 wrong;
+letters for the space 383 right, none wrong; merges 123 right, none wrong;
+spaces typed inside a word 829 merged right, none wrong; no pair merged or
+moved, high or centred; clean words, slips, names and chat spellings
+unchanged. Chosen on these and on development cases typed through the whole
+keyboard: `slipSpace` 0.3 against 0.15 split 9 more letters tapped in their
+middle for the space; without `slipOverLetters` two runs typed as meant lost
+a letter ("socall" → "so all", "oncan" → "on an"); `knownPairRatio` 20
+merged 8 more spaces inside words and no pair, 100 is kept for room.
+
 **Word models** (`WordModel`; reference: `tap/wordlm.py`, `tap/wordlstm.py`).
 All give log P(word | the sentence's previous words) over the lexicon's forms
-plus "<unk>" and "</s>", and cache by sentence context:
+plus "<unk>" and "</s>", and cache by sentence context. The sentence's words
+(`Autocorrector.sentenceWords`) are the word tokens of the normalized context
+after its last "." that ends a sentence. Unlike the reference's, with
+`AutocorrectGuards.standard` (`abbreviationPeriods`) a "." between
+two digits ("3.5", "v2.0") or right after an abbreviation
+(`Autocorrector.abbreviations`: "dr.", "mr.", "mrs.", "ms.", "st.", "vs.",
+"etc.", "e.g.", "i.e.", "jr.", "sr.", "prof.") does not end one, so the word
+after "Dr." is no sentence's first word. `AutocorrectGuards.reference` ends
+one at every ".", as the reference does, bit for bit.
 
 - `unigram` (W0): the lexicon's AOSP frequencies; no file.
 - `ngram` (W1): an interpolated Kneser-Ney word trigram, pruned to a size
   budget; "LFWN" file.
 - `lstm` (W2): a small word LSTM with tied embeddings; "LFWR" file. Matrix
-  products use Accelerate.
+  products use Accelerate. States are cached by context, at most
+  `LSTMWordModel.cacheLimit` (16), least recently used out first.
 
 The binary formats ("LFWL" lexicon, "LFWN", "LFWR", "LFWE" spelling tables)
 are defined in localflow-swipe `tap/export_word_ios.py`, little-endian, and
@@ -4854,6 +5189,92 @@ the fixtures and on a brute-force transcription in the tests.
   are computed once per parameters and cached, and three rows of 26 per typed
   letter once per word, before the candidates are scored. The alignment's
   inner loops only read them, with no allocation.
+
+**Refinements** (`AutocorrectRefinements`; Sorello's own, the reference has
+none). The bundle's corrector models the finger; these add what it misses
+about the writer: what is scored, and what a commit may put in. Whether it
+does is the false-positive guards' (above), whose runner-up gate is the one
+check between corrections. The keyboard's corrector (`AutocorrectLoader`) has
+`AutocorrectRefinements.standard`; a corrector made with `.none` is the
+reference, bit for bit, and is what the fixtures hold. Everything else in
+this section ("Spelling channel" included) is unchanged by them.
+
+- **Built-in spelling channel.** For a bundle without its own spelling tables
+  (bundle b34 has none), a word outside the lexicon of at least
+  `spellingLength` (7) letters is scored with the spelling channel above,
+  with `SpellingTables.builtIn` at weight `spellingWeight` (6). A bundle
+  with tables decides with them alone (`wSpelling` 0 is the motor channel).
+  A lexicon word, a shorter word (one vowel away from a short word is
+  another word, and names and terms of six letters, "mateus", "pytest",
+  read as misspellings of common ones) and a stretched word (three letters
+  alike in a row, "sooo", "yesss", spelt so on purpose) are scored by the
+  motor channel. The built-in tables are a writer's errors by class of
+  English spelling, not by word (`SpellingClasses`, natural logs): a vowel
+  (a, e, i, o, u, y) for another −3.5; a consonant for one that sounds alike
+  (c/k, c/s, s/z, g/j, f/v, b/p, d/t, m/n, k/q, c/q) −4.5; any other
+  substitution −14; a doubled letter written once −2, a single one twice
+  −2.5; a vowel left out −4, written extra −4.5; a letter often silent (b,
+  c, d, g, h, k, l, n, p, s, t, w) left out −5; any other left out −12,
+  written extra −13; two vowels swapped −2.5, any other two −4.5. No word
+  list, and no data of any corpus, ships.
+- **Missed spaces against spelling.** A split ("Missed spaces") is weighed
+  against the best single word scored by the motor channel alone: "thani" is
+  "than i", not a misspelt "than". That single word is read only when there
+  is a split to weigh.
+- **Tail tier**, by AOSP frequency (0–255). A form of frequency below
+  `targetFloor` (1), or of a key of one or two letters below
+  `shortTargetFloor` (100), is never put in by a commit key, only offered
+  (not "amd", "os", "yo", "ta"), nor a runner-up. A lexicon word typed with
+  a frequency below `tailFrequency` (1), or of at most three letters below
+  `shortTailFrequency` (100), is replaced at `tailMargin` (3) instead of
+  `marginKnown` by a form at least `tailLead` (60) more frequent ("amd",
+  "ta" after "lands" → "at", "fro" after "pasta" → "for"), under the
+  runner-up gate of a word outside the lexicon.
+- **Two-slip short words.** A word outside the lexicon of `shortSlipLength`
+  (3) letters, which `maxEditsShort` 1 leaves without the word meant: the
+  lexicon keys (keys with forms, not only the start of longer keys) of the
+  same length with two of its letters slipped onto neighbouring keys
+  (`neighbourReach`), scored by the motor channel with two edits and the
+  word model, replacing it only at `shortSlipMargin` (e⁸, about 3,000)
+  against keeping it ("upu" → "you", "yhw" → "the").
+- **Grapheme rewrites**, part of the built-in spelling model (none for a
+  bundle with its own tables). A word outside the lexicon of at least
+  `graphemeLength` (4) letters: the lexicon keys one rewrite of an English
+  spelling of one sound for another away (`GraphemeRewrites`, both ways: ph
+  and f, ck and k or c, gh and f or nothing, tion and sion, ance and ence,
+  able and ible, ough and uff, ow or o, wh and w, ...; the first
+  `graphemeVariants`, 8, found, generated only until then and none longer
+  than the lexicon's longest key), scored keeping's channel plus log
+  `graphemeCost` (0.05) and the word model: beyond the edit limit an extra
+  candidate, within it the higher of the two scores (an extra candidate too
+  when the taps did not reach it, a letter typed without a point). A split's
+  single-word rival ("Missed spaces") counts them by the taps alone: a
+  rewrite reached only by the rewrite is no rival.
+- **British spellings** (`BritishSpellings`). A word outside the lexicon
+  that one British spelling rule turns into a lexicon key with a common form
+  (AOSP frequency at least 64, `BritishSpellings.commonFrequency`; "our" for
+  "or", "ise" for "ize", "ence" for "ense" on the British stems "defence",
+  "offence", "licence" and "pretence", a final "tre" or "bre" for "ter"
+  or "ber", "ll" for "l" before a suffix "ed", "er" or "ing", "ogue", "mme",
+  "dgement"; "whille" and "expence" are typos, not British) is kept as
+  typed: "colour", "realise", "centre" stay, with the American spelling
+  offered (and not "cooler" put in for "colour"). The rules, not a word
+  list.
+- **One decision.** `correct`, the review and the predictions while typing
+  decide the same way: `correct` is the review's correction.
+- **Chosen on** the development halves of the autocorrect benchmarks (the
+  guards' Values), every value above: against the reference they correct
+  many more misspellings within two edits, and fewer motor slips wrongly.
+  `spellingLength` 7 and `spellingWeight` 6 over 6 and 4: fewer names, terms
+  and real typing slips read as misspellings, as many corrected. Misspellings
+  three or more edits away, which no correction reaches, are changed to a
+  nearby word more often than by the reference, many of them the word meant
+  in another form ("garenteed" → "guaranteed" for "guarantee").
+- **Cost.** The built-in terms as the bundle's (above). The two-slip and
+  grapheme candidates are at most a few dozen lexicon lookups, added into the
+  corrector's scored forms, which like its search buffers are kept from word
+  to word and released by `forgetContext`; a split's motor-only rival is one
+  more channel pass, only when there is a split to weigh.
 
 **Commit record.** A commit that shows the strip or arms a revert (below)
 records its edit in the editor's `ExpectedDocument`, the same record as a
@@ -5014,16 +5435,24 @@ finished, the strip shows up to three words for it
   come from the context's completion read-out when it has one: about 0.3 ms
   a word on an M-series Mac (optimized build, bundle b34).
 - **Cost:** the word model reads out every form once per sentence context
-  (`WordModel.logProbs(context:allFormsOf:)`: the LSTM's one read-out, kept by
-  the corrector for the last context only and dropped with `forgetContext`),
-  not per key. Each key then scans the prefix's id range for the best few and
+  (`WordModel.readOut`: the LSTM's one read-out, kept by the corrector for the
+  last context only and dropped with `forgetContext`), not per key. The
+  read-out holds what the model computes and reads any form from it: the
+  unigram's value per frequency, the LSTM's value per output class (V + 2), the
+  n-gram's value per form; every form reads as
+  `WordModel.logProbs(context:allFormsOf:)` gives it, bit for bit. Its storage,
+  and the corrector's search buffers (the candidate keys' letters, the
+  channel's columns), are kept for the next key and released by
+  `forgetContext`. Each key then scans the prefix's id range for the best few and
   runs the corrector's search, ranking edit candidates from the cached
   read-out when present. The corrector also caches the last typed word's
   analysis in memory (dropped with `forgetContext`) so a following commit-key
   `review` reuses it directly. Measured in the iPhone
   17 Pro simulator (iOS 26.4, Messages, 157,373 forms), a whole key press:
   first letter of a word median 2.5 ms, other keys median 0.5 ms, p95 1.4 ms.
-  Memory: one Double per form for the context (1.3 MB).
+  Memory: the read-out's values (for the LSTM one per output class, not one
+  per form), the search buffers and the scored forms, all kept from key to
+  key and released by `forgetContext`.
 - **Evaluation.** 90 invented messages about shopping, plans, work and
   family, each cut after one to three letters of a word
   (`Tests/CompletionEvaluation.swift`). On
@@ -5101,12 +5530,13 @@ offers up to three likely next words (`WordCorrecting.nextWords`):
   keyboard appears gets its strip without another key.
 - **Closing:** any other key, a swipe, dictation, a caret move or outside
   edit, the trackpad, another field and hiding.
-- **Cost** (bundle b34, optimized build on an M-series Mac, 110 word
-  boundaries of invented messages): at the space, the model's step, its
-  read-out of every form and the scan take median 1.47 ms (p95 1.66 ms); the
-  read-out is cached for the context (`WordCorrecting.forgetContext` drops it
-  on hiding), so the next word's first letter then takes 0.02 ms instead of
-  1.42 ms. The space adds about 0.08 ms to a word boundary, and no memory.
+- **Cost:** at the space, the model's step, its read-out (`WordModel.readOut`:
+  for the LSTM its output classes, not every form) and the scan; the scan
+  reads only the LSTM's model words when no rare form can reach the floor
+  ("<unk>"'s probability times the largest rare form's share below it); the
+  read-out is cached for the context (`WordCorrecting.forgetContext` drops
+  it on hiding), so the next word's first letter reads it instead of
+  computing it again. The space adds no memory.
 
 **Never correct.** A revert offers to keep the word uncorrected for good, and
 nothing is stored unless the user accepts:
@@ -5220,16 +5650,19 @@ at most one load at a time per process, like the soft key edges model
 the extension process across controller lifetimes until their setting turns
 off or `didReceiveMemoryWarning()` evicts them while hidden or during an
 in-keyboard dictation (`TypingModelMemoryPolicy`, reloading on the next
-`viewWillAppear`). The shared corrector's context caches (`forgetContext()`)
-are dropped whenever a keyboard appears, hides, receives a memory warning, or
-deallocates.
+`viewWillAppear`, or when that dictation ends with the keyboard shown). The
+shared corrector's context caches (`forgetContext()`) are dropped whenever a
+keyboard appears, hides, receives a memory warning, starts an in-keyboard
+dictation, moves to another field, or deallocates.
 A correction runs on the main thread at the commit key.
 
-**Privacy.** The context (with the shared corrector's ranking of every form
-for the last one), the word, its points (the space tap's included), the strip's words (the next words
+**Privacy.** The context (with the shared corrector's read-out of the word
+model for the last one, the values the model computes for it: for the LSTM
+one per output class), the word, its points (the space tap's included), the strip's words (the next words
 included), the reverted words and a "Never correct" offer stay in memory only
 (never on disk). The shared corrector's context caches are dropped whenever a
-keyboard appears, hides, receives a memory warning, or deallocates, and the per-controller state is
+keyboard appears, hides, receives a memory warning, starts an in-keyboard dictation, moves to another field, or
+deallocates, and the per-controller state is
 dropped when the keyboard hides (the reverted words when the instance ends;
 the word being typed, without its points, and a digest of the text around it
 until the keyboard appears again, "Hiding" above). None of it is ever logged,

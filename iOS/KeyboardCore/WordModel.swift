@@ -7,12 +7,15 @@ import Foundation
 /// the vocabulary gets the probability of "<unk>". Main thread only: models may cache by context.
 protocol WordModel: AnyObject {
     func logProbs(context: [String], words: [String]) -> [Double]
-    /// `logProbs` of every form of `lexicon`, by form id, in one call: what suggestions while typing rank completions
-    /// by, once per context (ARCHITECTURE.md, "Word autocorrect", Suggestions while typing).
+    /// `logProbs` of every form of `lexicon`, by form id, in one call (the same values `readOut` reads).
     func logProbs(context: [String], allFormsOf lexicon: WordLexicon) -> [Double]
+    /// Every form of `lexicon` in `context`, into `readout` (its storage reused): what suggestions while typing and next
+    /// words rank by, once per context (ARCHITECTURE.md, "Word autocorrect", Suggestions while typing). `readout[form]`
+    /// is `logProbs(context:allFormsOf:)[form]`, bit for bit.
+    func readOut(context: [String], allFormsOf lexicon: WordLexicon, into readout: inout WordReadout)
     /// Whether the word has its own probability (not "<unk>"'s).
     func inVocab(_ word: String) -> Bool
-    /// Drops every cache of contexts; results after it are the same as before.
+    /// Drops every cache of contexts and every buffer kept for the next one; results after it are the same as before.
     func forgetContext()
 }
 
@@ -20,6 +23,96 @@ extension WordModel {
     /// Every form by name.
     func logProbs(context: [String], allFormsOf lexicon: WordLexicon) -> [Double] {
         logProbs(context: context, words: (0 ..< lexicon.formCount).map(lexicon.form(at:)))
+    }
+
+    /// One value per form, from `logProbs(context:allFormsOf:)`.
+    func readOut(context: [String], allFormsOf lexicon: WordLexicon, into readout: inout WordReadout) {
+        readout = WordReadout(forms: logProbs(context: context, allFormsOf: lexicon))
+    }
+}
+
+/// One context's log probabilities of every form of a lexicon (`WordModel.readOut`), read by form id. A model keeps what
+/// it computes, not a value per form unless it computes one: the unigram one per AOSP frequency (256), the LSTM one per
+/// output class (V + 2, its model words and "<unk>"), the n-gram one per form. The storage is reused from context to
+/// context, so a new context's read-out allocates nothing once it has grown. Main thread only, as its model.
+struct WordReadout {
+    fileprivate enum Layout { case forms, frequencies, classes }
+
+    fileprivate var layout = Layout.forms
+    /// The count of forms read out (the lexicon's); 0 for none.
+    fileprivate(set) var formCount = 0
+    /// By layout: each form's log probability; log P by AOSP frequency (0...255); or each LSTM output class's
+    /// (logit + out_bias) − log Z.
+    fileprivate var values: [Double] = []
+    /// The lexicon whose frequencies `frequencies` reads by.
+    fileprivate var lexicon: WordLexicon?
+    /// The model whose form-to-class table `classes` reads by.
+    fileprivate var model: LSTMWordModel?
+
+    /// None.
+    init() {}
+
+    /// How many values it holds, whatever the lexicon's size: the forms' count, 256 (shared with the unigram model), or
+    /// the LSTM's V + 2 classes.
+    var storedCount: Int { values.count }
+
+    /// One value per form.
+    init(forms values: [Double]) {
+        self.values = values
+        formCount = values.count
+    }
+
+    /// Form `form`'s log probability (0 ..< `formCount`).
+    subscript(form: Int) -> Double {
+        switch layout {
+        case .forms: return values[form]
+        case .frequencies: return values[lexicon!.frequency(ofFormAt: form)]
+        case .classes: return model!.logProb(ofForm: form, classes: values)
+        }
+    }
+
+    /// Calls `body` with every form whose log probability is at least `floor`, and that value, in no set order. An LSTM
+    /// visits only its model words when no rare form can reach `floor`.
+    func forEach(atLeast floor: Double, _ body: (_ form: Int, _ logProb: Double) -> Void) {
+        if layout == .classes, let model, model.forEachModelWord(atLeast: floor, classes: values, body) { return }
+        forEach(in: 0 ..< formCount) { form, value in
+            if value >= floor { body(form, value) }
+        }
+    }
+
+    /// Calls `body` with each form of `forms` (within 0 ..< `formCount`) and its log probability, in id order: what
+    /// `self[form]` reads, with each table opened once for the range.
+    func forEach(in forms: Range<Int>, _ body: (_ form: Int, _ logProb: Double) -> Void) {
+        switch layout {
+        case .forms:
+            values.withUnsafeBufferPointer { values in
+                for form in forms { body(form, values[form]) }
+            }
+        case .frequencies:
+            values.withUnsafeBufferPointer { values in
+                lexicon!.withFrequencies { frequencies in
+                    for form in forms { body(form, values[Int(frequencies[form])]) }
+                }
+            }
+        case .classes:
+            model!.forEachForm(in: forms, classes: values, body)
+        }
+    }
+
+    /// Drops the values and their storage.
+    mutating func removeAll() {
+        self = WordReadout()
+    }
+
+    /// Makes `values` `count` long for `layout`, reusing its storage, and fills it.
+    fileprivate mutating func fill(_ layout: Layout, count: Int, formCount: Int,
+                                   _ body: (UnsafeMutableBufferPointer<Double>) -> Void) {
+        if values.count != count { values = [Double](repeating: 0, count: count) }
+        self.layout = layout
+        self.formCount = formCount
+        lexicon = nil
+        model = nil
+        values.withUnsafeMutableBufferPointer { body($0) }
     }
 }
 
@@ -57,6 +150,19 @@ final class UnigramWordModel: WordModel {
             return logProbs(context: context, words: (0 ..< lexicon.formCount).map(lexicon.form(at:)))
         }
         return (0 ..< lexicon.formCount).map { byFrequency[lexicon.frequency(ofFormAt: $0)] }
+    }
+
+    /// The 256 values by frequency, shared with the model: no copy.
+    func readOut(context: [String], allFormsOf lexicon: WordLexicon, into readout: inout WordReadout) {
+        guard lexicon === self.lexicon else {
+            readout = WordReadout(forms: logProbs(context: context, allFormsOf: lexicon))
+            return
+        }
+        readout = WordReadout()
+        readout.layout = .frequencies
+        readout.values = byFrequency
+        readout.lexicon = lexicon
+        readout.formCount = lexicon.formCount
     }
 
     func inVocab(_ word: String) -> Bool {
@@ -238,8 +344,16 @@ final class NGramWordModel: WordModel {
     /// Scores every form of `lexicon` directly by form id (`form + 4`), scaling by each matched context's gamma
     /// and scattering only its stored n-grams (zero String allocations and zero per-form binary searches).
     func logProbs(context: [String], allFormsOf lexicon: WordLexicon) -> [Double] {
+        var readout = WordReadout()
+        readOut(context: context, allFormsOf: lexicon, into: &readout)
+        return (0 ..< readout.formCount).map { readout[$0] }
+    }
+
+    /// One value per form, written in place.
+    func readOut(context: [String], allFormsOf lexicon: WordLexicon, into readout: inout WordReadout) {
         guard lexicon === self.lexicon else {
-            return logProbs(context: context, words: (0 ..< lexicon.formCount).map(lexicon.form(at:)))
+            readout = WordReadout(forms: logProbs(context: context, words: (0 ..< lexicon.formCount).map(lexicon.form(at:))))
+            return
         }
         let formCount = lexicon.formCount
         let n = order - 1
@@ -247,33 +361,33 @@ final class NGramWordModel: WordModel {
         let history = [UInt64](repeating: 1, count: n - tail.count) + tail
         let b = UInt64(bits)
         let wordMask: UInt64 = (UInt64(1) << b) - 1
-        return data.withUnsafeBytes { raw in
-            var probs = [Double](repeating: 0, count: formCount)
-            for form in 0 ..< formCount {
-                probs[form] = Double(LFBinaryFile.f32(raw, p1 + 4 * (form + 4)))
-            }
-            for (index, table) in orders.enumerated() {
-                let k = index + 2
-                var h: UInt64 = 0
-                for a in history.suffix(k - 1) { h = (h << b) | a }
-                let i = Self.lowerBound(raw, table.contextCodes, table.contexts, h)
-                guard i < table.contexts, LFBinaryFile.u64(raw, table.contextCodes + 8 * i) == h else { continue }
-                let lo = Self.lowerBound(raw, table.gramCodes, table.grams, h << b)
-                let hi = Self.lowerBound(raw, table.gramCodes, table.grams, (h + 1) << b)
-                let total = Double(LFBinaryFile.f32(raw, table.contextTotal + 4 * i))
-                let gamma = Double(LFBinaryFile.f32(raw, table.contextGamma + 4 * i))
-                for form in 0 ..< formCount { probs[form] *= gamma }
-                for j in lo ..< hi {
-                    let w = LFBinaryFile.u64(raw, table.gramCodes + 8 * j) & wordMask
-                    guard w >= 4 else { continue }
-                    let form = Int(w) - 4
-                    guard form < formCount else { continue }
-                    let c = Double(LFBinaryFile.f32(raw, table.gramCounts + 4 * j))
-                    probs[form] += max(c - table.discount, 0) / total
+        readout.fill(.forms, count: formCount, formCount: formCount) { probs in
+            data.withUnsafeBytes { raw in
+                for form in 0 ..< formCount {
+                    probs[form] = Double(LFBinaryFile.f32(raw, p1 + 4 * (form + 4)))
                 }
+                for (index, table) in orders.enumerated() {
+                    let k = index + 2
+                    var h: UInt64 = 0
+                    for a in history.suffix(k - 1) { h = (h << b) | a }
+                    let i = Self.lowerBound(raw, table.contextCodes, table.contexts, h)
+                    guard i < table.contexts, LFBinaryFile.u64(raw, table.contextCodes + 8 * i) == h else { continue }
+                    let lo = Self.lowerBound(raw, table.gramCodes, table.grams, h << b)
+                    let hi = Self.lowerBound(raw, table.gramCodes, table.grams, (h + 1) << b)
+                    let total = Double(LFBinaryFile.f32(raw, table.contextTotal + 4 * i))
+                    let gamma = Double(LFBinaryFile.f32(raw, table.contextGamma + 4 * i))
+                    for form in 0 ..< formCount { probs[form] *= gamma }
+                    for j in lo ..< hi {
+                        let w = LFBinaryFile.u64(raw, table.gramCodes + 8 * j) & wordMask
+                        guard w >= 4 else { continue }
+                        let form = Int(w) - 4
+                        guard form < formCount else { continue }
+                        let c = Double(LFBinaryFile.f32(raw, table.gramCounts + 4 * j))
+                        probs[form] += max(c - table.discount, 0) / total
+                    }
+                }
+                for form in 0 ..< formCount { probs[form] = log(probs[form]) }
             }
-            for form in 0 ..< formCount { probs[form] = log(probs[form]) }
-            return probs
         }
     }
 
@@ -307,12 +421,15 @@ final class NGramWordModel: WordModel {
 ///   normalizer and the scores are Float64.
 /// - States are cached by context (input ids), at most `cacheLimit`, least recently used out first, so
 ///   extending a cached context costs one step; results are the same as from a cold cache.
+/// - A read-out (`readOut`) keeps each output class's (logit + out_bias) − log Z (V + 2 values), not one per form: a
+///   form is its class's value, plus its frequency's share for a rare form. The logits and the normalizer's Float64
+///   terms go through two buffers the model keeps for the next context, until `forgetContext()`.
 /// - The initializer checks the file against its lexicon (the hash and form count) and, with `.full` validation
 ///   (the default), that form_words inverts words and every weight is finite; with `.trustedBundle` the header and
 ///   length only, so no weight page is read before it is used (`LFBinaryFile.Validation`).
 final class LSTMWordModel: WordModel {
     static let version: UInt32 = 1
-    static let cacheLimit = 64
+    static let cacheLimit = 16
     /// Accepted sizes; the bundled models are far smaller.
     static let sizeRange = 1 ... 4_096
     private static let rare: UInt32 = 0xFFFF_FFFF
@@ -330,7 +447,7 @@ final class LSTMWordModel: WordModel {
     private let rareByFrequency: [Double]
 
     private struct Offsets {
-        var formWords = 0, embedding = 0, wIH = 0, wHH = 0, bias = 0, proj = 0, outBias = 0
+        var words = 0, formWords = 0, embedding = 0, wIH = 0, wHH = 0, bias = 0, proj = 0, outBias = 0
     }
 
     private struct Readout {
@@ -349,6 +466,22 @@ final class LSTMWordModel: WordModel {
 
     private var cache: [[Int32]: State] = [:]
     private var clock = 0
+    /// The highest of `rareByFrequency` at a rare form's frequency (−∞ without rare forms): no rare form's log
+    /// probability passes "<unk>"'s value plus this. Found on first use, from every form's class and frequency.
+    private lazy var rareMax: Double = {
+        var top = -Double.infinity
+        data.withUnsafeBytes { raw in
+            lexicon.withFrequencies { frequencies in
+                for form in 0 ..< lexicon.formCount where LFBinaryFile.u32(raw, offsets.formWords + 4 * form) == Self.rare {
+                    top = max(top, rareByFrequency[Int(frequencies[form])])
+                }
+            }
+        }
+        return top
+    }()
+    /// The last read-out's logits (V + 2), and the normalizer's Float64 terms: kept for the next context.
+    private var logits: [Float] = []
+    private var terms: [Double] = []
 
     init(data input: Data, lexicon: WordLexicon, validation: LFBinaryFile.Validation = .full) throws {
         try LFBinaryFile.checkHeader(input, magic: "LFWR", version: Self.version, header: 80, as: WordFileError.self)
@@ -362,8 +495,9 @@ final class LSTMWordModel: WordModel {
         guard Self.sizeRange.contains(e), Self.sizeRange.contains(h), v <= n else { throw WordFileError.unsupportedShape }
         guard u > 0, u <= 1, (v < n) == (u < 1), beta.isFinite, logZRare.isFinite else { throw WordFileError.invalidValues }
         var sections = WordFileSections(header: 80)
-        let words = try sections.next(count: v, size: 4)
         var offsets = Offsets()
+        offsets.words = try sections.next(count: v, size: 4)
+        let words = offsets.words
         offsets.formWords = try sections.next(count: n, size: 4)
         offsets.embedding = try sections.next(count: (v + 3) * e, size: 4)
         offsets.wIH = try sections.next(count: 4 * h * e, size: 4)
@@ -407,10 +541,12 @@ final class LSTMWordModel: WordModel {
     /// How many contexts are cached (at most `cacheLimit`).
     var cachedCount: Int { cache.count }
 
-    /// Drops the cached states, and with them every context they came from.
+    /// Drops the cached states, and with them every context they came from, and the read-out's buffers.
     func forgetContext() {
         cache = [:]
         clock = 0
+        logits = []
+        terms = []
     }
 
     func inVocab(_ word: String) -> Bool {
@@ -419,7 +555,7 @@ final class LSTMWordModel: WordModel {
 
     func logProbs(context: [String], words: [String]) -> [Double] {
         let key = context.map(input)
-        let (readout, _) = ensureReadout(for: key, wantLogits: false)
+        let readout = readout(for: key, logits: false)
         return data.withUnsafeBytes { raw in
             let embedding = raw.baseAddress!.advanced(by: offsets.embedding).assumingMemoryBound(to: Float.self)
             let outBias = raw.baseAddress!.advanced(by: offsets.outBias).assumingMemoryBound(to: Float.self)
@@ -433,23 +569,78 @@ final class LSTMWordModel: WordModel {
         }
     }
 
-    /// Every form of the model's own lexicon from one read-out of the context's state: a model word's logit, or a
-    /// rare form's "<unk>" class with its frequency's share, as `logProbs` scores each. Reuses the logits computed
-    /// for `logZ` instead of running the full-vocabulary matmul twice.
+    /// Every form of the model's own lexicon, from `readOut`.
     func logProbs(context: [String], allFormsOf lexicon: WordLexicon) -> [Double] {
-        guard lexicon === self.lexicon else { return logProbs(context: context, words: (0 ..< lexicon.formCount).map(lexicon.form(at:))) }
-        let key = context.map(input)
-        let (readout, logits) = ensureReadout(for: key, wantLogits: true)
-        guard let logits else { return [] }
-        return data.withUnsafeBytes { raw in
-            let outBias = raw.baseAddress!.advanced(by: offsets.outBias).assumingMemoryBound(to: Float.self)
-            return (0 ..< lexicon.formCount).map { form in
-                let k = LFBinaryFile.u32(raw, offsets.formWords + 4 * form)
-                let output = k == Self.rare ? 1 : Int(k) + 2
-                let extra = k == Self.rare ? rareByFrequency[lexicon.frequency(ofFormAt: form)] : 0
-                return Double(logits[output]) + Double(outBias[output]) - readout.logZ + extra
+        var readout = WordReadout()
+        readOut(context: context, allFormsOf: lexicon, into: &readout)
+        return (0 ..< readout.formCount).map { readout[$0] }
+    }
+
+    /// Every form of the model's own lexicon from one read-out of the context's state: each output class's
+    /// (logit + out_bias) − log Z, from the logits computed for log Z (the `[V + 2 × E]` product runs once). A model
+    /// word is its class's value; a rare form "<unk>"'s plus its frequency's share, as `logProbs(context:words:)` scores
+    /// each.
+    func readOut(context: [String], allFormsOf lexicon: WordLexicon, into readout: inout WordReadout) {
+        guard lexicon === self.lexicon else {
+            readout = WordReadout(forms: logProbs(context: context, words: (0 ..< lexicon.formCount).map(lexicon.form(at:))))
+            return
+        }
+        let logZ = self.readout(for: context.map(input), logits: true).logZ
+        let classes = vocabulary + 2
+        readout.fill(.classes, count: classes, formCount: lexicon.formCount) { values in
+            data.withUnsafeBytes { raw in
+                let outBias = raw.baseAddress!.advanced(by: offsets.outBias).assumingMemoryBound(to: Float.self)
+                logits.withUnsafeBufferPointer { logits in
+                    for c in 0 ..< classes { values[c] = Double(logits[c]) + Double(outBias[c]) - logZ }
+                }
             }
         }
+        readout.model = self
+    }
+
+    /// `WordReadout.forEach(in:)` from a read-out's class values.
+    fileprivate func forEachForm(in forms: Range<Int>, classes: [Double], _ body: (_ form: Int, _ logProb: Double) -> Void) {
+        data.withUnsafeBytes { raw in
+            classes.withUnsafeBufferPointer { classes in
+                rareByFrequency.withUnsafeBufferPointer { rareByFrequency in
+                    lexicon.withFrequencies { frequencies in
+                        for form in forms {
+                            let k = LFBinaryFile.u32(raw, offsets.formWords + 4 * form)
+                            body(form, k == Self.rare ? classes[1] + rareByFrequency[Int(frequencies[form])] : classes[Int(k) + 2] + 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Form `form`'s log probability from a read-out's class values.
+    fileprivate func logProb(ofForm form: Int, classes: [Double]) -> Double {
+        let k = data.withUnsafeBytes { LFBinaryFile.u32($0, offsets.formWords + 4 * form) }
+        if k == Self.rare { return classes[1] + rareByFrequency[lexicon.frequency(ofFormAt: form)] }
+        return classes[Int(k) + 2] + 0
+    }
+
+    /// `WordReadout.forEach(atLeast:)` over the model words alone, when "<unk>"'s value plus the highest rare share is
+    /// below `floor`, so that no rare form reaches it: true when it did so, false to leave it to a scan of every form.
+    fileprivate func forEachModelWord(atLeast floor: Double, classes: [Double],
+                                      _ body: (_ form: Int, _ logProb: Double) -> Void) -> Bool {
+        guard classes[1] + rareMax < floor else { return false }
+        let formCount = lexicon.formCount
+        data.withUnsafeBytes { raw in
+            for k in 0 ..< vocabulary {
+                let value = classes[k + 2] + 0
+                guard value >= floor else { continue }
+                let form = Int(LFBinaryFile.u32(raw, offsets.words + 4 * k))
+                if form < formCount { body(form, value) }
+            }
+        }
+        return true
+    }
+
+    /// Whether form `form` of the model's lexicon is a model word, with its own output class; a rare form shares "<unk>"'s.
+    func isModelWord(formAt form: Int) -> Bool {
+        data.withUnsafeBytes { LFBinaryFile.u32($0, offsets.formWords + 4 * form) } != Self.rare
     }
 
     /// A context word's input id: 3 + k for model word k, else "<unk>" (2).
@@ -495,13 +686,12 @@ final class LSTMWordModel: WordModel {
         return state
     }
 
-    /// Ensures the final context state has its projection and `logZ` computed, optionally returning the
-    /// full-vocabulary `logits` computed along the way so `logProbs(context:allFormsOf:)` never runs the
-    /// `[V + 2 × E]` matmul twice.
-    private func ensureReadout(for key: [Int32], wantLogits: Bool) -> (readout: Readout, logits: [Float]?) {
+    /// The context's read-out (its projection and log Z), computed on first use and cached with its state. With
+    /// `logits`, `self.logits` then holds the context's class logits (embedding · out, before out_bias).
+    private func readout(for key: [Int32], logits wantLogits: Bool) -> Readout {
         var current = state(for: key)
         if let existing = current.readout, !wantLogits {
-            return (existing, nil)
+            return existing
         }
         let e = embed, h = hidden, classes = vocabulary + 2
         var out: [Float]
@@ -514,7 +704,7 @@ final class LSTMWordModel: WordModel {
                 cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(e), Int32(h), 1, proj, Int32(h), current.h, 1, 0, &out, 1)
             }
         }
-        var logits = [Float](repeating: 0, count: classes)
+        if logits.count != classes { logits = [Float](repeating: 0, count: classes) }
         var logZ = current.readout?.logZ ?? 0
         data.withUnsafeBytes { raw in
             let base = raw.baseAddress!
@@ -522,20 +712,24 @@ final class LSTMWordModel: WordModel {
             cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(classes), Int32(e), 1, embedding + e, Int32(e), out, 1, 0, &logits, 1)
             if current.readout == nil {
                 let outBias = base.advanced(by: offsets.outBias).assumingMemoryBound(to: Float.self)
-                // logsumexp(logits + out_bias) in Float64, vectorized.
+                // logsumexp(logits + out_bias) in Float64, vectorized. Each sum is one rounding, as vDSP_vaddD's.
+                if terms.count != classes { terms = [Double](repeating: 0, count: classes) }
                 let count = vDSP_Length(classes)
-                var scaled = [Double](repeating: 0, count: classes), readOut = scaled
-                vDSP_vspdp(logits, 1, &scaled, 1, count)
-                vDSP_vspdp(outBias, 1, &readOut, 1, count)
-                vDSP_vaddD(scaled, 1, readOut, 1, &scaled, 1, count)
-                var top = 0.0
-                vDSP_maxvD(scaled, 1, &top, count)
-                var shift = -top
-                vDSP_vsaddD(scaled, 1, &shift, &scaled, 1, count)
-                var n = Int32(classes)
-                vvexp(&scaled, scaled, &n)
-                var sum = 0.0
-                vDSP_sveD(scaled, 1, &sum, count)
+                // In place, through one pointer: no copy of the buffer.
+                var top = 0.0, sum = 0.0
+                logits.withUnsafeBufferPointer { logits in
+                    terms.withUnsafeMutableBufferPointer { terms in
+                        let t = terms.baseAddress!
+                        vDSP_vspdp(logits.baseAddress!, 1, t, 1, count)
+                        for c in 0 ..< classes { t[c] = t[c] + Double(outBias[c]) }
+                        vDSP_maxvD(t, 1, &top, count)
+                        var shift = -top
+                        vDSP_vsaddD(t, 1, &shift, t, 1, count)
+                        var n = Int32(classes)
+                        vvexp(t, t, &n)
+                        vDSP_sveD(t, 1, &sum, count)
+                    }
+                }
                 logZ = top + log(sum)
             }
         }
@@ -544,7 +738,7 @@ final class LSTMWordModel: WordModel {
             current.readout = readout
             store(key, current)
         }
-        return (readout, wantLogits ? logits : nil)
+        return readout
     }
 
     private func store(_ key: [Int32], _ state: State) {

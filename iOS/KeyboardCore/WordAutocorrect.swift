@@ -203,6 +203,15 @@ enum WordAutocorrect {
         var typed: String
         var replacement: String
         var record: WordTapRecord
+        /// A revert (or the typed words chosen on the strip) offers to never correct `word`; not after a retroactive
+        /// repair, which changed the word before.
+        var offersNeverCorrect = true
+        /// An accidental space's merge (`merge`): no word is finished after it.
+        var isMerge = false
+
+        /// It replaces two words and the space between them (a merge or a retroactive repair), while `record` owns only the
+        /// second: the space after it keeps no word as typed for a merge (`WordTapRecord.noteCorrectedSpace`).
+        var spansSpace: Bool { typed.contains(" ") }
     }
 
     /// What a commit key does with the owned word: its correction, if any, and the strip's words to choose from
@@ -215,19 +224,68 @@ enum WordAutocorrect {
         var correction: Correction?
         var typed: String
         var choices: [String]
+        /// The word kept as typed: its rivals for a retroactive repair at the next word (`WordCorrecting.retroactiveRivals`), for the
+        /// record to keep with it after its space (`WordTapRecord.noteRivals`). None for a word corrected, split or fixed.
+        var rivals: [RetroactiveCandidate] = []
 
         /// The index of the word the commit leaves in the field.
         var inserted: Int { correction == nil ? 0 : 1 }
     }
 
+    /// The odds a known word re-decided by soft key edges needs against keeping it (`params(for:setup:)`): the bundle's
+    /// margin for a word outside the lexicon. Chosen on the benchmark's dev split.
+    static let softKeyMargin = 2.0
+
+    /// The parameters a word is reviewed with: the setup's, but where soft key edges re-decided one of the word's taps (its
+    /// point's nearest letter key is not the letter typed), a lexicon word needs only `softKeyMargin`, as the word typed
+    /// is the prior's guess, not the finger's (ARCHITECTURE.md, "Word autocorrect", Re-decided taps).
+    static func params(for entries: ArraySlice<WordTapRecord.Entry>, setup: AutocorrectSetup) -> AutocorrectParams {
+        var params = setup.params
+        guard params.marginKnown > softKeyMargin, entries.contains(where: { isRedecided($0, keys: setup.keys) }) else { return params }
+        params.marginKnown = softKeyMargin
+        return params
+    }
+
+    /// Whether a tap typed a letter other than its point's nearest letter key (soft key edges re-decided it).
+    static func isRedecided(_ entry: WordTapRecord.Entry, keys: [PlacedKey]) -> Bool {
+        nearestLetter(entry, keys: keys).map { $0 != String(entry.character).lowercased() } ?? false
+    }
+
+    /// The lowercase letter of the nearest letter key to a letter tap's point; nil without a point or a letter key there.
+    private static func nearestLetter(_ entry: WordTapRecord.Entry, keys: [PlacedKey]) -> String? {
+        guard let point = entry.point, entry.character.isLetter,
+              let near = KeyboardLayout.nearestKey(toX: point.x, y: point.y, in: keys),
+              case .character(let letter) = keys[near].action, keys[near].action.letterIndex != nil else { return nil }
+        return letter.lowercased()
+    }
+
+    /// A profane word that soft key edges made of a word that is not (ARCHITECTURE.md, "Word autocorrect", Profanity): the
+    /// letters of the nearest keys to `entries`' points, lowercase, when `typed` (lowercase) is profane, they differ from it
+    /// (a re-decided tap), and they are a lexicon word that is not profane ("duck" whose u's edge typed "i"). Nil otherwise.
+    static func softKeyRestoration(_ entries: ArraySlice<WordTapRecord.Entry>, typed: String,
+                                   setup: AutocorrectSetup) -> String? {
+        guard profanity.contains(typed) || profanity.contains(Autocorrector.key(of: typed)) else { return nil }
+        let raw = entries.map { nearestLetter($0, keys: setup.keys) ?? String($0.character).lowercased() }.joined()
+        guard raw != typed, !profanity.contains(raw), !profanity.contains(Autocorrector.key(of: raw)),
+              setup.corrector.isWord(raw) else { return nil }
+        return raw
+    }
+
     /// The review of the owned word in `record` at a commit key, or nil to commit it as typed without asking the
     /// corrector. The record is the word: nothing is read from the field but the context before it (`before`, the
-    /// text before the caret as the editor knows it, for the word model only). Nil without a setup, in a secure
-    /// field or one that turns autocorrection off, for an unowned record or one without a letter, or for a word
-    /// holding other characters, reverted in this keyboard session, one the user asked never to correct
-    /// (`neverCorrect`) or a chat word (`chatWords`).
+    /// text before the caret as the editor knows it, for the word model and the intent guards only). Nil without a
+    /// setup, in a secure field or one that turns autocorrection off, for an unowned record or one without a letter, or
+    /// for a word holding other characters, reverted in this keyboard session, one the user asked never to correct
+    /// (`neverCorrect`) or a chat word (`chatWords`). A word with a hold (`CorrectionHold`: `allCapitals` for Caps Lock,
+    /// `autocapitalization` the field's) stays as typed with the correction offered (a day or month name's capital
+    /// excepted for a name), and nothing brings in profanity for another word (`introducesProfanity`); fixed
+    /// corrections are made regardless, and so is a profane word soft key edges made of one that is not
+    /// (`softKeyRestoration`). With `retroactive` (the proxy shows the word before this one, its space and this word, as
+    /// for a merge), a retroactive repair of the word before (`repair`) when this word is kept as typed; a merge wins over
+    /// it.
     static func review(before: String, record: WordTapRecord, reverted: Set<String>, neverCorrect: Set<String> = [],
-                       merges: Bool = false, setup: AutocorrectSetup?) -> Review? {
+                       merges: Bool = false, retroactive: Bool = false, allCapitals: Bool = false,
+                       autocapitalization: AutocapitalizationMode = .sentences, setup: AutocorrectSetup?) -> Review? {
         guard let setup, !setup.secureTextEntry, !setup.autocorrectionDisabled, record.owned,
               let found = word(before: record.text) else { return nil }
         // An emoji search's letters stay as typed (ARCHITECTURE.md, "Emoji search").
@@ -240,20 +298,34 @@ enum WordAutocorrect {
         let points: [(x: Double, y: Double)?] = entries[found.word].map { $0.point.map { (x: $0.x, y: $0.y) } }
         // The text before the word, when the editor's text ends with it (it always should); none otherwise.
         let leading = entries.count - found.word.lowerBound
-        let context = before.hasSuffix(found.run) ? TapPrior.normalizeContext(String(before.dropLast(leading))) : ""
+        let prior = before.hasSuffix(found.run) ? String(before.dropLast(leading)) : ""
+        let context = TapPrior.normalizeContext(prior)
+        let params = Self.params(for: entries[found.word], setup: setup)
         let reviewed = setup.corrector.review(context: context, word: lowered, points: points, keys: setup.keys,
-                                              params: setup.params, limit: SwipeStrip.limit)
+                                              params: params, limit: SwipeStrip.limit)
         // A missed space beats the single-word correction it was scored against.
-        let modelled = reviewed.split ?? reviewed.correction
+        let split = allowedSplit(reviewed.split, typed: word)
+        let modelled = split ?? reviewed.correction
         let fixed = fixedCorrection(lowered, context: context)
-        // A vowel rival about as likely as the corrector's choice: the word stays as typed, and both are offered.
-        let rival = fixed == nil && reviewed.split == nil && !modelled.isEmpty && modelled != lowered
-            ? setup.corrector.vowelRival(context: context, word: lowered, correction: modelled, keys: setup.keys) : nil
+            ?? softKeyRestoration(entries[found.word], typed: lowered, setup: setup)
+        let changes = fixed == nil && !modelled.isEmpty && modelled != lowered
+        // Profanity for another word: neither put in nor offered.
+        let profane = changes && introducesProfanity(modelled, typed: lowered)
+        // A word typed as meant (an acronym, a name, a stretched or repeated word): kept, the correction offered.
+        let held = changes && !profane && holds(CorrectionHold.of(word, before: prior, allCapitals: allCapitals,
+                                                                  autocapitalization: autocapitalization,
+                                                                  isWord: setup.corrector.isWord),
+                                                typed: lowered, modelled)
+        // A vowel rival about as likely as the corrector's choice: the word stays as typed, and both are offered. A profane
+        // rival for another word is none: neither offered nor keeping the word.
+        let rival = changes && !profane && !held && split == nil
+            ? setup.corrector.vowelRival(context: context, word: lowered, correction: modelled, keys: setup.keys)
+                .flatMap { introducesProfanity($0, typed: lowered) ? nil : $0 } : nil
         // An apostrophe twin too little likelier than the word: the word stays as typed, and the twin is offered.
-        let twin = fixed == nil && rival == nil && reviewed.split == nil && !modelled.isEmpty && modelled != lowered
+        let twin = changes && !profane && !held && rival == nil && split == nil
             && setup.corrector.keepsWordOverTwin(context: context, word: lowered, correction: modelled)
-        let corrected = fixed ?? (rival == nil && !twin ? modelled : lowered)
-        let suggested = reviewed.suggestions
+        let corrected = fixed ?? (rival == nil && !twin && !held && !profane ? modelled : lowered)
+        let suggested = reviewed.suggestions.filter { !introducesProfanity($0, typed: lowered) }
         let tail = String(entries[found.word.upperBound...].map(\.character))
         let typed = word + tail
         var correction: Correction?
@@ -269,49 +341,130 @@ enum WordAutocorrect {
         // keeping both and against this word's own correction or split (never a fixed correction, which is certain).
         if merges, fixed == nil, let merged = merge(before: before, record: record, word: word, lowered: lowered,
                                                     corrected: corrected != lowered && !corrected.isEmpty ? corrected : nil,
-                                                    reverted: reverted, neverCorrect: neverCorrect, setup: setup) {
+                                                    reverted: reverted, neverCorrect: neverCorrect, allCapitals: allCapitals,
+                                                    autocapitalization: autocapitalization, setup: setup) {
             return merged
         }
+        if retroactive, fixed == nil, correction == nil, found.word.lowerBound == 0,
+           let repaired = repair(before: before, record: record, word: lowered, typed: typed, reverted: reverted,
+                                 neverCorrect: neverCorrect, allCapitals: allCapitals, autocapitalization: autocapitalization,
+                                 setup: setup) {
+            return repaired
+        }
         var choices = [typed]
-        let held = (rival.map { [modelled, $0] } ?? (twin ? [modelled] : [])).map { cased($0, like: word) + tail }
-        for choice in (correction.map { [$0.replacement] } ?? []) + held + suggested.map({ cased($0, like: word) + tail })
+        let offeredFirst = (rival.map { [modelled, $0] } ?? (twin || held ? [modelled] : [])).map { cased($0, like: word) + tail }
+        for choice in (correction.map { [$0.replacement] } ?? []) + offeredFirst + suggested.map({ cased($0, like: word) + tail })
         where choices.count < SwipeStrip.limit && !choices.contains(choice) {
             choices.append(choice)
         }
-        let protected = correction != nil ? 2 : 1 + held.count
-        let spelled = reviewed.spellingMatches
+        let protected = correction != nil ? 2 : 1 + offeredFirst.count
+        let spelled = reviewed.spellingMatches.filter { !introducesProfanity($0, typed: lowered) }
         choices = adding(spelling: spelled.map { cased($0, like: word) + tail }, to: choices, protected: protected)
         // The accented and apostrophe forms, beside the word as typed: choices, never a correction.
         for form in offered(lowered, typed: word, tail: tail) {
             choices = adding(spelling: [form], to: choices, protected: protected)
         }
-        return Review(correction: correction, typed: typed, choices: choices.count > 1 ? choices : [])
+        // Rivals only for a word the corrector kept, not one held as typed (which is never repaired either).
+        let kept = correction == nil && fixed == nil && split == nil && !held
+        let rivals = kept ? setup.corrector.retroactiveRivals(context: context, word: lowered, points: points, keys: setup.keys,
+                                                              params: params) : []
+        return Review(correction: correction, typed: typed, choices: choices.count > 1 ? choices : [], rivals: rivals)
+    }
+
+    /// A retroactive repair of the word before the owned one (ARCHITECTURE.md, "Word autocorrect", Retroactive repair):
+    /// the finished word's rival that `word` (as the corrector sees it, kept as `typed`) makes likelier, as one correction
+    /// of both words and the space. Nil when the word before has no rivals or holds anything but letters, is reverted, never
+    /// corrected or a chat word, has a hold (`CorrectionHold`, any: a word typed as meant is not the prior's to change), or
+    /// no rival that brings in no profanity (`introducesProfanity`) is likely enough.
+    private static func repair(before: String, record: WordTapRecord, word: String, typed: String, reverted: Set<String>,
+                               neverCorrect: Set<String>, allCapitals: Bool, autocapitalization: AutocapitalizationMode,
+                               setup: AutocorrectSetup) -> Review? {
+        guard record.boundary == " ", let finished = record.finished,
+              finished.entries.allSatisfy(\.character.isLetter) else { return nil }
+        let previous = String(finished.entries.map(\.character))
+        let head = correctorWord(previous)
+        guard isCorrectable(previous), !reverted.contains(head), !neverCorrect.contains(head), !chatWords.contains(head) else {
+            return nil
+        }
+        let rivals = finished.rivals.filter { !introducesProfanity($0.form, typed: head) }
+        guard !rivals.isEmpty else { return nil }
+        let pair = previous + " " + record.text
+        guard before.hasSuffix(pair) else { return nil }
+        let prior = String(before.dropLast(pair.count))
+        guard CorrectionHold.of(previous, before: prior, allCapitals: allCapitals, autocapitalization: autocapitalization,
+                                isWord: setup.corrector.isWord) == nil else { return nil }
+        let context = TapPrior.normalizeContext(prior)
+        guard let rival = setup.corrector.retroactive(context: context, word: head, rivals: rivals, next: word,
+                                                      params: setup.params) else { return nil }
+        let replacement = cased(rival.form, like: previous) + " " + typed
+        let original = previous + " " + typed
+        guard replacement != original else { return nil }
+        let correction = Correction(word: head, typed: original, replacement: replacement, record: record, offersNeverCorrect: false)
+        return Review(correction: correction, typed: original, choices: [original, replacement])
+    }
+
+    /// Whether `hold` keeps `typed` (as the corrector sees it), which the corrector would change to `correction`: any
+    /// hold, except for an apostrophe put back ("DONT" → "DON'T"), a name's that the correction capitalizes anyway (a day
+    /// or month name, "Firday" → "Friday"), and a stretched word's that the correction only takes one letter out of the
+    /// stretch (a double tap, "threee" → "three").
+    static func holds(_ hold: CorrectionHold?, typed: String, _ correction: String) -> Bool {
+        guard let hold, Autocorrector.key(of: correction) != Autocorrector.key(of: typed) else { return false }
+        if hold == .properNoun, let first = correction.split(separator: " ").first, takesCapital(String(first)) { return false }
+        if hold == .stretched, CorrectionHold.isDoubleTap(Array(typed), of: Array(correction)) { return false }
+        return true
+    }
+
+    /// The corrector's split of the word `typed` (ARCHITECTURE.md, "Word autocorrect", Missed spaces), except of three letters
+    /// typed with a capital, a name more often than two words ("Ina", "Isa").
+    static func allowedSplit(_ split: String?, typed word: String) -> String? {
+        guard let split else { return nil }
+        return word.count == 3 && word.contains(where: \.isUppercase) ? nil : split
     }
 
     /// An accidental space (ARCHITECTURE.md, "Word autocorrect", Accidental spaces): the owned word (with `corrected`, the
-    /// correction a commit would otherwise make of it, if any), the word the space before it finished (`record.finished`) and that space's tap as one lexicon word (`WordCorrecting.merge`),
-    /// cased as the two words typed together. Its correction replaces both words and the space (`typed`, "deli ate"), and
-    /// the strip offers them and the merged word. Nil when the space had no point (another key or layer, or a point the
-    /// keys moved from), either word holds anything but letters, is reverted, never corrected or a chat word, the pair was
-    /// reverted, or the corrector keeps them.
+    /// correction a commit would otherwise make of it, if any), the word the space before it finished (`record.finished`) and
+    /// that space's tap as one lexicon word, or as two with the space moved (`WordCorrecting.merge`), cased as the two words
+    /// typed together. When the commit key that typed that space corrected the word before it, the word as typed is merged
+    /// (`Finished.corrected`), and what the correction put in is what the merge replaces. Its correction replaces both words
+    /// and the space as shown (`typed`, "deli ate"), and the strip offers them and the merge. Nil when the space had no point
+    /// (another key or layer, or a point the keys moved from), either word holds anything but letters, is reverted, never
+    /// corrected or a chat word, the pair was reverted, or the corrector keeps them.
     private static func merge(before: String, record: WordTapRecord, word: String, lowered: String, corrected: String?,
-                              reverted: Set<String>, neverCorrect: Set<String>, setup: AutocorrectSetup) -> Review? {
+                              reverted: Set<String>, neverCorrect: Set<String>, allCapitals: Bool,
+                              autocapitalization: AutocapitalizationMode, setup: AutocorrectSetup) -> Review? {
         guard record.boundary == " ", let finished = record.finished, let space = finished.space,
-              record.entries.allSatisfy(\.character.isLetter), finished.entries.allSatisfy(\.character.isLetter) else { return nil }
-        let previous = String(finished.entries.map(\.character))
+              record.entries.allSatisfy(\.character.isLetter) else { return nil }
+        let entries = finished.corrected?.entries ?? finished.entries
+        guard entries.allSatisfy(\.character.isLetter) else { return nil }
+        let previous = String(entries.map(\.character))
         let head = correctorWord(previous)
         guard isCorrectable(previous), isCorrectable(word), !reverted.contains(head + " " + lowered) else { return nil }
         for kept in [head, lowered] where reverted.contains(kept) || neverCorrect.contains(kept) || chatWords.contains(kept) {
             return nil
         }
-        let typed = previous + " " + word
+        let typed = (finished.corrected?.shown ?? previous) + " " + word
         guard before.hasSuffix(typed) else { return nil }
-        let context = TapPrior.normalizeContext(String(before.dropLast(typed.count)))
-        guard let merged = setup.corrector.merge(context: context, previous: head, space: (space.x, space.y), word: lowered,
-                                                 correction: corrected, keys: setup.keys, params: setup.params) else { return nil }
+        let shownPrevious = finished.corrected?.shown ?? previous
+        let prior = String(before.dropLast(typed.count))
+        // Either word typed as meant (a capital, a stretched letter) is not half of another word.
+        for (part, text) in [(previous, prior), (word, prior + shownPrevious + " ")] {
+            let hold = CorrectionHold.of(part, before: text, allCapitals: allCapitals, autocapitalization: autocapitalization,
+                                         isWord: setup.corrector.isWord)
+            if let hold, hold != .primed { return nil }
+        }
+        let context = TapPrior.normalizeContext(prior)
+        let points: [(x: Double, y: Double)?] = entries.map { $0.point.map { (x: $0.x, y: $0.y) } }
+        guard let merged = setup.corrector.merge(context: context, previous: head, points: points,
+                                                 shown: finished.corrected.map { correctorWord($0.shown) },
+                                                 space: (space.x, space.y), word: lowered,
+                                                 wordPoints: record.entries.map { $0.point.map { (x: $0.x, y: $0.y) } },
+                                                 correction: corrected,
+                                                 keys: setup.keys, params: setup.params),
+              !introducesProfanity(merged, typed: head + " " + lowered) else { return nil }
         let replacement = cased(merged, like: previous + word)
         guard replacement != typed else { return nil }
-        let correction = Correction(word: head + " " + lowered, typed: typed, replacement: replacement, record: record)
+        let correction = Correction(word: head + " " + lowered, typed: typed, replacement: replacement, record: record,
+                                    isMerge: true)
         return Review(correction: correction, typed: typed, choices: [typed, replacement])
     }
 
@@ -333,14 +486,17 @@ enum WordAutocorrect {
     /// and email fields, and when there is nothing to offer but the word as typed.
     /// - A pending correction (what a commit key would do, `review`'s rules included: "cant" → "can't", day names'
     ///   capitals): the word as typed, quoted (a tap keeps it), the correction, marked, then the best other. A correction
-    ///   with a vowel rival (`WordCorrecting.vowelRival`) is none: the word as typed, the correction and the rival.
+    ///   with a vowel rival (`WordCorrecting.vowelRival`) is none: the word as typed, the correction and the rival. Nor is
+    ///   one of a word with a hold (`CorrectionHold`): the word as typed and the correction; nor one to profanity for
+    ///   another word, which is not offered either.
     /// - Otherwise the word as typed when it is a lexicon word (or kept, or nothing else is offered), then the best
     ///   others. Every word takes the typed word's case and trailing apostrophes.
     /// - A word that is no lexicon word (and not kept) that none of the others completes also gets its spelling matches
     ///   (`adding(spelling:to:protected:)`), after the word as typed when nothing else is offered; a word with an accented
     ///   or apostrophe form (`offered`) gets that the same way.
     static func typingStrip(before: String, record: WordTapRecord, reverted: Set<String>, neverCorrect: Set<String> = [],
-                            allCapitals: Bool = false, setup: AutocorrectSetup?) -> Typing? {
+                            allCapitals: Bool = false, autocapitalization: AutocapitalizationMode = .sentences,
+                            setup: AutocorrectSetup?) -> Typing? {
         guard let setup, setup.suggestsWhileTyping, record.owned, let found = word(before: record.text),
               !EmojiSearch.startsSearch(record: record, before: before) else { return nil }
         let entries = record.entries
@@ -348,7 +504,8 @@ enum WordAutocorrect {
         guard isCorrectable(word) else { return nil }
         let lowered = correctorWord(word)
         let deletes = entries.count - found.word.lowerBound
-        let context = before.hasSuffix(found.run) ? TapPrior.normalizeContext(String(before.dropLast(deletes))) : ""
+        let prior = before.hasSuffix(found.run) ? String(before.dropLast(deletes)) : ""
+        let context = TapPrior.normalizeContext(prior)
         let tail = String(entries[found.word.upperBound...].map(\.character))
         let typed = word + tail
         // Apostrophes after the word so far are the middle of a contraction ("don'"), not a closing quote: the
@@ -358,7 +515,8 @@ enum WordAutocorrect {
         let points: [(x: Double, y: Double)?] = entries[found.word.lowerBound...].prefix(contraction ? deletes : found.word.count)
             .map { $0.point.map { (x: $0.x, y: $0.y) } }
         let predicted = setup.corrector.predictions(context: context, word: prefix, points: points, keys: setup.keys,
-                                                    params: setup.params, limit: SwipeStrip.limit)
+                                                    params: Self.params(for: entries[found.word], setup: setup),
+                                                    limit: SwipeStrip.limit)
         // Caps lock (`allCapitals`): a word typed in capitals so far, one letter included, is all capitals.
         let capitals = allCapitals && !word.isEmpty && word.filter(\.isLetter).allSatisfy(\.isUppercase)
         let kept = reverted.contains(lowered) || neverCorrect.contains(lowered) || chatWords.contains(lowered)
@@ -367,10 +525,22 @@ enum WordAutocorrect {
         // A vowel rival as likely as the correction: no correction pending; the word as typed, the correction and the rival.
         var held: [String] = []
         if !kept, !contraction {
-            let fixed = fixedCorrection(lowered, context: context) ?? predicted.split
+            // As `review`: a fixed correction, or a profane word soft key edges made of one that is not.
+            let certain = fixedCorrection(lowered, context: context)
+                ?? softKeyRestoration(entries[found.word], typed: lowered, setup: setup)
+            let fixed = certain ?? allowedSplit(predicted.split, typed: word)
             if let corrected = fixed ?? predicted.correction, corrected.lowercased() != lowered, cased(corrected, like: word) != word {
-                if fixed == nil, let rival = setup.corrector.vowelRival(context: context, word: lowered, correction: corrected,
-                                                                         keys: setup.keys) {
+                // As `review`: no profanity for another word, and a word with a hold kept with the correction offered.
+                if certain == nil, introducesProfanity(corrected, typed: lowered) {
+                    // Profanity for another word: neither pending nor offered.
+                } else if certain == nil, holds(CorrectionHold.of(word, before: prior, allCapitals: allCapitals,
+                                                                  autocapitalization: autocapitalization,
+                                                                  isWord: setup.corrector.isWord),
+                                                typed: lowered, corrected) {
+                    held = [shown(corrected)]
+                } else if fixed == nil, let rival = setup.corrector.vowelRival(context: context, word: lowered, correction: corrected,
+                                                                                keys: setup.keys),
+                          !introducesProfanity(rival, typed: lowered) {
                     held = [shown(corrected), shown(rival)]
                 } else if fixed == nil, setup.corrector.keepsWordOverTwin(context: context, word: lowered, correction: corrected) {
                     held = [shown(corrected)]
@@ -381,11 +551,13 @@ enum WordAutocorrect {
                 correction = first.uppercased() + word.dropFirst() + tail
             }
         }
-        let others = predicted.words.map { (capitals ? $0.uppercased() : cased($0, like: word)) + (contraction ? "" : tail) }
+        let others = predicted.words.filter { !introducesProfanity($0, typed: lowered) }
+            .map { (capitals ? $0.uppercased() : cased($0, like: word)) + (contraction ? "" : tail) }
         // A word that is no word and that nothing offered completes also gets its spelling matches.
         var spelled: [String] = []
         if !predicted.isWord, !kept, !contraction, !predicted.words.contains(where: { $0.hasPrefix(prefix) }) {
             spelled = setup.corrector.spellingMatches(context: context, word: lowered, params: setup.params, limit: SwipeStrip.limit)
+                .filter { !introducesProfanity($0, typed: lowered) }
                 .map { (capitals ? $0.uppercased() : cased($0, like: word)) + tail }
         }
         var candidates: [String] = []

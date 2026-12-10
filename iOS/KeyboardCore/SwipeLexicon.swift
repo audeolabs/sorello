@@ -9,9 +9,10 @@ import Foundation
 ///
 /// Node 0 is the root and a node's key is the path of edge letters from it. With `.full` validation (the
 /// default) the initializer validates the whole structure, so readers never go out of bounds. With
-/// `.trustedBundle` (`LFBinaryFile.Validation`) it checks the header, the data's length, the edges it walks to
-/// rank the keys (edge offsets and children) and the end points of the word and text offsets, not the letters,
-/// the offsets between, or UTF-8.
+/// `.trustedBundle` (`LFBinaryFile.Validation`) it checks the header, the data's length, that the edges form a tree
+/// (edge offsets and children) and the end points of the word and text offsets, not the letters, the offsets
+/// between, or UTF-8. Nothing is derived from the file at load: the lexicon holds no memory of its own beyond the
+/// mapping.
 final class SwipeLexicon: @unchecked Sendable {   // immutable after init
     enum FormatError: LFBinaryFileError, Equatable {
         case badMagic
@@ -37,9 +38,6 @@ final class SwipeLexicon: @unchecked Sendable {   // immutable after init
 
     private let data: Data
     private let layout: Layout
-    /// Each node's position in a depth-first walk with children in letter order: comparing two
-    /// nodes' ranks compares their keys as byte strings.
-    private let keyRank: [UInt32]
 
     init(data: Data, validation: LFBinaryFile.Validation = .full) throws {
         try LFBinaryFile.checkHeader(data, magic: "LFLX", version: Self.version, header: 24, as: FormatError.self)
@@ -48,29 +46,23 @@ final class SwipeLexicon: @unchecked Sendable {   // immutable after init
                    words: Int(LFBinaryFile.u32(raw, 16)), blob: Int(LFBinaryFile.u32(raw, 20)))
         }
         guard layout.nodes >= 1, layout.blobStart + layout.blob == data.count else { throw FormatError.wrongSize }
-        let rank = try data.withUnsafeBytes { raw -> [UInt32] in
+        try data.withUnsafeBytes { raw in
             let view = View(raw: raw, layout: layout)
             try view.validateEdgeOffsets()
             if validation == .full { try view.validateLettersAndWords() } else { try view.validateOffsetEnds() }
-            let rank = try view.rankTree()
+            try view.validateTree()
             if validation == .full { try view.validateText() }
-            return rank
         }
         self.data = data
         self.layout = layout
-        keyRank = rank
         nodeCount = layout.nodes
         edgeCount = layout.edges
         wordCount = layout.words
     }
 
     /// Reads the lexicon in place for the duration of `body`.
-    func withView<R>(_ body: (View, UnsafeBufferPointer<UInt32>) throws -> R) rethrows -> R {
-        try data.withUnsafeBytes { raw in
-            try keyRank.withUnsafeBufferPointer { rank in
-                try body(View(raw: raw, layout: layout), rank)
-            }
-        }
+    func withView<R>(_ body: (View) throws -> R) rethrows -> R {
+        try data.withUnsafeBytes { raw in try body(View(raw: raw, layout: layout)) }
     }
 
     struct Layout: Sendable {
@@ -161,27 +153,26 @@ final class SwipeLexicon: @unchecked Sendable {   // immutable after init
             }
         }
 
-        /// Checks that the edges form a tree under node 0 (each other node has exactly one parent and
-        /// is reachable) and returns each node's preorder rank, children visited in letter order.
-        fileprivate func rankTree() throws -> [UInt32] {
-            let unranked = UInt32.max
-            var rank = [UInt32](repeating: unranked, count: layout.nodes)
+        /// Checks that the edges form a tree under node 0: each other node has exactly one parent and is reachable.
+        /// Its only memory is a bit per node while it runs.
+        fileprivate func validateTree() throws {
+            var parented = [UInt64](repeating: 0, count: (layout.nodes + 63) / 64)
             // Mark each child once; a second mark is a second parent.
             for edge in 0 ..< layout.edges {
                 let node = child(edge)
-                guard node >= 1, node < layout.nodes, rank[node] == unranked else { throw FormatError.badChild }
-                rank[node] = 0
+                guard node >= 1, node < layout.nodes else { throw FormatError.badChild }
+                let bit: UInt64 = 1 << UInt64(node & 63)
+                guard parented[node >> 6] & bit == 0 else { throw FormatError.badChild }
+                parented[node >> 6] |= bit
             }
             // With at most one parent each, a walk from the root visits each reachable node once.
             var stack = [0]
-            var next: UInt32 = 0
+            var visited = 0
             while let node = stack.popLast() {
-                rank[node] = next
-                next += 1
-                for edge in edges(of: node).reversed() { stack.append(child(edge)) }
+                visited += 1
+                for edge in edges(of: node) { stack.append(child(edge)) }
             }
-            guard Int(next) == layout.nodes else { throw FormatError.badChild }
-            return rank
+            guard visited == layout.nodes else { throw FormatError.badChild }
         }
 
         fileprivate func validateText() throws {

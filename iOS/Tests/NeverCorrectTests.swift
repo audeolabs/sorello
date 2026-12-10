@@ -315,6 +315,8 @@ enum NeverCorrectTests {
             TestSupport.expectEqual(deleted.editor.neverCorrectOffer, NeverCorrectOffer(word: "teh", typed: "Teh"))
             // By choosing the typed word on the strip, which stays open underneath.
             let chosen = rig(store, alternatives: ["teh": ["the"]])
+            // In a field of capitals, so "TEH" is no acronym (Intent guards) and is corrected.
+            chosen.autocapitalization = .allCharacters
             chosen.tap("TEH")
             chosen.press(.character(","))
             chosen.choose(0)

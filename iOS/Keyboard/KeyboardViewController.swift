@@ -204,13 +204,8 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
         refreshSharedSettings()
         documentDidChange()
         input.reset()
-        // Typing models (ARCHITECTURE.md, "Swipe typing", "Soft key edges", "Word autocorrect") are shared
-        // process-wide and requested on each appearance so they reload cleanly after a memory warning (no-op while
-        // already cached). Soft key edges and autocorrect stay off without Full Access.
         let settings = fieldSettings
-        input.loadSwipeEngine()
-        input.configureSoftKeyEdges(enabled: settings?.softKeyEdgesEnabled ?? false)
-        input.configureAutocorrect(enabled: settings?.autocorrectEnabled ?? false)
+        requestTypingModels(settings: settings)
         // Left-handed mirrors the dictation controls (ARCHITECTURE.md, "Top row"); like the others, read on appearing.
         let leftHanded = settings?.leftHanded ?? false
         if chrome.leftHanded != leftHanded { chrome.leftHanded = leftHanded }
@@ -218,6 +213,15 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
         input.configureNeverCorrect(store: settings?.autocorrectEnabled == true
                                     ? SorelloConfiguration.main.flatMap(NeverCorrectStore.init(configuration:)) : nil)
         client.start()
+    }
+
+    /// Typing models (ARCHITECTURE.md, "Swipe typing", "Soft key edges", "Word autocorrect") are shared process-wide and
+    /// requested on each appearance, and after an in-keyboard dictation during which a memory warning evicted them, so
+    /// they reload cleanly (no-op while already cached). Soft key edges and autocorrect stay off without Full Access.
+    private func requestTypingModels(settings: SorelloSettings?) {
+        input.loadSwipeEngine()
+        input.configureSoftKeyEdges(enabled: settings?.softKeyEdgesEnabled ?? false)
+        input.configureAutocorrect(enabled: settings?.autocorrectEnabled ?? false)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -474,6 +478,14 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
 
     func dictationStarting() {
         input.endCorrectionWatch()
+    }
+
+    func localDictationStarted() {
+        input.prepareForDictation()
+    }
+
+    func localDictationEnded(keyboardShown: Bool) {
+        if input.dictationEnded(keyboardShown: keyboardShown) { requestTypingModels(settings: fieldSettings) }
     }
 
     var isEditingBusy: Bool { input.isBusy }

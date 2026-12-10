@@ -155,6 +155,14 @@ final class WordLexicon: @unchecked Sendable {
         withView { Int($0.raw[offsets.formFreqs + id]) }
     }
 
+    /// Every form's AOSP frequency, by id, read in place for the duration of `body`.
+    func withFrequencies<R>(_ body: (UnsafeBufferPointer<UInt8>) throws -> R) rethrows -> R {
+        try withView { view in
+            try body(UnsafeRawBufferPointer(rebasing: view.raw[offsets.formFreqs ..< offsets.formFreqs + formCount])
+                .assumingMemoryBound(to: UInt8.self))
+        }
+    }
+
     /// The id of a display form, by binary search over the sorted forms; nil when it is not one.
     func formID(of form: String) -> Int? {
         var form = form
@@ -244,86 +252,104 @@ final class WordLexicon: @unchecked Sendable {
     /// with min and with adding), and only the band of cells within `limit` of the diagonal is computed: a
     /// cell further off it is at least its distance from the diagonal, so always the cap.
     func keys(within limit: Int, of codes: [Int]) -> [(node: Int, codes: [Int], distance: Int)] {
+        var matches = KeyMatches()
+        keys(within: limit, of: codes, into: &matches)
+        return matches.matches.map { ($0.node, Array(matches.codes(of: $0)), $0.distance) }
+    }
+
+    /// `keys(within:of:)` into `matches`, replacing what it held: every key's letter codes back to back in one
+    /// buffer, and the walk's columns in another, both kept for the next call.
+    func keys(within limit: Int, of codes: [Int], into matches: inout KeyMatches) {
+        // Taken out and put back, so each buffer has one owner while it is written.
+        var found = matches.matches, letters = matches.codes, walk = matches.walk, positions = matches.positions
+        matches = KeyMatches()
+        found.removeAll(keepingCapacity: true)
+        letters.removeAll(keepingCapacity: true)
+        defer { matches = KeyMatches(matches: found, codes: letters, walk: walk, positions: positions) }
         let n = codes.count, width = n + 1
         let limit = min(limit, n + longestKey)
         let depth = min(longestKey, n + limit)
-        guard limit >= 0, depth >= 1 else { return [] }
+        guard limit >= 0, depth >= 1 else { return }
         let cap = Int32(limit + 1), band = Int32(limit)
-        var found: [(node: Int, codes: [Int], distance: Int)] = []
         // Plain pointers and comparisons throughout: this loop runs for every node the walk visits, and the
         // keyboard may be built without optimization.
         let rows = depth + 1
-        let columns = UnsafeMutablePointer<Int32>.allocate(capacity: rows * width)
-        columns.initialize(repeating: cap, count: rows * width)
-        let path = UnsafeMutablePointer<Int32>.allocate(capacity: rows)
-        path.initialize(repeating: -1, count: rows)
-        let cursor = UnsafeMutablePointer<Int>.allocate(capacity: rows), end = UnsafeMutablePointer<Int>.allocate(capacity: rows)
-        cursor.initialize(repeating: 0, count: rows)
-        end.initialize(repeating: 0, count: rows)
-        let typed = UnsafeMutablePointer<Int32>.allocate(capacity: max(n, 1))
-        for i in 0 ..< n { typed[i] = Int32(codes[i]) }
-        defer {
-            columns.deallocate()
-            path.deallocate()
-            cursor.deallocate()
-            end.deallocate()
-            typed.deallocate()
-        }
-        for i in 0 ... n { columns[i] = Int32(i) < cap ? Int32(i) : cap }
+        let walkCount = rows * width + rows + max(n, 1)
+        if walk.count < walkCount { walk = [Int32](repeating: 0, count: walkCount) }
+        if positions.count < 2 * rows { positions = [Int](repeating: 0, count: 2 * rows) }
         let n32 = Int32(n)
-        data.withUnsafeBytes { raw in
-            // Sections are 8-aligned in 8-aligned data; the host is little-endian (every Apple platform).
-            let base = raw.baseAddress!
-            let nodeEdges = base.advanced(by: offsets.nodeEdges).assumingMemoryBound(to: UInt32.self)
-            let nodeForms = base.advanced(by: offsets.nodeForms).assumingMemoryBound(to: UInt32.self)
-            let edgeLetters = base.advanced(by: offsets.edgeLetters).assumingMemoryBound(to: UInt8.self)
-            cursor[1] = Int(nodeEdges[0])
-            end[1] = Int(nodeEdges[1])
-            var d = 1
-            while d >= 1 {
-                if cursor[d] >= end[d] {
-                    d -= 1
-                    continue
-                }
-                let edge = cursor[d]
-                cursor[d] = edge + 1
-                let c = Int32(edgeLetters[edge]) &- 97
-                let child = edge + 1
-                let up = columns + (d - 1) * width, current = columns + d * width
-                let grand = d >= 2 ? columns + (d - 2) * width : columns
-                let parent: Int32 = d >= 2 ? path[d - 1] : -1
-                let d32 = Int32(d)
-                current[0] = d32 < cap ? d32 : cap
-                var smallest = current[0]
-                let lo = d32 - band > 1 ? d32 - band : 1, hi = d32 + band < n32 ? d32 + band : n32
-                var i = lo
-                while i <= hi {
-                    let k = Int(i)
-                    var value = up[k - 1] + (typed[k - 1] == c ? 0 : 1)
-                    let deleted = up[k] + 1, inserted = current[k - 1] + 1
-                    if deleted < value { value = deleted }
-                    if inserted < value { value = inserted }
-                    if k >= 2, parent >= 0, parent != c, typed[k - 1] == parent, typed[k - 2] == c {
-                        let swapped = grand[k - 2] + 1
-                        if swapped < value { value = swapped }
+        walk.withUnsafeMutableBufferPointer { walk in
+            positions.withUnsafeMutableBufferPointer { positions in
+                let columns = walk.baseAddress!, path = columns + rows * width, typed = path + rows
+                let cursor = positions.baseAddress!, end = cursor + rows
+                columns.update(repeating: cap, count: rows * width)
+                path.update(repeating: -1, count: rows)
+                cursor.update(repeating: 0, count: rows)
+                end.update(repeating: 0, count: rows)
+                for i in 0 ..< n { typed[i] = Int32(codes[i]) }
+                for i in 0 ... n { columns[i] = Int32(i) < cap ? Int32(i) : cap }
+                data.withUnsafeBytes { raw in
+                    // Sections are 8-aligned in 8-aligned data; the host is little-endian (every Apple platform).
+                    let base = raw.baseAddress!
+                    let nodeEdges = base.advanced(by: offsets.nodeEdges).assumingMemoryBound(to: UInt32.self)
+                    let nodeForms = base.advanced(by: offsets.nodeForms).assumingMemoryBound(to: UInt32.self)
+                    let edgeLetters = base.advanced(by: offsets.edgeLetters).assumingMemoryBound(to: UInt8.self)
+                    cursor[1] = Int(nodeEdges[0])
+                    end[1] = Int(nodeEdges[1])
+                    var d = 1
+                    while d >= 1 {
+                        if cursor[d] >= end[d] {
+                            d -= 1
+                            continue
+                        }
+                        let edge = cursor[d]
+                        cursor[d] = edge + 1
+                        let c = Int32(edgeLetters[edge]) &- 97
+                        let child = edge + 1
+                        let up = columns + (d - 1) * width, current = columns + d * width
+                        let grand = d >= 2 ? columns + (d - 2) * width : columns
+                        let parent: Int32 = d >= 2 ? path[d - 1] : -1
+                        let d32 = Int32(d)
+                        current[0] = d32 < cap ? d32 : cap
+                        var smallest = current[0]
+                        let lo = d32 - band > 1 ? d32 - band : 1, hi = d32 + band < n32 ? d32 + band : n32
+                        var i = lo
+                        while i <= hi {
+                            let k = Int(i)
+                            var value = up[k - 1] + (typed[k - 1] == c ? 0 : 1)
+                            let deleted = up[k] + 1, inserted = current[k - 1] + 1
+                            if deleted < value { value = deleted }
+                            if inserted < value { value = inserted }
+                            if k >= 2, parent >= 0, parent != c, typed[k - 1] == parent, typed[k - 2] == c {
+                                let swapped = grand[k - 2] + 1
+                                if swapped < value { value = swapped }
+                            }
+                            if value > cap { value = cap }
+                            current[k] = value
+                            if value < smallest { smallest = value }
+                            i += 1
+                        }
+                        path[d] = c
+                        if current[n] <= band, nodeForms[child] < nodeForms[child + 1] {
+                            found.append(KeyMatches.Match(node: child, start: letters.count, count: d, distance: Int(current[n])))
+                            for j in 1 ... d { letters.append(Int(path[j])) }
+                        }
+                        if d < depth, smallest <= band {
+                            d += 1
+                            cursor[d] = Int(nodeEdges[child])
+                            end[d] = Int(nodeEdges[child + 1])
+                        }
                     }
-                    if value > cap { value = cap }
-                    current[k] = value
-                    if value < smallest { smallest = value }
-                    i += 1
-                }
-                path[d] = c
-                if current[n] <= band, nodeForms[child] < nodeForms[child + 1] {
-                    found.append((child, (1 ... d).map { Int(path[$0]) }, Int(current[n])))
-                }
-                if d < depth, smallest <= band {
-                    d += 1
-                    cursor[d] = Int(nodeEdges[child])
-                    end[d] = Int(nodeEdges[child + 1])
                 }
             }
         }
-        return found
+    }
+
+    /// `formIDs(ofNode:)` one at a time, without an array.
+    func forEachFormID(ofNode node: Int, _ body: (Int) -> Void) {
+        withView { view in
+            for index in view.formRange(node) { body(Int(LFBinaryFile.u32(view.raw, offsets.formList + 4 * index))) }
+        }
     }
 
     // MARK: Reading
@@ -427,4 +453,39 @@ final class WordLexicon: @unchecked Sendable {
             }
         }
     }
+}
+
+/// The keys `WordLexicon.keys(within:of:into:)` found, in key order: each one's node, letter codes and distance, its codes
+/// a range of one buffer that holds them all. The buffers, and the walk's, are reused by the next call.
+struct KeyMatches {
+    struct Match {
+        let node: Int
+        /// Where its codes start in `codes`, and how many there are.
+        let start: Int
+        let count: Int
+        let distance: Int
+    }
+
+    private(set) var matches: [Match] = []
+    /// Every match's letter codes (0...25), back to back.
+    private(set) var codes: [Int] = []
+    /// The walk's distance columns, path and typed codes; its cursors.
+    fileprivate var walk: [Int32] = []
+    fileprivate var positions: [Int] = []
+
+    init() {}
+
+    fileprivate init(matches: [Match], codes: [Int], walk: [Int32], positions: [Int]) {
+        self.matches = matches
+        self.codes = codes
+        self.walk = walk
+        self.positions = positions
+    }
+
+    var isEmpty: Bool { matches.isEmpty }
+
+    /// The most letters a match has; 0 for none.
+    var longest: Int { matches.reduce(0) { max($0, $1.count) } }
+
+    func codes(of match: Match) -> ArraySlice<Int> { codes[match.start ..< match.start + match.count] }
 }

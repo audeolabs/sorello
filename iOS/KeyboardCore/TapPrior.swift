@@ -12,7 +12,8 @@ import Foundation
 /// Gates are PyTorch's, in r, z, n order: r = σ(W_ir x + b_ir + W_hr h + b_hr), z likewise,
 /// n = tanh(W_in x + b_in + r ⊙ (W_hn h + b_hn)), h' = (1 − z) ⊙ n + z ⊙ h, from h = 0. Inputs are symbol
 /// ids 1...31 (`TapPrior.symbols`) and BOS (32); output j is the logit of symbol id j + 1. Float32 as in
-/// the reference. Immutable after loading, so it is shared unchecked.
+/// the reference. Read in place from its file, which `load` maps: only the input projections are computed into memory
+/// (50 KB for the bundled model). Immutable after loading, so it is shared unchecked.
 final class TapModel: @unchecked Sendable {
     enum FormatError: LFBinaryFileError, Equatable {
         case badMagic
@@ -38,19 +39,19 @@ final class TapModel: @unchecked Sendable {
     let contextLength: Int
     let temperature: Float
 
-    /// W_ih · E[id] + b_ih for every input id, [inputs][3 hidden].
+    /// W_ih · E[id] + b_ih for every input id, [inputs][3 hidden]: the only weights copied out of the file.
     private let inputProjections: [Float]
-    private let wHH: [Float]
-    private let bHH: [Float]
-    /// The read-out rows of the OUTPUT symbols only (ids 1...27, a–z and space), [27][hidden].
-    private let wOut: [Float]
-    private let bOut: [Float]
+    /// The file, 8-aligned (mapped by `load`): w_hh, b_hh and the read-out rows of the OUTPUT symbols (ids 1...27, a–z
+    /// and space) are read in place from it, at these byte offsets.
+    private let data: Data
+    private let wHH: Int
+    private let bHH: Int
+    private let wOut: Int
+    private let bOut: Int
 
-    init(data: Data) throws {
-        try LFBinaryFile.checkHeader(data, magic: "LFTP", version: Self.version, header: 32, as: FormatError.self)
-        let floats: [Float] = data.withUnsafeBytes { raw in
-            stride(from: 28, to: raw.count - raw.count % 4, by: 4).map { LFBinaryFile.f32(raw, $0) }
-        }
+    init(data input: Data) throws {
+        try LFBinaryFile.checkHeader(input, magic: "LFTP", version: Self.version, header: 32, as: FormatError.self)
+        let data = LFBinaryFile.aligned(input)
         // embed, hidden, context_length, inputs, outputs.
         let header: [Int] = data.withUnsafeBytes { raw in (2 ..< 7).map { Int(LFBinaryFile.u32(raw, 4 * $0)) } }
         let embed = header[0], hidden = header[1], contextLength = header[2]
@@ -61,39 +62,43 @@ final class TapModel: @unchecked Sendable {
         let gates = 3 * hidden
         let sizes = [Self.inputs * embed, gates * embed, gates * hidden, gates, gates, Self.outputs * hidden, Self.outputs]
         guard data.count == 32 + 4 * sizes.reduce(0, +) else { throw FormatError.wrongSize }
-        // floats[0] is the temperature; the arrays follow.
-        guard floats.allSatisfy(\.isFinite), floats[0] > 0 else { throw FormatError.invalidValues }
-        var offset = 1
-        func take(_ count: Int) -> ArraySlice<Float> {
-            defer { offset += count }
-            return floats[offset ..< offset + count]
+        // The temperature at 28, then the arrays, each at its byte offset.
+        var starts: [Int] = []
+        var at = 32
+        for size in sizes {
+            starts.append(at)
+            at += 4 * size
         }
-        let embedding = Array(take(sizes[0])), wIH = Array(take(sizes[1]))
-        let wHH = Array(take(sizes[2])), bIH = Array(take(sizes[3])), bHH = Array(take(sizes[4]))
-        let wOut = Array(take(sizes[5])), bOut = Array(take(sizes[6]))
-
+        let (temperature, finite) = data.withUnsafeBytes { raw in
+            (LFBinaryFile.f32(raw, 28), stride(from: 28, to: raw.count, by: 4).allSatisfy { LFBinaryFile.f32(raw, $0).isFinite })
+        }
+        guard finite, temperature > 0 else { throw FormatError.invalidValues }
         var projections = [Float](repeating: 0, count: Self.inputs * gates)
-        for id in 0 ..< Self.inputs {
-            for row in 0 ..< gates {
-                var sum: Float = 0
-                for column in 0 ..< embed { sum += wIH[row * embed + column] * embedding[id * embed + column] }
-                projections[id * gates + row] = sum + bIH[row]
+        data.withUnsafeBytes { raw in
+            func weight(_ section: Int, _ index: Int) -> Float { LFBinaryFile.f32(raw, starts[section] + 4 * index) }
+            for id in 0 ..< Self.inputs {
+                for row in 0 ..< gates {
+                    var sum: Float = 0
+                    for column in 0 ..< embed { sum += weight(1, row * embed + column) * weight(0, id * embed + column) }
+                    projections[id * gates + row] = sum + weight(3, row)
+                }
             }
         }
         self.embed = embed
         self.hidden = hidden
         self.contextLength = contextLength
-        temperature = floats[0]
+        self.temperature = temperature
         inputProjections = projections
-        self.wHH = wHH
-        self.bHH = bHH
-        self.wOut = Array(wOut[0 ..< TapPrior.output.count * hidden])
-        self.bOut = Array(bOut[0 ..< TapPrior.output.count])
+        self.data = data
+        wHH = starts[2]
+        bHH = starts[4]
+        wOut = starts[5]
+        bOut = starts[6]
     }
 
-    /// Reads a model file. Call off the main thread.
+    /// Maps a model file. Call off the main thread.
     static func load(from url: URL) throws -> TapModel {
-        try TapModel(data: Data(contentsOf: url))
+        try TapModel(data: Data(contentsOf: url, options: .alwaysMapped))
     }
 
     /// A zero state.
@@ -102,17 +107,21 @@ final class TapModel: @unchecked Sendable {
     /// One GRU step on input id `symbol` (1...32), in place. `scratch` holds W_hh · h.
     func step(_ state: inout [Float], symbol: Int, scratch: inout [Float]) {
         let h = hidden
-        state.withUnsafeBufferPointer { hPointer in
-            scratch.withUnsafeMutableBufferPointer { out in
-                vDSP_mmul(wHH, 1, hPointer.baseAddress!, 1, out.baseAddress!, 1, vDSP_Length(3 * h), 1, vDSP_Length(h))
+        data.withUnsafeBytes { raw in
+            let wHH = raw.baseAddress!.advanced(by: self.wHH).assumingMemoryBound(to: Float.self)
+            let bHH = raw.baseAddress!.advanced(by: self.bHH).assumingMemoryBound(to: Float.self)
+            state.withUnsafeBufferPointer { hPointer in
+                scratch.withUnsafeMutableBufferPointer { out in
+                    vDSP_mmul(wHH, 1, hPointer.baseAddress!, 1, out.baseAddress!, 1, vDSP_Length(3 * h), 1, vDSP_Length(h))
+                }
             }
-        }
-        let x = symbol * 3 * h
-        for i in 0 ..< h {
-            let r = Self.sigmoid(inputProjections[x + i] + (scratch[i] + bHH[i]))
-            let z = Self.sigmoid(inputProjections[x + h + i] + (scratch[h + i] + bHH[h + i]))
-            let n = tanh(inputProjections[x + 2 * h + i] + r * (scratch[2 * h + i] + bHH[2 * h + i]))
-            state[i] = (1 - z) * n + z * state[i]
+            let x = symbol * 3 * h
+            for i in 0 ..< h {
+                let r = Self.sigmoid(inputProjections[x + i] + (scratch[i] + bHH[i]))
+                let z = Self.sigmoid(inputProjections[x + h + i] + (scratch[h + i] + bHH[h + i]))
+                let n = tanh(inputProjections[x + 2 * h + i] + r * (scratch[2 * h + i] + bHH[2 * h + i]))
+                state[i] = (1 - z) * n + z * state[i]
+            }
         }
     }
 
@@ -120,12 +129,16 @@ final class TapModel: @unchecked Sendable {
     func logProbs(_ state: [Float]) -> [Double] {
         let count = TapPrior.output.count
         var logits = [Float](repeating: 0, count: count)
-        state.withUnsafeBufferPointer { hPointer in
-            logits.withUnsafeMutableBufferPointer { out in
-                vDSP_mmul(wOut, 1, hPointer.baseAddress!, 1, out.baseAddress!, 1, vDSP_Length(count), 1, vDSP_Length(hidden))
+        let scaled: [Double] = data.withUnsafeBytes { raw in
+            let wOut = raw.baseAddress!.advanced(by: self.wOut).assumingMemoryBound(to: Float.self)
+            let bOut = raw.baseAddress!.advanced(by: self.bOut).assumingMemoryBound(to: Float.self)
+            state.withUnsafeBufferPointer { hPointer in
+                logits.withUnsafeMutableBufferPointer { out in
+                    vDSP_mmul(wOut, 1, hPointer.baseAddress!, 1, out.baseAddress!, 1, vDSP_Length(count), 1, vDSP_Length(hidden))
+                }
             }
+            return (0 ..< count).map { Double((logits[$0] + bOut[$0]) / temperature) }
         }
-        let scaled = (0 ..< count).map { Double((logits[$0] + bOut[$0]) / temperature) }
         let top = scaled.max() ?? 0
         let logSum = top + log(scaled.reduce(0) { $0 + exp($1 - top) })
         return scaled.map { $0 - logSum }
@@ -146,20 +159,35 @@ final class TapModel: @unchecked Sendable {
 ///   are the same as from a cold cache.
 /// - Main thread only. The context, its normalized form, the cache and the predictions stay in memory;
 ///   `clear()` drops them. Nothing here logs, stores or sends them.
+/// - `Reading.rolling` (the keyboard's) reads a context at least `contextLength` long differently, so that typing
+///   on past that length stays about one GRU step a tap (`Reading`).
 struct TapPrior {
     /// The context alphabet: ids 1...31 in this order; BOS is 32.
     static let symbols = Array("abcdefghijklmnopqrstuvwxyz '0.#".unicodeScalars)
     /// The prior's columns: a–z and space.
     static let output = Array("abcdefghijklmnopqrstuvwxyz ".unicodeScalars)
-    static let cacheLimit = 64
+    static let cacheLimit = 16
+
+    /// How a normalized context at least the model's `contextLength` (n) long is read. Shorter ones are always read
+    /// from BOS.
+    enum Reading: Equatable, Sendable {
+        /// Its last n symbols from a zero state (the reference's `keyboard_prior`): every new character is a new
+        /// window, n GRU steps from scratch.
+        case windowed
+        /// From a zero state at the last multiple of h = n / 2 (at least 1) that leaves at least h symbols, so its last
+        /// h to 2h − 1 symbols: a run each character continues, about one GRU step a tap, and h steps once every h
+        /// characters, when the run moves on. Within the length the model was trained on, as a window is.
+        case rolling
+    }
 
     let model: TapModel
     /// How many of the context's last letters and spaces the recent surprise averages.
     let surpriseWindow: Int
+    let reading: Reading
 
     private struct Entry {
         var logProbs: [Double]
-        /// The state after the prefix, for BOS runs (to continue from); nil for windows.
+        /// The state after the prefix, for BOS and rolling runs (to continue from); nil for windows.
         var state: [Float]?
         var used: Int
     }
@@ -167,11 +195,20 @@ struct TapPrior {
     private var cache: [String: Entry] = [:]
     private var clock = 0
     private var scratch: [Float]
+    /// GRU steps run since this prior was made: what a prediction cost (`Reading`).
+    private(set) var steps = 0
 
-    init(model: TapModel, surpriseWindow: Int = 8) {
+    init(model: TapModel, surpriseWindow: Int = 8, reading: Reading = .windowed) {
         self.model = model
         self.surpriseWindow = max(surpriseWindow, 0)
+        self.reading = reading
         scratch = [Float](repeating: 0, count: 3 * model.hidden)
+    }
+
+    /// One GRU step, counted.
+    private mutating func step(_ state: inout [Float], _ symbol: Int) {
+        model.step(&state, symbol: symbol, scratch: &scratch)
+        steps += 1
     }
 
     /// How many prefixes are cached (at most `cacheLimit`).
@@ -248,8 +285,11 @@ struct TapPrior {
     private mutating func logProbs(ids: [Int], prefixes: [Int]) -> [[Double]] {
         let n = model.contextLength
         var rows: [Int: [Double]] = [:]
+        if reading == .rolling {
+            rolling(ids: ids, lengths: Set(prefixes).filter { $0 >= n }, into: &rows)
+        }
         // Windows: each its own run from a zero state.
-        for length in Set(prefixes) where length >= n {
+        for length in Set(prefixes) where length >= n && reading == .windowed {
             let window = Array(ids[length - n ..< length])
             let key = Self.key(window)
             if let entry = lookUp(key) {
@@ -257,7 +297,7 @@ struct TapPrior {
                 continue
             }
             var state = model.initialState
-            for symbol in window { model.step(&state, symbol: symbol, scratch: &scratch) }
+            for symbol in window { step(&state, symbol) }
             let logProbs = model.logProbs(state)
             store(key, Entry(logProbs: logProbs, state: nil, used: 0))
             rows[length] = logProbs
@@ -273,7 +313,7 @@ struct TapPrior {
             }
             var (position, state) = current.map { ($0.length, $0.state) } ?? start(before: length, ids: ids)
             while position < length {
-                model.step(&state, symbol: ids[position], scratch: &scratch)
+                step(&state, ids[position])
                 position += 1
             }
             let logProbs = model.logProbs(state)
@@ -284,13 +324,62 @@ struct TapPrior {
         return prefixes.map { rows[$0] ?? [] }
     }
 
+    /// Where the rolling run that reads a context of `length` normalized symbols (at least `contextLength`) starts: the
+    /// last multiple of h = `contextLength` / 2 (at least 1) at least h symbols before the end (`Reading.rolling`).
+    static func rollingStart(length: Int, contextLength: Int) -> Int {
+        let half = max(contextLength / 2, 1)
+        return (length / half - 1) * half
+    }
+
+    /// `Reading.rolling`'s rows for `lengths` (each at least `contextLength`): each length's run from a zero state at its
+    /// `rollingStart`, continued from the longest cached state of the same run, every requested length's state cached.
+    private mutating func rolling(ids: [Int], lengths: Set<Int>, into rows: inout [Int: [Double]]) {
+        let n = model.contextLength
+        var current: (start: Int, length: Int, state: [Float])?
+        for length in lengths.sorted() {
+            let start = Self.rollingStart(length: length, contextLength: n)
+            let key = Self.rollingKey(ids[start ..< length])
+            if let entry = lookUp(key), let state = entry.state {
+                rows[length] = entry.logProbs
+                current = (start, length, state)
+                continue
+            }
+            var position: Int, state: [Float]
+            if let run = current, run.start == start {
+                (position, state) = (run.length, run.state)
+            } else {
+                (position, state) = (start, model.initialState)
+                for shorter in stride(from: length - 1, to: start, by: -1) {
+                    if let cached = lookUp(Self.rollingKey(ids[start ..< shorter]))?.state {
+                        (position, state) = (shorter, cached)
+                        break
+                    }
+                }
+            }
+            while position < length {
+                step(&state, ids[position])
+                position += 1
+            }
+            let logProbs = model.logProbs(state)
+            store(key, Entry(logProbs: logProbs, state: state, used: 0))
+            rows[length] = logProbs
+            current = (start, length, state)
+        }
+    }
+
+    /// A rolling run's key: a mark outside the alphabet, then its symbols, so it never collides with a BOS prefix or a
+    /// window.
+    private static func rollingKey(_ ids: ArraySlice<Int>) -> String {
+        "|" + key(ids)
+    }
+
     /// The longest cached message-start prefix shorter than `length`, or the state after BOS.
     private mutating func start(before length: Int, ids: [Int]) -> (Int, [Float]) {
         for shorter in stride(from: length - 1, through: 0, by: -1) {
             if let state = lookUp(Self.key(ids[0 ..< shorter]))?.state { return (shorter, state) }
         }
         var state = model.initialState
-        model.step(&state, symbol: TapModel.bos, scratch: &scratch)
+        step(&state, TapModel.bos)
         return (0, state)
     }
 

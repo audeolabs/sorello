@@ -226,6 +226,9 @@ final class KeyboardEditor {
     /// after the caret, not at another copy of it the host moved the caret to without a report yet. Dropped with the
     /// finished word.
     private var finishedWordAfter: Int?
+    /// The space bar's tap point of the last space typed as a space (nil for none, or another key), for a double space
+    /// (`resolve`): in memory only, forgotten when the keys move.
+    private var spaceTap: TapPoint?
     /// Typed words a Delete put back after their autocorrection, lowercased: never corrected again while this
     /// keyboard instance lives. In memory only; kept across hiding, gone with the instance.
     private(set) var revertedWords: Set<String> = []
@@ -271,6 +274,8 @@ final class KeyboardEditor {
     private struct StripCommit {
         var keyText: String
         var corrected: String?
+        /// Choosing the typed word offers to never correct it (not after a retroactive repair).
+        var offersNeverCorrect = true
         /// The key text ends with a space a choice added (`autoSpace`), not one the user typed.
         var addedSpace = false
     }
@@ -791,10 +796,11 @@ final class KeyboardEditor {
             // the old word's edit is let go before the strip is reported changed.
             if spaced.last?.isWhitespace != true { pendingSpace = placed }
             swipe = (SwipeStrip(candidates: strip.candidates, inserted: index), placed,
-                     StripCommit(keyText: spaced, corrected: commit.corrected, addedSpace: added))
+                     StripCommit(keyText: spaced, corrected: commit.corrected, offersNeverCorrect: commit.offersNeverCorrect,
+                                 addedSpace: added))
             if let typed = commit.corrected, index == 0 {
                 revertedWords.insert(typed)
-                offerNeverCorrect(typed, typed: strip.candidates[index])
+                if commit.offersNeverCorrect { offerNeverCorrect(typed, typed: strip.candidates[index]) }
             } else {
                 // The correction chosen back undoes its revert.
                 if let typed = commit.corrected, index == 1 { revertedWords.remove(typed) }
@@ -948,6 +954,7 @@ final class KeyboardEditor {
     private func commit(_ action: KeyAction, field: UUID?, at timestamp: TimeInterval, now: TimeInterval, point: TapPoint?) {
         var made: (correction: WordAutocorrect.Correction, context: SwipeEditContext)?
         var offered: (review: WordAutocorrect.Review, keyText: String, context: SwipeEditContext)?
+        var rivals: [RetroactiveCandidate] = []
         let typed = typeInParts(field: field, now: now, recordEachDeletion: true) { [self] before in
             let text = before ?? ""
             // Owned AND shown by the host: the proxy must show exactly the word after its separator (a host may
@@ -961,10 +968,15 @@ final class KeyboardEditor {
             // taking the word back with Delete), so a caret the host moved without a report vetoes it.
             let merges = wordTaps.finishedIsShown(before: document.contextBefore)
                 && Self.digest(before: nil, after: document.contextAfter) == finishedWordAfter
+            // So may a retroactive repair of the word before, under the same check (ARCHITECTURE.md, "Word autocorrect",
+            // Retroactive repair).
             let review = WordAutocorrect.review(before: text, record: wordTaps, reverted: revertedWords,
-                                                neverCorrect: neverCorrectWords, merges: merges, setup: setup)
+                                                neverCorrect: neverCorrectWords, merges: merges, retroactive: merges,
+                                                allCapitals: typing.shift == .capsLock || autocapitalization() == .allCharacters,
+                                                autocapitalization: autocapitalization(), setup: setup)
+            rivals = review?.rivals ?? []
             guard let review, let correction = review.correction else {
-                let edit = resolve(action, before: before, at: timestamp)
+                let edit = resolve(action, before: before, at: timestamp, point: point)
                 // A key that deletes (a double space's period) follows a space, never a word; kept for safety.
                 if let review, edit.deletes == 0, text.hasSuffix(review.typed) {
                     offered = (review, edit.text, SwipeEditContext(reading: proxyReading, deleted: 0, inserted: edit.text,
@@ -973,7 +985,7 @@ final class KeyboardEditor {
                 return (edit.deletes, [edit.text])
             }
             let corrected = String(text.dropLast(correction.typed.count)) + correction.replacement
-            let edit = resolve(action, before: corrected, at: timestamp)
+            let edit = resolve(action, before: corrected, at: timestamp, point: point)
             guard edit.deletes == 0 else { return (edit.deletes, [edit.text]) }
             let context = SwipeEditContext(reading: proxyReading, deleted: correction.typed.count,
                                            inserted: correction.replacement + edit.text, before: corrected + edit.text)
@@ -981,9 +993,23 @@ final class KeyboardEditor {
             offered = (review, edit.text, context)
             return (correction.typed.count, [correction.replacement, edit.text])
         }
-        // A space bar tap after a word kept as typed: its point stays with the word it finished, for a merge at the next
-        // commit key (ARCHITECTURE.md, "Word autocorrect", Accidental spaces).
-        if typed, made == nil, action == .space { wordTaps.noteSpace(at: point) }
+        // A space bar tap after a word: its point stays with the word it finished, for a merge at the next commit key, and so
+        // does the word as typed when the space corrected it (ARCHITECTURE.md, "Word autocorrect", Accidental spaces). Not
+        // after a correction across a space: its record owns only the second word, which the text put in does not stand for
+        // ("if them" repaired to "of them"), and after a merge no word is finished (the moved space's "the car" included).
+        if typed, action == .space {
+            if let made {
+                if made.correction.isMerge {
+                    wordTaps.forgetFinished()
+                } else if !made.correction.spansSpace {
+                    wordTaps.noteCorrectedSpace(at: point, typed: made.correction.record, shown: made.correction.replacement)
+                }
+            } else {
+                wordTaps.noteSpace(at: point)
+                // The word kept as typed keeps its rivals for a retroactive repair at the next word.
+                wordTaps.noteRivals(rivals)
+            }
+        }
         guard let offered else { return }
         let review = offered.review
         let showsStrip = action != .returnKey && !review.choices.isEmpty
@@ -997,7 +1023,8 @@ final class KeyboardEditor {
         let placed = recordSwipeEdit(of: witness, offered.context, now: now)
         if showsStrip {
             swipe = (SwipeStrip(candidates: review.choices, inserted: review.inserted), placed,
-                     StripCommit(keyText: offered.keyText, corrected: review.correction?.word))
+                     StripCommit(keyText: offered.keyText, corrected: review.correction?.word,
+                                 offersNeverCorrect: review.correction?.offersNeverCorrect ?? true))
         }
         if armsRevert, let made { pendingRevert = (placed, made.correction) }
         observeShownSwipeEdits(now: now)
@@ -1030,7 +1057,7 @@ final class KeyboardEditor {
         // before the typed one may still be taken back.
         finishedWordAfter = wordTaps.finished == nil ? nil : Self.digest(before: nil, after: document.contextAfter)
         revertedWords.insert(pending.correction.word)
-        offerNeverCorrect(pending.correction.word, typed: pending.correction.typed)
+        if pending.correction.offersNeverCorrect { offerNeverCorrect(pending.correction.word, typed: pending.correction.typed) }
         return true
     }
 
@@ -1101,6 +1128,7 @@ final class KeyboardEditor {
     /// the old geometry, so they become none; its characters stay.
     func layoutChanged() {
         wordTaps.forgetPoints()
+        spaceTap = nil
         // So for the record a revert would restore.
         pendingRevert?.correction.record.forgetPoints()
     }
@@ -1155,6 +1183,7 @@ final class KeyboardEditor {
         let allCapitals = typing.shift == .capsLock || autocapitalization() == .allCharacters
         typingSuggestions = WordAutocorrect.typingStrip(before: before, record: wordTaps, reverted: revertedWords,
                                                         neverCorrect: neverCorrectWords, allCapitals: allCapitals,
+                                                        autocapitalization: autocapitalization(),
                                                         setup: autocorrect())
     }
 
@@ -1388,7 +1417,8 @@ final class KeyboardEditor {
     }
 
     /// What a key does, decided as it is typed. Changes the typing state as the key does.
-    private func resolve(_ action: KeyAction, before: String?, at timestamp: TimeInterval) -> (deletes: Int, text: String) {
+    private func resolve(_ action: KeyAction, before: String?, at timestamp: TimeInterval,
+                         point: TapPoint? = nil) -> (deletes: Int, text: String) {
         switch action {
         case .character(let character):
             let text = typing.text(for: character)
@@ -1396,8 +1426,22 @@ final class KeyboardEditor {
             return (0, text)
         case .space:
             switch typing.spaceEdit(before: before, at: timestamp) {
-            case .space: return (0, " ")
-            case .replaceSpaceWithPeriod: return (1, ". ")
+            case .space:
+                spaceTap = point
+                return (0, " ")
+            case .replaceSpaceWithPeriod:
+                // A second space tapped where a bottom-row letter's tap lands may be that letter ("to buy" typed as
+                // "to  uy"): it is a space, not the double space's period, where autocorrect runs (ARCHITECTURE.md,
+                // "Word autocorrect", Accidental spaces). Not when it lands where the first did: a double tap of the space
+                // bar's top edge is meant.
+                let first = spaceTap
+                spaceTap = nil
+                if let point, let setup = autocorrect(), setup.corrects,
+                   setup.corrector.spaceTapMayBeLetter(x: point.x, y: point.y, keys: setup.keys),
+                   !Self.isSameSpaceTap(point, first, keys: setup.keys) {
+                    return (0, " ")
+                }
+                return (1, ". ")
             }
         case .returnKey:
             typing.didTypeReturn()
@@ -1408,6 +1452,13 @@ final class KeyboardEditor {
         case .shift, .layer, .nextKeyboard:
             return (0, "")
         }
+    }
+
+    /// Whether a double space's second tap landed where its first did, within half a letter pitch: a deliberate double tap.
+    /// False without a first point or a letter pitch.
+    static func isSameSpaceTap(_ second: TapPoint, _ first: TapPoint?, keys: [PlacedKey]) -> Bool {
+        guard let first, let pitch = KeyboardLayout.letterPitch(in: keys) else { return false }
+        return hypot(second.x - first.x, second.y - first.y) < 0.5 * pitch
     }
 
     /// Autocorrect's model loaded (or went): the strip follows the word being typed, or the next words, with it. A word

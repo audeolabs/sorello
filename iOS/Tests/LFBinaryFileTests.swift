@@ -8,6 +8,7 @@ enum LFBinaryFileTests {
             ("headerChecksRunInOrder", testHeaderChecksRunInOrder),
             ("readsLittleEndian", testReadsLittleEndian),
             ("alignedKeepsTheBytes", testAlignedKeepsTheBytes),
+            ("alignedDataIsNeverCopied", testAlignedDataIsNeverCopied),
         ]
     }
 
@@ -59,5 +60,13 @@ enum LFBinaryFileTests {
             let address = aligned.withUnsafeBytes { Int(bitPattern: $0.baseAddress!) }
             TestSupport.expectEqual(address % 8, 0)
         }
+    }
+
+    /// Data already 8-aligned, as every mapped file is, is read in place: `aligned` returns the same bytes, not a copy.
+    private static func testAlignedDataIsNeverCopied() {
+        let data = Data(count: 4096)
+        let address = { (d: Data) in d.withUnsafeBytes { Int(bitPattern: $0.baseAddress!) } }
+        TestSupport.expectEqual(address(data) % 8, 0)
+        TestSupport.expectEqual(address(LFBinaryFile.aligned(data)), address(data))
     }
 }

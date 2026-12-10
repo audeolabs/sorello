@@ -1,12 +1,13 @@
 import Foundation
 
 /// Missed and accidental spaces on the shipped word model (ARCHITECTURE.md, "Word autocorrect", Evaluation of spaces):
-/// 60 invented messages, each boundary typed without its space, with the space bar tapped low as a bottom-row letter, and
-/// each word with a bottom-row letter above the space bar typed with the space bar tapped high for that letter; against
-/// the same messages typed as meant, typos, names, brands and chat spellings that must not be split, and pairs of words
-/// typed with a high space tap that must not be merged. Every case runs the whole commit (`WordAutocorrect.review`) with
-/// taps at the key centres. The test runs only when `SORELLO_AUTOCORRECT_BUNDLE` names a swipe bundle directory and
-/// guards the counts measured on bundle b33. Every message and word list is invented.
+/// 60 invented messages, each boundary typed without its space, with the space bar tapped low as a bottom-row letter, each
+/// word with a bottom-row letter above the space bar typed with the space bar tapped high for that letter, and each word of
+/// four letters or more typed with a space at the space bar's centre inside it; against the same messages typed as meant,
+/// typos, names, brands and chat spellings that must not be split, and pairs of words typed with the space tapped high or
+/// at the centre that must not be merged or have their space moved. Every case runs the whole commit
+/// (`WordAutocorrect.review`) with taps at the key centres. The test runs only when `SORELLO_AUTOCORRECT_BUNDLE` names a
+/// swipe bundle directory and guards the counts measured on bundle b34. Every message and word list is invented.
 enum SpaceEvaluation {
     static var tests: [TestCase] {
         [("missedAndAccidentalSpacesCommitAsExpected", testMissedAndAccidentalSpacesCommitAsExpected)]
@@ -106,11 +107,11 @@ enum SpaceEvaluation {
         "hangry", "adulting", "vibing", "stan", "yeet", "sus", "lowkey", "noob", "pwned", "gg", "ttyl", "omw", "brb", "wyd",
     ]
 
-    /// The counts on bundle b33 (ARCHITECTURE.md, "Word autocorrect", Evaluation of spaces): at least `right` put in as
+    /// The counts on bundle b34 (ARCHITECTURE.md, "Word autocorrect", Evaluation of spaces): at least `right` put in as
     /// meant and at most `wrong` changed otherwise; for the kinds that must stay, at most `wrong` split or merged.
     static let guards: [String: (right: Int, wrong: Int)] = [
-        "omitted": (359, 4), "slipped": (327, 0), "merged": (119, 0),
-        "clean": (0, 0), "typos": (0, 0), "names": (0, 0), "compounds": (0, 2), "slang": (0, 0), "pairs": (0, 0),
+        "omitted": (361, 2), "slipped": (383, 0), "merged": (123, 0), "extra": (829, 0),
+        "clean": (0, 0), "typos": (0, 0), "names": (0, 0), "compounds": (0, 2), "slang": (0, 0), "pairs": (0, 0), "spaced": (0, 0),
     ]
 
     static let keys = KeyboardLayout.keys(for: .letters, metrics: KeyboardMetrics(width: 402, height: KeyboardMetrics.regularHeight),
@@ -130,6 +131,9 @@ enum SpaceEvaluation {
             return (Character(letter), TapPoint(x: key.frame.midX, y: key.frame.y + key.frame.height - 2))
         }
     }
+
+    /// A tap at the space bar's centre: a space typed as meant.
+    static var centreSpace: TapPoint { TapPoint(x: space.midX, y: space.midY) }
 
     /// A tap at the space bar's top edge below `letter`, a bottom-row letter above it: the letter tapped high.
     static func highSpace(below letter: Character) -> TapPoint? {
@@ -156,8 +160,8 @@ enum SpaceEvaluation {
         let review = WordAutocorrect.review(before: text + typed, record: record, reverted: [], merges: previous != nil,
                                             setup: setup)
         guard let correction = review?.correction else { return nil }
-        // A merge replaces both words and the space between them.
-        let merged = correction.typed.contains(" ") && !correction.replacement.contains(" ")
+        // A merge replaces both words and the space between them (and so does a space moved between them).
+        let merged = correction.typed.contains(" ")
         return correction.replacement.lowercased() + (merged && previous != nil ? " (merged)" : "")
     }
 
@@ -202,8 +206,19 @@ enum SpaceEvaluation {
                     let typed = String(letters)
                     count("typos", commit(setup, before: before, typed: typed, points: typed.map(centre)), meant: nil, before + typed)
                 }
-                // A word with a bottom-row letter above the space bar, typed with the space bar tapped high for it.
+                // A word of four letters or more with a space typed inside it, at the space bar's centre.
                 let characters = Array(word)
+                if characters.count >= 4 {
+                    for position in 1 ..< characters.count {
+                        let previous = String(characters[..<position]), rest = String(characters[position...])
+                        // Merged into another word is wrong; a correction of the second part alone is the corrector's own.
+                        let result = commit(setup, before: before, previous: (previous, centreSpace), typed: rest,
+                                            points: rest.map(centre))
+                        count("extra", result?.hasSuffix(" (merged)") == true ? result : nil, meant: word + " (merged)",
+                              before + previous + " " + rest)
+                    }
+                }
+                // A word with a bottom-row letter above the space bar, typed with the space bar tapped high for it.
                 for position in characters.indices.dropFirst().dropLast() {
                     guard let high = highSpace(below: characters[position]) else { continue }
                     let previous = String(characters[..<position]), rest = String(characters[(position + 1)...])
@@ -220,6 +235,9 @@ enum SpaceEvaluation {
                 let slip = word + String(low.letter) + next
                 count("slipped", commit(setup, before: before, typed: slip, points: word.map(centre) + [low.point] + next.map(centre)),
                       meant: word + " " + next, before + slip)
+                // Two words as meant, the space tapped at the space bar's centre: never merged, nor the space moved.
+                let spaced = commit(setup, before: before, previous: (word, centreSpace), typed: next, points: next.map(centre))
+                count("spaced", spaced?.hasSuffix(" (merged)") == true ? spaced : nil, meant: nil, before + word + " " + next)
                 // Two words as meant, the space tapped high under each bottom-row letter: never merged.
                 for (letter, _) in lows {
                     let result = commit(setup, before: before, previous: (word, highSpace(below: letter)!), typed: next,
