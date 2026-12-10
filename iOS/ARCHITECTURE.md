@@ -4423,6 +4423,14 @@ all raised the letters typed right under autocorrect (92.98% to 93.14 to
 5,237 → 5,242 of 5,328 words right, 587 → 591 of 666 sentences exact, nothing
 else changed.
 
+**A capital inside a word** (`SoftTap.typesCapitalInsideWord`). A letter
+tapped with a one-time shift (not Caps Lock) after a letter of the word
+before the caret ("MyS", "AP" + "I") types its nearest key: no prior is read.
+Both priors know lowercase text only, and a capital typed by hand mid-word is
+deliberate (as autocorrect's acronym and inner-capital holds read it). A
+capital at a word's start, and every letter under Caps Lock, is decided as
+any other.
+
 **Predictive keypress** (`TapDecoder.Predictive`; off). An opt-in rule on top
 of the reference's: the centre box centred where a finger aiming at the key
 lands (`isInAimedBox`), only a letter within `reach` (1.65) pitches or the
@@ -4774,7 +4782,12 @@ and no hold stops an apostrophe being put back ("DONT" → "DON'T").
   word in for a word that is not one ("i was ducking" stays), as a
   correction, a split, a merge or a retroactive repair, and the strip never
   offers one for it. A profane word typed is corrected as any other ("fuckin"
-  → "fucking").
+  → "fucking"). A profane word that soft key edges made
+  (`WordAutocorrect.softKeyRestoration`): when a tap of it was re-decided
+  (its point's nearest letter key is not the letter typed) and the nearest
+  keys' letters spell a lexicon word that is not profane ("duck" aimed, the
+  u's edge typed "i"), the commit puts that word in, cased as typed, as a
+  fixed correction (revertible; no hold, merge or repair applies to it).
 - **Merges** need both words free of a hold other than "primed", and never
   merge into profanity.
 

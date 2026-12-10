@@ -20,6 +20,7 @@ enum RetroactiveRepairTests {
             ("aRepairNeedsAKeptOwnedWordBefore", testARepairNeedsAKeptOwnedWordBefore),
             ("minimalPairsOnTheShippedModel", testMinimalPairsOnTheShippedModel),
             ("aReDecidedTapLowersTheKnownMargin", testAReDecidedTapLowersTheKnownMargin),
+            ("profanitySoftKeyEdgesMadeIsTakenBack", testProfanitySoftKeyEdgesMadeIsTakenBack),
             ("aSecondSpaceOnALettersEdgeIsNoPeriod", testASecondSpaceOnALettersEdgeIsNoPeriod),
         ]
     }
@@ -504,6 +505,47 @@ enum RetroactiveRepairTests {
         }
         plain.press(.space)
         TestSupport.expectEqual(plain.corrector.calls.last?.params, plain.params)
+    }
+
+    /// A profane word one of whose taps soft key edges re-decided, where the nearest keys spell a lexicon word that is not
+    /// profane, commits that word, cased as typed, as a correction that can be reverted ("duck" aimed, the u's edge typed
+    /// "i"). Not without a re-decided tap, when the nearest keys spell no lexicon word or profanity too, nor for a word
+    /// reverted or never corrected.
+    private static func testProfanitySoftKeyEdgesMadeIsTakenBack() {
+        let keys = AutocorrectRig.keys
+        func centre(_ letter: Character) -> TapPoint {
+            let frame = keys.first { $0.action == .character(String(letter)) }!.frame
+            return TapPoint(x: frame.midX, y: frame.midY)
+        }
+        let corrector = FakeCorrector([:])
+        corrector.words = ["duck", "dock"]
+        /// `word` typed after `before`, each letter's tap at the centre of the letter `aimed` has in its place.
+        func review(_ word: String, aimed: String, before: String = "the ", reverted: Set<String> = [],
+                    never: Set<String> = []) -> WordAutocorrect.Review? {
+            var record = WordTapRecord()
+            record.startOwned(after: " ")
+            for (letter, target) in zip(word, aimed) {
+                record.edited(deleted: 0, inserted: String(letter), point: centre(Character(target.lowercased())))
+            }
+            return WordAutocorrect.review(before: before + word, record: record, reverted: reverted, neverCorrect: never,
+                                          setup: setup(corrector, keys: keys))
+        }
+        let restored = review("dick", aimed: "duck")
+        TestSupport.expectEqual(restored?.correction?.replacement, "duck")
+        TestSupport.expectEqual(restored?.correction?.typed, "dick")
+        TestSupport.expectEqual(restored?.correction?.word, "dick")
+        TestSupport.expectEqual(restored?.choices.prefix(2), ["dick", "duck"])
+        TestSupport.expectEqual(review("Dick", aimed: "Duck", before: "")?.correction?.replacement, "Duck")
+        TestSupport.expectEqual(review("DICK", aimed: "DUCK", before: "")?.correction?.replacement, "DUCK")
+        TestSupport.expectEqual(review("dicks", aimed: "ducks")?.correction, nil)
+        TestSupport.expectEqual(review("dick", aimed: "dick")?.correction, nil)
+        TestSupport.expectEqual(review("dick", aimed: "dixk")?.correction, nil)
+        TestSupport.expectEqual(review("dick", aimed: "duck", reverted: ["dick"]), nil)
+        TestSupport.expectEqual(review("dick", aimed: "duck", never: ["dick"]), nil)
+        TestSupport.expectEqual(WordAutocorrect.softKeyRestoration(
+            [WordTapRecord.Entry(character: "d", point: centre("d")), WordTapRecord.Entry(character: "o", point: centre("o")),
+             WordTapRecord.Entry(character: "c", point: centre("c")), WordTapRecord.Entry(character: "k", point: centre("k"))][...],
+            typed: "dock", setup: setup(corrector, keys: keys)), nil)
     }
 
     // MARK: Double space

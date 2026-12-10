@@ -242,10 +242,27 @@ enum WordAutocorrect {
 
     /// Whether a tap typed a letter other than its point's nearest letter key (soft key edges re-decided it).
     static func isRedecided(_ entry: WordTapRecord.Entry, keys: [PlacedKey]) -> Bool {
+        nearestLetter(entry, keys: keys).map { $0 != String(entry.character).lowercased() } ?? false
+    }
+
+    /// The lowercase letter of the nearest letter key to a letter tap's point; nil without a point or a letter key there.
+    private static func nearestLetter(_ entry: WordTapRecord.Entry, keys: [PlacedKey]) -> String? {
         guard let point = entry.point, entry.character.isLetter,
               let near = KeyboardLayout.nearestKey(toX: point.x, y: point.y, in: keys),
-              case .character(let letter) = keys[near].action, keys[near].action.letterIndex != nil else { return false }
-        return letter.lowercased() != String(entry.character).lowercased()
+              case .character(let letter) = keys[near].action, keys[near].action.letterIndex != nil else { return nil }
+        return letter.lowercased()
+    }
+
+    /// A profane word that soft key edges made of a word that is not (ARCHITECTURE.md, "Word autocorrect", Profanity): the
+    /// letters of the nearest keys to `entries`' points, lowercase, when `typed` (lowercase) is profane, they differ from it
+    /// (a re-decided tap), and they are a lexicon word that is not profane ("duck" whose u's edge typed "i"). Nil otherwise.
+    static func softKeyRestoration(_ entries: ArraySlice<WordTapRecord.Entry>, typed: String,
+                                   setup: AutocorrectSetup) -> String? {
+        guard profanity.contains(typed) || profanity.contains(Autocorrector.key(of: typed)) else { return nil }
+        let raw = entries.map { nearestLetter($0, keys: setup.keys) ?? String($0.character).lowercased() }.joined()
+        guard raw != typed, !profanity.contains(raw), !profanity.contains(Autocorrector.key(of: raw)),
+              setup.corrector.isWord(raw) else { return nil }
+        return raw
     }
 
     /// The review of the owned word in `record` at a commit key, or nil to commit it as typed without asking the
@@ -256,9 +273,10 @@ enum WordAutocorrect {
     /// (`neverCorrect`) or a chat word (`chatWords`). A word with a hold (`CorrectionHold`: `allCapitals` for Caps Lock,
     /// `autocapitalization` the field's) stays as typed with the correction offered (a day or month name's capital
     /// excepted for a name), and nothing brings in profanity for another word (`introducesProfanity`); fixed
-    /// corrections are made regardless. With `retroactive` (the proxy shows the word before this one, its space and this
-    /// word, as for a merge), a retroactive repair of the word before (`repair`) when this word is kept as typed; a merge
-    /// wins over it.
+    /// corrections are made regardless, and so is a profane word soft key edges made of one that is not
+    /// (`softKeyRestoration`). With `retroactive` (the proxy shows the word before this one, its space and this word, as
+    /// for a merge), a retroactive repair of the word before (`repair`) when this word is kept as typed; a merge wins over
+    /// it.
     static func review(before: String, record: WordTapRecord, reverted: Set<String>, neverCorrect: Set<String> = [],
                        merges: Bool = false, retroactive: Bool = false, allCapitals: Bool = false,
                        autocapitalization: AutocapitalizationMode = .sentences, setup: AutocorrectSetup?) -> Review? {
@@ -283,6 +301,7 @@ enum WordAutocorrect {
         let split = allowedSplit(reviewed.split, typed: word)
         let modelled = split ?? reviewed.correction
         let fixed = fixedCorrection(lowered, context: context)
+            ?? softKeyRestoration(entries[found.word], typed: lowered, setup: setup)
         let changes = fixed == nil && !modelled.isEmpty && modelled != lowered
         // Profanity for another word: neither put in nor offered.
         let profane = changes && introducesProfanity(modelled, typed: lowered)

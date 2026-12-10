@@ -13,15 +13,19 @@ enum SoftTap {
     /// text a tapped letter would follow, `KeyboardEditor.tapPriorContext`) read only for a tap outside the centre box, the
     /// prior from `prior` (its cache bound to the field by the caller) mixed with `words`' next letters (`fused`), and the
     /// recent surprise from `prior` alone. Without `words`, or where no lexicon form continues the word, the prior is the
-    /// character model's.
+    /// character model's. `shift` is the shift a letter tapped now types with: a capital typed with a one-time shift inside
+    /// a word ("MyS", "APIs"; `typesCapitalInsideWord`) is typed as aimed, the nearest key, as the priors know lowercase
+    /// text only; a capital at a word's start and Caps Lock's are decided as any letter.
     static func resolve(_ action: KeyAction, x: Double, y: Double, keys: [PlacedKey], pitch: Double?, decoder: TapDecoder,
-                        prior: inout TapPrior, context: () -> String, words: () -> WordCorrecting?,
+                        prior: inout TapPrior, context: () -> String, words: () -> WordCorrecting?, shift: ShiftMode = .off,
                         wordWeight: Double = SoftTap.wordWeight) -> KeyAction {
         var prepared: TapPrior.PreparedContext?
         return decoder.resolve(
             action, x: x, y: y, keys: keys, pitch: pitch,
             logPrior: {
                 let text = context()
+                // No prior: the decoder keeps the nearest key.
+                guard !typesCapitalInsideWord(shift: shift, before: text) else { return nil }
                 let p = TapPrior.prepare(context: text)
                 prepared = p
                 let characters = prior.logProbs(for: p)
@@ -31,6 +35,13 @@ enum SoftTap {
             },
             surprise: { prepared.map { prior.surprise(for: $0) } ?? 0 }
         )
+    }
+
+    /// Whether a letter tapped now, after `text`, is a capital typed inside a word: a one-time shift (not Caps Lock), and a
+    /// letter in the word before the caret.
+    static func typesCapitalInsideWord(shift: ShiftMode, before text: String) -> Bool {
+        guard shift == .once else { return false }
+        return text.reversed().prefix { WordTapRecord.isWordCharacter($0) }.contains(where: \.isLetter)
     }
 
     /// The mixture of the character prior and the word prior, column by column, in log space:

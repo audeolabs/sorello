@@ -13,6 +13,7 @@ enum PredictiveTapTests {
             ("theWordBeingTypedIsSplitFromItsSentence", testTheWordBeingTypedIsSplitFromItsSentence),
             ("nextLettersComeFromTheFormsThatContinueTheWord", testNextLettersComeFromTheFormsThatContinueTheWord),
             ("aSoftTapMixesTheWordPriorOffCentreOnly", testASoftTapMixesTheWordPriorOffCentreOnly),
+            ("aCapitalInsideAWordTypesItsNearestKey", testACapitalInsideAWordTypesItsNearestKey),
         ]
     }
 
@@ -218,5 +219,38 @@ enum PredictiveTapTests {
                                                 logPrior: alone.logProbs(context: "hello zq"), surprise: 0))
         // A uniform word prior at full weight: the touch decides.
         TestSupport.expectEqual(tap(w.x + 1, w.midY, after: "ho", weight: 1, words: words), .character("w"))
+    }
+
+    /// A letter tapped with a one-time shift after a letter of the word ("MyS", "AP" + "I") types its nearest key, with no
+    /// prior read; at a word's start, under Caps Lock or without shift, the priors decide as before.
+    private static func testACapitalInsideAWordTypesItsNearestKey() {
+        TestSupport.expect(SoftTap.typesCapitalInsideWord(shift: .once, before: "My"), "MyS")
+        TestSupport.expect(SoftTap.typesCapitalInsideWord(shift: .once, before: "use the AP"), "API")
+        TestSupport.expect(SoftTap.typesCapitalInsideWord(shift: .once, before: "don'"), "an apostrophe in the word")
+        TestSupport.expect(!SoftTap.typesCapitalInsideWord(shift: .once, before: ""), "the field's start")
+        TestSupport.expect(!SoftTap.typesCapitalInsideWord(shift: .once, before: "hi. "), "a sentence's start")
+        TestSupport.expect(!SoftTap.typesCapitalInsideWord(shift: .once, before: "'"), "no letter yet")
+        TestSupport.expect(!SoftTap.typesCapitalInsideWord(shift: .capsLock, before: "AP"), "Caps Lock")
+        TestSupport.expect(!SoftTap.typesCapitalInsideWord(shift: .off, before: "ap"), "no shift")
+        let model = model()
+        let decoder = TapDecoder(touch: .standard, rule: TapDecoder.Rule(centre: 0.6, margin: 3, maxSurprise: nil))
+        let words = FakeCorrector([:])
+        var wantsQ = [Double](repeating: -.infinity, count: 27)
+        wantsQ[16] = 0
+        words.letters["wor"] = wantsQ
+        words.letters[""] = wantsQ
+        let w = frame(.character("w"))
+        var asked = 0
+        func tap(after text: String, shift: ShiftMode) -> KeyAction {
+            var prior = TapPrior(model: model, surpriseWindow: 8, reading: .rolling)
+            return SoftTap.resolve(.character("w"), x: w.x + 1, y: w.midY, keys: keys, pitch: nil, decoder: decoder,
+                                   prior: &prior, context: { text }, words: { asked += 1; return words }, shift: shift,
+                                   wordWeight: 1)
+        }
+        TestSupport.expectEqual(tap(after: "hello wor", shift: .once), .character("w"))
+        TestSupport.expectEqual(asked, 0)
+        TestSupport.expectEqual(tap(after: "hello wor", shift: .capsLock), .character("q"))
+        TestSupport.expectEqual(tap(after: "hello wor", shift: .off), .character("q"))
+        TestSupport.expectEqual(tap(after: "hello ", shift: .once), .character("q"))
     }
 }

@@ -309,7 +309,8 @@ final class KeyboardInput: KeyAreaViewDelegate {
     }
 
     /// The key a soft tap types: the nearest key, unless `TapDecoder` re-decides it from the prior (`SoftTap`: the
-    /// tap prior's rolling reading, mixed with autocorrect's word prior where it corrects the field). The
+    /// tap prior's rolling reading, mixed with autocorrect's word prior where it corrects the field; never for a capital
+    /// typed with a one-time shift inside a word). The
     /// context is the text before the cursor as the editor knows it, own edits the proxy has not shown yet
     /// included, plus the space owed after a swiped word (`KeyboardEditor.tapPriorContext`), under the bundle's
     /// rule. The prior's cache is bound to the current field first, and a tap bound to another identified field
@@ -330,7 +331,8 @@ final class KeyboardInput: KeyAreaViewDelegate {
         // The word-aware prior only where autocorrect would correct the word.
         return SoftTap.resolve(action, x: x, y: y, keys: keyArea.letterKeys, pitch: keyArea.letterPitch, decoder: decoder,
                                prior: &prior, context: { editor.tapPriorContext(now: now) },
-                               words: { autocorrectSetup().flatMap { $0.corrects ? $0.corrector : nil } })
+                               words: { autocorrectSetup().flatMap { $0.corrects ? $0.corrector : nil } },
+                               shift: editor.typing.shift)
     }
 
     // MARK: Word autocorrect
