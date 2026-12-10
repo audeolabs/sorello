@@ -44,3 +44,18 @@ swift run sorello-transcribe --model /path/to/bundle --store /tmp/model-store sp
 `make check` needs no model. The first load at a new store path compiles the model for the Neural Engine and can take
 a few minutes; later loads from the same path are quick. On a Mac without a Neural Engine, and with `--cpu`, nothing is
 compiled, so there is no such wait. Changing the model, or the pin, is the owner's decision.
+
+## Voice isolation models (Mac Labs)
+
+`voice-isolation.lock.json` is a separate pin for the optional Mac Labs "Only my voice" models
+(`pyannote_segmentation.mlmodelc`, `speaker_encoder.mlmodelc`, `MossFormer2_SS_16K.mlmodelc`, and the AS-Norm cohort).
+They are never part of the standard speech model download, the standard app bundle, or the iPhone app: the Mac app
+downloads them into `Application Support/<bundle id>/VoiceIsolationModels/<manifest_sha256>` only when the user clicks
+Download in Labs, using the same pin-verified transport as `model.lock.json`. Their notices and licences are in
+`Resources/VoiceIsolationNotices`.
+
+To package compiled models into a `macos26/` bundle and compute its `manifest_sha256` and `bytes`:
+
+```sh
+python3 scripts/package-voice-isolation-bundle.py /path/to/models /path/to/output
+```

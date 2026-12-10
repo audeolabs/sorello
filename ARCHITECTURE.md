@@ -93,6 +93,7 @@ Sendable` without a comment that says which lock or queue makes it safe.
 | `SorelloCommand` | macOS | `FileTranscription`, `SpeechEngine`, `Persistence`, `DictionaryKit`, `TextRules`, `DictationCore` | The `sorello` command: its arguments, finding its app and that app's model and saved rules, its output and exit status |
 | `sorello-command` | executable | `SorelloCommand` | `main` only. Shipped in the app as `Contents/Helpers/sorello` (section 10, "The command") |
 | `ScreenNotes` | pure, Mac only | nothing | Screen notes' rules: marks, keyframes, the summary and the manifest (section 14) |
+| `VoiceIsolation` | macOS | `DictationCore` | Experimental Labs "Only my voice" pipeline: speaker segmentation, voice profile and AS-Norm scoring, streaming overlap separation, speech-engine wrapper, and Core ML runtime (not linked by the iPhone app) |
 | `sorello-transcribe` | executable | `SpeechEngine` | For verification only, never shipped: transcribes files with a model bundle given directly, and downloads the model as the app does |
 
 Rules the compiler enforces through the package graph:
@@ -940,6 +941,13 @@ moved or written over, and its store works without it until it opens.
 
 - **Screen notes**: `ScreenNotes/`, one folder per note, the newest 20
   (section 14).
+- **Voice isolation (Mac Labs)**: `voice-profile.json` (`0600`, excluded
+  from backup: the enrolled voice anchor, per-microphone ring buffer, and
+  optional 72-hour temporary adjustment; never stores audio) and
+  `VoiceIsolationModels/` (manually placed models) plus
+  `VoiceIsolationModels/Pinned/` (the pin-verified downloaded bundle's
+  `ModelStore`, kept outside `Models/` so speech-model garbage collection
+  never touches it).
 
 ## 8. Look and motion
 
@@ -1140,6 +1148,30 @@ which `SorelloSnapshots` writes.
     spellings at all. Spellings already saved stay in `dictionary.json`,
     kept by every edit but deleting their word, for when the experiment is
     on again.
+  - *Only my voice* (`onlyMyVoice`, with sub-setting
+    `separateOverlappingVoices`, default on): Mac-only speaker isolation
+    wrapping only live dictation's `SessionPorts.speech` (never file
+    transcription, screen notes, Run Log retries, or crash recovery).
+    Models download from `voice-isolation.lock.json` only on explicit user
+    action and verify per-file SHA-256 and regular-file bounds under the
+    store lock before loading (same same-user TOCTOU threat model as the
+    speech model); runtime load order is dev-only
+    `SORELLO_VOICE_ISOLATION_DIR` override (ignored in nightly/release
+    builds), verified pinned store, manual `VoiceIsolationModels/`, then
+    app bundle resources. Enrollment records up to 10 s (Finish Early
+    from 4 s), yields to any live dictation, screen note, Escape, system
+    interruption, or main-window close, and discards audio immediately.
+    A suppressed dictation with at least 0.8 s of speech is kept in RAM
+    only (never on disk) for at most 90 s and replaces the session's
+    "Nothing heard" with an offer on the pill (`Transcribe Anyway`,
+    `That Was Me (72 h)`, `Dismiss`), ranked between dictionary
+    suggestions and screen-note notices. Clearing the Run Log, starting a
+    new dictation, turning the experiment off, or quitting drops held
+    audio immediately. Recovered insertion runs directly through the
+    unwrapped engine and inserter outside `reduce` (an intentional
+    exception to the single-state-machine rule so live dictation state
+    stays untouched). Profile adaptation learns from a correlated
+    dictation only when that dictation is pasted, never when discarded.
 - **Setup**: welcome, the speech model, microphone, Accessibility,
   shortcut, and a live test. The model's step is there only when the
   model is not on the Mac as setup opens, or when setup, already open,
@@ -1244,24 +1276,26 @@ version are read from the bundle, never written in code.
 
 A reviewer checks every change against these.
 
-1. Two connections: the model and updates. Sorello opens a network
+1. Two connections: the models and updates. Sorello opens a network
    connection to download its speech model (section 5, "Getting the
-   model"), only when the user asks for it, and to check its update feed
-   and download an update (section 6, "Updates"). Neither sends anything
-   about the user, the Mac or what was dictated: the server learns the
-   address the request came from, which build of the model was asked for
-   and, for an update, the app's name and version. Nothing downloaded is
-   used before it is verified: the model against the pin's SHA-256, an
-   update against the signing key in the app. `URLSession` is named in
+   model"), or the optional Mac Labs voice-isolation models from
+   `Models/voice-isolation.lock.json`, only when the user asks for each
+   one, and to check its update feed and download an update (section 6,
+   "Updates"). Neither sends anything about the user, the Mac or what was
+   dictated: the server learns the address the request came from, which
+   build of the model was asked for and, for an update, the app's name
+   and version. Nothing downloaded is used before it is verified: each
+   model bundle against its pin's SHA-256 and every file in its manifest,
+   an update against the signing key in the app. `URLSession` is named in
    one source file, `Sources/SpeechEngine/ModelDownloader.swift`, which
    is compiled for the Mac only: the iPhone app opens no connection and
    holds no networking code (section 13). An update's connections are
    Sparkle's, which one source file imports,
    `Sources/SorelloApp/Adapters/SparkleUpdater.swift`. No other source
-   opens a connection, and no source names a host: the model's address
-   is in `Models/model.lock.json` and the feeds' are in
-   `Config/identity.conf`. The `sorello` command opens none: it never
-   downloads the model, and links no updater.
+   opens a connection, and no source names a host: model addresses are in
+   `Models/model.lock.json` and `Models/voice-isolation.lock.json`, and
+   the feeds' are in `Config/identity.conf`. The `sorello` command opens
+   none: it never downloads any model, and links no updater.
 2. No content in logs. Diagnostics go through one type, `Diagnostics`,
    whose events are a compile-time name and numbers. `print`, `NSLog`,
    `os_log` and `Logger` are not used elsewhere in `Sources`, except in
@@ -1275,7 +1309,10 @@ A reviewer checks every change against these.
    one at a time. A file transcribed on the Transcribe screen or by the
    command is read where it is, and its text is held in memory only
    (section 5, "Transcribing a file"). Clearing the Run Log deletes its own and makes the app forget the last
-   dictation and any audio kept for a correction suggestion. What a
+   dictation and any audio kept for a correction suggestion. Labs'
+   "Only my voice" stores only speaker embeddings (never raw audio) in
+   `Application Support/<bundle id>/voice-profile.json` (`0600`, excluded
+   from backup); Forget My Voice deletes it. What a
    destination app, a backup or a clipboard manager keeps is outside
    Sorello's control.
 4. Accessibility is used to post the paste, read the 16 units around the
@@ -1347,7 +1384,13 @@ Review does.
   (section 5). `SORELLO_MODEL_DIR` is for a build that should carry the
   model and never download it. It points at a local copy; the build
   checks that copy's manifest against the pin's builds and every file
-  against the manifest before copying it in, and fails otherwise.
+  against the manifest before copying it in, and fails otherwise. The
+  optional Mac Labs voice-isolation models have a separate pin
+  (`Models/voice-isolation.lock.json`), separate notices
+  (`Resources/VoiceIsolationNotices`), and a separate store
+  (`Application Support/<bundle id>/VoiceIsolationModels`): they are
+  never in the standard app bundle, the standard speech model download,
+  or the iPhone app, and download only when the user asks in Labs.
 - A bundled app loads its fonts, icon, pin and notices only from its own
   bundle, and its model only from the store. The repository's `Resources`
   directory and the `SORELLO_RESOURCES` override are used only by tests

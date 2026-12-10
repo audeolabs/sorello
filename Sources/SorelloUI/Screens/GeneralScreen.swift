@@ -210,11 +210,7 @@ struct ModelRow: View {
     private var trailing: some View {
         switch status {
         case .ready:
-            HStack(spacing: 6) {
-                StatusIndicator(.ready)
-                Text("Ready").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.ink)
-            }
-            .accessibilityHidden(true)
+            ModelReadyBadge()
         case .preparing:
             HStack(spacing: 8) {
                 GlacierBar().frame(width: 72)
@@ -228,27 +224,13 @@ struct ModelRow: View {
                     .buttonStyle(PrimaryButtonStyle(size: .compact))
                     .accessibilityHint(StatusLine.Remedy.retryModel.hint)
             }
-        case .notDownloaded(.notStarted):
-            Button(String(localized: "Download"), action: actions.downloadModel)
-                .buttonStyle(PrimaryButtonStyle(size: .compact))
-                .accessibilityHint(String(localized: "Downloads the speech model from Hugging Face"))
-        case .notDownloaded(.downloading(let received, let size)):
-            HStack(spacing: 10) {
-                GlacierBar(fraction: ModelSize.fraction(received: received, of: size)).frame(width: 72)
-                Button(String(localized: "Cancel"), action: actions.cancelDownload)
-                    .buttonStyle(QuietButtonStyle())
-                    .accessibilityHint(String(localized: "Stops the download. Starting it again goes on from here."))
-            }
-        case .notDownloaded(.failed):
-            HStack(spacing: 10) {
-                StatusIndicator(.problem)
-                Button(String(localized: "Try Again"), action: actions.downloadModel)
-                    .buttonStyle(PrimaryButtonStyle(size: .compact))
-                    .accessibilityHint(String(localized: "Downloads the speech model again, from where it stopped"))
-            }
-        case .notDownloaded(.unavailable):
-            StatusIndicator(.problem)
-                .accessibilityHidden(true)
+        case .notDownloaded(let download):
+            ModelDownloadTrailing(
+                status: download,
+                hints: (download: String(localized: "Downloads the speech model from Hugging Face"),
+                        cancel: String(localized: "Stops the download. Starting it again goes on from here."),
+                        retry: String(localized: "Downloads the speech model again, from where it stopped")),
+                download: actions.downloadModel, cancel: actions.cancelDownload)
         }
     }
 
@@ -296,6 +278,55 @@ nonisolated enum ModelDownloadWords {
 
     /// No build of the model fits this Mac.
     static var unavailable: String { String(localized: "There is no speech model for this Mac yet.") }
+}
+
+/// A loaded model, at the end of its row in General and in Labs.
+struct ModelReadyBadge: View {
+    var body: some View {
+        HStack(spacing: 6) {
+            StatusIndicator(.ready)
+            Text("Ready").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.ink)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// The end of a model's row while the model is not downloaded, in General and in Labs: Download, how much has arrived
+/// with Cancel, why it stopped with Try Again, or the problem sign when there is no build for this Mac. `hints` tell
+/// VoiceOver what Download, Cancel and Try Again do, when the row has more to say than their words.
+struct ModelDownloadTrailing: View {
+    let status: ModelDownloadStatus
+    /// Cancel's size: regular in General, compact beside Labs' other compact buttons.
+    var cancelSize = ButtonSize.regular
+    var hints: (download: String, cancel: String, retry: String)?
+    let download: () -> Void
+    let cancel: () -> Void
+
+    var body: some View {
+        switch status {
+        case .notStarted:
+            Button(String(localized: "Download"), action: download)
+                .buttonStyle(PrimaryButtonStyle(size: .compact))
+                .accessibilityHint(hints?.download ?? "")
+        case .downloading(let received, let size):
+            HStack(spacing: 10) {
+                GlacierBar(fraction: ModelSize.fraction(received: received, of: size)).frame(width: 72)
+                Button(String(localized: "Cancel"), action: cancel)
+                    .buttonStyle(QuietButtonStyle(size: cancelSize))
+                    .accessibilityHint(hints?.cancel ?? "")
+            }
+        case .failed:
+            HStack(spacing: 10) {
+                StatusIndicator(.problem)
+                Button(String(localized: "Try Again"), action: download)
+                    .buttonStyle(PrimaryButtonStyle(size: .compact))
+                    .accessibilityHint(hints?.retry ?? "")
+            }
+        case .unavailable:
+            StatusIndicator(.problem)
+                .accessibilityHidden(true)
+        }
+    }
 }
 
 /// The microphone permission, its state in words, and the button that fixes it. Only a denied permission has a line

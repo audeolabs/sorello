@@ -68,6 +68,11 @@ struct ScientificUnitsLabTests {
         #expect(Lab.all.first?.setting == \SettingsStore.spokenUnits)
     }
 
+    @Test func onlyMyVoiceIsTheThirdExperiment() {
+        #expect(Lab.all.map(\.experiment.id) == ["spokenUnits", "soundsLike", LabsVoiceIsolationState.experimentID])
+        #expect(Lab.all.last?.setting == \SettingsStore.onlyMyVoice)
+    }
+
     @Test func aDictationWritesUnitsAsSymbolsOnlyWhileTheExperimentIsOn() throws {
         let suite = try TemporaryDefaults()
         let settings = SettingsStore(defaults: suite.defaults)
@@ -85,8 +90,8 @@ struct ScientificUnitsLabTests {
 @MainActor
 struct SoundsLikeLabTests {
     @Test func soundsLikeIsTheSecondExperiment() {
-        #expect(Lab.all.map(\.experiment.id) == ["spokenUnits", "soundsLike"])
-        #expect(Lab.all.last?.setting == \SettingsStore.soundsLike)
+        #expect(Lab.all.prefix(2).map(\.experiment.id) == ["spokenUnits", "soundsLike"])
+        #expect(Lab.all.dropFirst().first?.setting == \SettingsStore.soundsLike)
     }
 
     @Test func theEngineAndTheScreenFollowTheSwitch() async throws {

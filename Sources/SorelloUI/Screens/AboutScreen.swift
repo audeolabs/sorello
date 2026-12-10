@@ -52,21 +52,21 @@ public final class AboutModel {
     }
 }
 
-/// About's promise, in words that are true of an app that downloads its speech model (ARCHITECTURE.md, section 9,
-/// invariant 1): what is said stays on the Mac, and the app connects only for that download and, in a build that can
-/// update itself, to check for a newer version.
+/// About's promise, in words that are true of an app that downloads its speech model and, for Labs, its voice models
+/// (ARCHITECTURE.md, section 9, invariant 1): what is said stays on the Mac, and the app connects only for those
+/// downloads and, in a build that can update itself, to check for a newer version.
 nonisolated enum AboutCopy {
     /// The promise.
     static var privacyTitle: String { String(localized: "Nothing you say leaves this Mac.") }
 
-    /// What stays on the Mac, and the connections the app makes: the model's download, and the check for a newer
+    /// What stays on the Mac, and the connections the app makes: the models' downloads, and the check for a newer
     /// version when `checksForUpdates`.
     static func privacyDetail(appName: String, checksForUpdates: Bool = false) -> String {
         if checksForUpdates {
-            return String(localized: "Speech is recognised here, and the Run Log, the dictionary and your settings stay here. \(appName) connects to the network only to download its speech model and to check for a newer version of itself.",
+            return String(localized: "Speech is recognised here, and the Run Log, the dictionary and your settings stay here. \(appName) connects to the network only to download its models and to check for a newer version of itself.",
                           comment: "About, in a build that updates itself: the app's name")
         }
-        return String(localized: "Speech is recognised here, and the Run Log, the dictionary and your settings stay here. \(appName) connects to the network only to download its speech model.",
+        return String(localized: "Speech is recognised here, and the Run Log, the dictionary and your settings stay here. \(appName) connects to the network only to download its models.",
                       comment: "About: the app's name")
     }
 }

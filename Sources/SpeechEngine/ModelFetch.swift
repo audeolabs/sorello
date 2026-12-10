@@ -83,6 +83,22 @@ struct ModelFetch: Sendable {
         if outcome.0 == .cancelled && watch.wasSilent { outcome.0 = .failed(.connection) }
         return outcome
     }
+
+    /// The files `manifest` lists, in a fixed order, or nil if any path is unsafe or any digest is not a SHA-256.
+    static func manifestFiles(in manifest: Data) -> [(path: String, digest: String)]? {
+        guard let object = try? JSONSerialization.jsonObject(with: manifest) as? [String: Any],
+              let files = object["files"] as? [String: String], !files.isEmpty else {
+            return nil
+        }
+        for (path, digest) in files {
+            guard ModelPin.isRelativePath(path), ModelPin.isDigest(digest), path != ModelPin.manifestName,
+                  !path.hasSuffix(partSuffix),
+                  !path.split(separator: "/").contains(where: { $0.hasPrefix(".sorello") }) else {
+                return nil
+            }
+        }
+        return files.sorted { $0.key < $1.key }.map { (path: $0.key, digest: $0.value) }
+    }
 }
 
 /// Why a step stopped the run.
@@ -138,21 +154,10 @@ private final class Run {
         }
     }
 
-    /// The files the manifest lists, in a fixed order. A path that is absolute, leaves the build's directory, or
-    /// could be taken for the store's own bookkeeping is refused, and so is a digest that is not a SHA-256.
+    /// The files the manifest lists, in a fixed order.
     static func files(in manifest: Data) throws -> [(path: String, digest: String)] {
-        guard let object = try? JSONSerialization.jsonObject(with: manifest) as? [String: Any],
-              let files = object["files"] as? [String: String], !files.isEmpty else {
-            throw Stop.failed(.check)
-        }
-        for (path, digest) in files {
-            guard ModelPin.isRelativePath(path), ModelPin.isDigest(digest), path != ModelPin.manifestName,
-                  !path.hasSuffix(ModelFetch.partSuffix),
-                  !path.split(separator: "/").contains(where: { $0.hasPrefix(".sorello") }) else {
-                throw Stop.failed(.check)
-            }
-        }
-        return files.sorted { $0.key < $1.key }.map { (path: $0.key, digest: $0.value) }
+        guard let files = ModelFetch.manifestFiles(in: manifest) else { throw Stop.failed(.check) }
+        return files
     }
 
     // MARK: - One file

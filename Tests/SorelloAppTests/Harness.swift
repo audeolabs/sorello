@@ -8,6 +8,7 @@ import SorelloUI
 import SpeechEngine
 import Synchronization
 import Testing
+import VoiceIsolation
 @testable import SorelloApp
 
 // Fakes for every adapter the composition is built from. None of them touches the keyboard, the pasteboard, the
@@ -40,6 +41,11 @@ final class FakeCapture: AudioCapturing {
 
     var starts: Int { current.withLock { $0.count } }
 
+    /// Sends `event` from the newest capture, as the microphone would.
+    func send(_ event: CaptureEvent) {
+        current.withLock { $0.last }?.continuation.yield(event)
+    }
+
     /// Delivers `seconds` of quiet speech-like audio to the newest capture.
     func deliver(seconds: Double, at time: TimeInterval) {
         let samples = (0..<Int(seconds * AudioFormat.sampleRate)).map { Float(sin(Double($0) * 0.05) * 0.2) }
@@ -62,6 +68,7 @@ final class FakeInserter: AppInserting {
         var sequenceOutcome: PasteSequenceOutcome = .pasted
         var holdsSequence = false
         var sequenceWaiters: [CheckedContinuation<Void, Never>] = []
+        var failure: InsertionFailure?
     }
 
     private let state = Mutex(State())
@@ -72,12 +79,20 @@ final class FakeInserter: AppInserting {
     }
     var composed: [ComposedInsertion] { state.withLock { $0.composed } }
     var idleWaits: Int { state.withLock { $0.idleWaits } }
+    /// What every insertion fails with, once composed; nil pastes.
+    var failure: InsertionFailure? {
+        get { state.withLock { $0.failure } }
+        set { state.withLock { $0.failure = newValue } }
+    }
 
     func insert(restoreClipboard: Bool,
                 compose: @escaping @Sendable (InsertionDestination) async -> ComposedInsertion) async -> InsertionOutcome {
         let destination = self.destination
         let insertion = await compose(destination)
-        state.withLock { $0.composed.append(insertion) }
+        if let failure = state.withLock({ state in
+            state.composed.append(insertion)
+            return state.failure
+        }) { return .failed(failure) }
         if case .clipboard(let reason) = destination { return .leftOnClipboard(reason) }
         return insertion.text.isEmpty && !insertion.pressEnter ? .nothingToInsert : .inserted
     }
@@ -327,26 +342,29 @@ final class Harness {
 
     /// `model`: a model directory for the vocabulary (`makeModelDirectory`); without one the dictionary cannot be
     /// edited and nothing is kept for a suggestion. `fontLicence`: where the app says the display font's licence is;
-    /// `thirdPartyNotices`: where it says its notices file is.
+    /// `thirdPartyNotices`: where it says its notices file is; `modelNoticesDirectory` and
+    /// `voiceIsolationNoticesDirectory`: where it says the models' notices are.
     /// `compute`: where the fake engine says it runs.
     /// `download`: the model's download, when the app has a pin; `readiness`: the engine's at launch.
     /// `microphone`: the microphone's permission, granted unless a test needs to ask.
     /// `updater`: the app's updater, in a build with an update feed; none otherwise.
     /// `microphones`: the input devices the platform lists, and their changes.
     init(directory: URL, defaults: UserDefaults, model: URL? = nil, trusted: Bool = true, fontLicence: URL? = nil,
-         thirdPartyNotices: URL? = nil,
+         thirdPartyNotices: URL? = nil, modelNoticesDirectory: URL? = nil, voiceIsolationNoticesDirectory: URL? = nil,
          compute: SpeechCompute = .neuralEngine, download: FakeDownload? = nil, readiness: EngineReadiness = .ready,
          microphone: any MicrophoneAuthorizing = GrantedMicrophone(), updater: FakeUpdater? = nil,
          microphones: any MicrophoneListing = FakeMicrophones(), screenNotes: ScreenNotePlatform? = nil,
-         clock: ManualClock = ManualClock(),
+         clock: ManualClock = ManualClock(), voiceIsolation: VoiceIsolationDependencies? = nil,
          keyboard: @escaping @MainActor () -> ShortcutFormatter = { ShortcutFormatter(layout: NoKeys()) }) {
         self.clock = clock
         let trust = FakeTrust(trusted)
         self.trust = trust
         speech = FakeSpeech(compute: compute, readiness: readiness)
         let info = AppInfo(name: "Sorello Test", version: "0.0.1", build: "1", modelDirectory: model,
-                           modelName: model.flatMap(AppInfo.modelName(in:)), thirdPartyNotices: thirdPartyNotices,
-                           fontLicence: fontLicence)
+                           modelName: model.flatMap(AppInfo.modelName(in:)),
+                           modelNoticesDirectory: modelNoticesDirectory,
+                           voiceIsolationNoticesDirectory: voiceIsolationNoticesDirectory,
+                           thirdPartyNotices: thirdPartyNotices, fontLicence: fontLicence)
         let system = self.system
         let platform = AppPlatform(
             capture: capture, microphone: microphone, frontmostApp: frontmost, inserter: inserter,
@@ -358,7 +376,7 @@ final class Harness {
         let speech = self.speech
         app = AppComposition(info: info, storage: AppStorage(paths: AppPaths(root: directory), defaults: defaults),
                              platform: platform, speech: { _ in speech }, download: download, updater: updater,
-                             pill: pill, levels: LevelFeed(), screenNotes: screenNotes)
+                             pill: pill, levels: LevelFeed(), screenNotes: screenNotes, voiceIsolation: voiceIsolation)
         windows = WindowModels(app: app)
     }
 

@@ -7,6 +7,9 @@
 #                         in Config/identity.conf
 #   SORELLO_MODEL_DIR     a local copy of a build the pin lists, for an app that carries the model and never
 #                         downloads it. Without it the app downloads its model when it is set up
+#   SORELLO_BUNDLE_VOICE_MODELS_DIR
+#                         dev builds only: local directory of compiled voice-isolation models to bundle for offline
+#                         development testing. Rejected on nightly and release builds
 #   CODESIGN_IDENTITY     default "-" (ad hoc). A signature made with a certificate carries Apple's timestamp,
 #                         which is fetched from Apple while signing. Sparkle's framework, its installer and its
 #                         helper app are signed with the same identity, inside out, before the app
@@ -62,19 +65,24 @@ BUILD_DIR=${BUILD_DIR:-build}
 CODESIGN_IDENTITY=${CODESIGN_IDENTITY:--}
 APP="$BUILD_DIR/$NAME.app"
 
-# The pin ships in every app: the app downloads the build it lists for the Mac it runs on. A pin that does not read
-# here would not read in the app either.
-/usr/bin/python3 - Models/model.lock.json <<'PY'
+# The pins ship in every Mac app: model.lock.json for the standard speech model, and voice-isolation.lock.json for the
+# optional Labs "Only my voice" download (Mac-only, never in the standard download bundle or iPhone app).
+/usr/bin/python3 - Models/model.lock.json Models/voice-isolation.lock.json <<'PY'
 import json, re, sys
 
-try:
-    pin = json.load(open(sys.argv[1]))
-    builds = pin["builds"]
-    assert isinstance(pin["model"], str) and pin["source"].startswith("https://") and isinstance(builds, list)
-    for build in builds:
-        assert re.fullmatch(r"[0-9a-f]{64}", build["manifest_sha256"]) and isinstance(build["requires"], dict)
-except (OSError, ValueError, KeyError, TypeError, AssertionError):
-    sys.exit("build-app: Models/model.lock.json is not a pin the app can read")
+for path in sys.argv[1:]:
+    try:
+        pin = json.load(open(path))
+        builds = pin["builds"]
+        assert isinstance(pin["model"], str) and pin["source"].startswith("https://") and isinstance(builds, list)
+        assert re.search(r"/resolve/[0-9a-f]{40}$", pin["source"].rstrip("/"))
+        for build in builds:
+            assert re.fullmatch(r"[0-9a-f]{64}", build["manifest_sha256"]) and isinstance(build["requires"], dict)
+            assert isinstance(build["bytes"], int) and not isinstance(build["bytes"], bool) and build["bytes"] > 0
+            if path.endswith("voice-isolation.lock.json"):
+                assert "ios" not in build["requires"]
+    except (OSError, ValueError, KeyError, TypeError, AssertionError):
+        sys.exit(f"build-app: {path} is not a pin the app can read")
 PY
 
 # One build per architecture of the app and of the command, each joined into one executable. Every --arch build writes
@@ -153,6 +161,8 @@ cp "$ICON" "$APP/Contents/Resources/AppIcon.icns"
 
 cp Models/model.lock.json "$APP/Contents/Resources/model.lock.json"
 cp -R Resources/ModelNotices "$APP/Contents/Resources/ModelNotices"
+cp Models/voice-isolation.lock.json "$APP/Contents/Resources/voice-isolation.lock.json"
+cp -R Resources/VoiceIsolationNotices "$APP/Contents/Resources/VoiceIsolationNotices"
 
 if [ -n "${SORELLO_MODEL_DIR:-}" ]; then
   MODEL="$APP/Contents/Resources/Model"
@@ -190,6 +200,29 @@ for name, expected in json.load(open(manifest))["files"].items():
 PY
 else
   echo "build-app: the app downloads its model when it is set up" >&2
+fi
+
+if [ -n "${SORELLO_BUNDLE_VOICE_MODELS_DIR:-}" ]; then
+  [ "$CHANNEL" = dev ] || { echo "build-app: SORELLO_BUNDLE_VOICE_MODELS_DIR is allowed only for CHANNEL=dev" >&2; exit 64; }
+  [ -d "$SORELLO_BUNDLE_VOICE_MODELS_DIR" ] || { echo "build-app: SORELLO_BUNDLE_VOICE_MODELS_DIR is not a directory" >&2; exit 64; }
+  VI_DEST="$APP/Contents/Resources/VoiceIsolationModels"
+  mkdir -p "$VI_DEST"
+  for item in "$SORELLO_BUNDLE_VOICE_MODELS_DIR"/*; do
+    [ -e "$item" ] || continue
+    base="$(basename "$item")"
+    case "$base" in
+      *.mlmodelc) ditto "$item" "$VI_DEST/$base" ;;
+      *.mlpackage)
+        [ -d "$SORELLO_BUNDLE_VOICE_MODELS_DIR/${base%.mlpackage}.mlmodelc" ] \
+          || xcrun coremlcompiler compile "$item" "$VI_DEST" > /dev/null
+        ;;
+      asnorm_cohort.f32bin|asnorm_cohort.json) cp "$item" "$VI_DEST/$base" ;;
+    esac
+  done
+  for required in pyannote_segmentation.mlmodelc speaker_encoder.mlmodelc; do
+    [ -d "$VI_DEST/$required" ] || { echo "build-app: missing required voice model $required in $SORELLO_BUNDLE_VOICE_MODELS_DIR" >&2; exit 64; }
+  done
+  echo "build-app: carried compiled experimental voice isolation models from $SORELLO_BUNDLE_VOICE_MODELS_DIR" >&2
 fi
 
 # A certificate's signature carries Apple's timestamp: Apple notarizes nothing without one. An ad hoc signature has

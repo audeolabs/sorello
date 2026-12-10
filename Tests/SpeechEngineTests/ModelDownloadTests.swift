@@ -657,6 +657,72 @@ struct ModelDownloadTests {
         download.refresh()
         #expect(download.current == .absent)
     }
+
+    @Test func verifiedStoredDirectoryChecksEveryFileAndDiscardsTamperedOrSymlinkedCopies() async throws {
+        let setup = Setup()
+        let mac = MacDescription(system: try #require(SystemVersion("27.2")))
+        let pinned = PinnedModel(pin: setup.build.pin, storeDirectory: setup.store, mac: mac)
+
+        // Unrelated manual sibling stays untouched before any pinned download is stored.
+        try FileManager.default.createDirectory(at: setup.store, withIntermediateDirectories: true)
+        let manual = setup.store.appendingPathComponent("manual.mlmodelc", isDirectory: true)
+        try FileManager.default.createDirectory(at: manual, withIntermediateDirectories: true)
+        #expect(pinned.storedDirectory == nil)
+        #expect(pinned.verifiedStoredDirectory() == nil)
+        #expect(FileManager.default.fileExists(atPath: manual.path))
+
+        let download = setup.download()
+        #expect(await finish(download)?.state == .installed)
+        #expect(pinned.storedDirectory?.standardizedFileURL == setup.installed.standardizedFileURL)
+        #expect(pinned.verifiedStoredDirectory()?.standardizedFileURL == setup.installed.standardizedFileURL)
+
+        let tampered = setup.installed.appendingPathComponent("frontend.json")
+        try Data("{\"bins\":999}".utf8).write(to: tampered)
+        #expect(pinned.verifiedStoredDirectory() == nil)
+        #expect(!FileManager.default.fileExists(atPath: setup.installed.path))
+        download.refresh()
+        #expect(download.current == .absent)
+
+        #expect(await finish(download)?.state == .installed)
+        let outside = setup.base.appendingPathComponent("outside.json")
+        try Data(setup.build.files["frontend.json"] ?? Data()).write(to: outside)
+        try FileManager.default.removeItem(at: tampered)
+        try FileManager.default.createSymbolicLink(at: tampered, withDestinationURL: outside)
+        #expect(pinned.verifiedStoredDirectory() == nil)
+        #expect(!FileManager.default.fileExists(atPath: setup.installed.path))
+
+        // An unlisted file inside the bundle is rejected and discarded.
+        #expect(await finish(download)?.state == .installed)
+        let unlisted = setup.installed.appendingPathComponent("extra.bin")
+        try Data([1, 2, 3]).write(to: unlisted)
+        #expect(pinned.verifiedStoredDirectory() == nil)
+        #expect(!FileManager.default.fileExists(atPath: setup.installed.path))
+
+        // Replacing the bundle root itself with a symlink outside the store is rejected and removed.
+        #expect(await finish(download)?.state == .installed)
+        let outsideDir = setup.base.appendingPathComponent("external-bundle", isDirectory: true)
+        try FileManager.default.moveItem(at: setup.installed, to: outsideDir)
+        try FileManager.default.createSymbolicLink(at: setup.installed, withDestinationURL: outsideDir)
+        #expect(pinned.verifiedStoredDirectory() == nil)
+        #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: setup.installed.path)) == nil)
+        #expect(FileManager.default.fileExists(atPath: outsideDir.path))
+    }
+
+    @Test func pinnedSubdirectoryNeverRemovesManualSiblingModels() async throws {
+        let setup = Setup()
+        let mac = MacDescription(system: try #require(SystemVersion("27.2")))
+        let manualParent = setup.base.appendingPathComponent("VoiceIsolationModels", isDirectory: true)
+        let pinnedRoot = manualParent.appendingPathComponent("Pinned", isDirectory: true)
+        let manualModel = manualParent.appendingPathComponent("pyannote_segmentation.mlmodelc", isDirectory: true)
+        try FileManager.default.createDirectory(at: manualModel, withIntermediateDirectories: true)
+
+        let pinned = PinnedModel(pin: setup.build.pin, storeDirectory: pinnedRoot, mac: mac)
+        let download = ModelDownload(model: pinned, version: "0.0.1", transport: { setup.server },
+                                     clock: setup.clock, freeSpace: { _ in nil })
+        #expect(await finish(download)?.state == .installed)
+        #expect(pinned.verifiedStoredDirectory() != nil)
+        #expect(FileManager.default.fileExists(atPath: manualModel.path))
+    }
 }
 
 /// A clock that moves only when the test moves it.

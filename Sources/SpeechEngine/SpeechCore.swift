@@ -39,18 +39,41 @@ enum SpeechCore {
     }
 
     /// Bounded reads keep a large encoder out of memory while it is verified.
-    static func sha256(fileURL: URL, chunkSize: Int = 1 << 20) throws -> String {
+    static func sha256(fileURL: URL, chunkSize: Int = 1 << 20, requireRegularNoFollow: Bool = false) throws -> String {
+        var hasher = SHA256()
+        try readFile(fileURL, chunkSize: chunkSize, requireRegularNoFollow: requireRegularNoFollow) {
+            hasher.update(bufferPointer: $0)
+        }
+        return hex(hasher.finalize())
+    }
+
+    /// Reads a regular file without following a symbolic link at the leaf path.
+    static func readRegularNoFollow(fileURL: URL) throws -> Data {
+        var data = Data()
+        try readFile(fileURL, chunkSize: 64 * 1024, requireRegularNoFollow: true) {
+            if let base = $0.baseAddress { data.append(base.assumingMemoryBound(to: UInt8.self), count: $0.count) }
+        }
+        return data
+    }
+
+    private static func readFile(_ fileURL: URL, chunkSize: Int, requireRegularNoFollow: Bool,
+                                 _ consume: (UnsafeRawBufferPointer) -> Void) throws {
         let bufferSize = max(chunkSize, 1)
-        let fd = open(fileURL.path, O_RDONLY | O_CLOEXEC)
+        let fd = open(fileURL.path, O_RDONLY | O_CLOEXEC | (requireRegularNoFollow ? O_NOFOLLOW : 0))
         guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         defer { close(fd) }
+        if requireRegularNoFollow {
+            var info = stat()
+            guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL))
+            }
+        }
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 16)
         defer { buffer.deallocate() }
-        var hasher = SHA256()
         while true {
             let count = Darwin.read(fd, buffer, bufferSize)
             if count > 0 {
-                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: count))
+                consume(UnsafeRawBufferPointer(start: buffer, count: count))
             } else if count == 0 {
                 break
             } else if errno == EINTR {
@@ -59,7 +82,6 @@ enum SpeechCore {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
         }
-        return hex(hasher.finalize())
     }
 
     static func hex(_ digest: SHA256.Digest) -> String {

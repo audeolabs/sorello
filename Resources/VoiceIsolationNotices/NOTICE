@@ -1,0 +1,53 @@
+Sorello voice isolation models (Mac Labs, "Only My Voice")
+
+These optional on-device models are downloaded only when the user enables
+"Only my voice" in Labs and clicks Download. They are not included in the
+standard Sorello app bundle, the standard speech model download, or the
+iPhone app.
+
+1. pyannote-segmentation-3.0 (voice activity & overlap segmentation)
+   Source: https://huggingface.co/pyannote/segmentation-3.0
+   Revision: e66f3d3b9eb0873085418a7b813d3b369bf160bb
+   Authors: Herve Bredin, Alexis Plaquet, and pyannote.audio contributors
+   Copyright (c) 2020 CNRS
+   License: MIT License (see LICENSE-MIT)
+   Changes made for Sorello: converted from PyTorch to a fixed-window
+   Core ML model (pyannote_segmentation.mlmodelc) running on macOS.
+   Reference: Alexis Plaquet and Herve Bredin, "Powerset multi-class
+   cross entropy loss for neural speaker diarization", INTERSPEECH 2023.
+   No endorsement by CNRS or the pyannote authors is implied.
+
+2. WeSpeaker VoxCeleb ResNet34-LM (speaker embedding encoder)
+   Source: https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM
+   Revision: f0c48c298fd835726c27956a5d617bad7115627e
+   Authors: Hongji Wang, Chengdong Liang, Shuai Wang, Zhengyang Chen,
+   Binbin Zhang, Xu Xiang, Yanlei Deng, Yanmin Qian (WeSpeaker)
+   License: CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/,
+   see ModelNotices/LICENSE)
+   Changes made for Sorello: converted from ONNX to a Core ML FP16 model
+   (speaker_encoder.mlmodelc) running on macOS.
+   Reference: Hongji Wang et al., "Wespeaker: A Research and Production
+   Oriented Speaker Embedding Learning Toolkit", ICASSP 2023.
+   No endorsement by the WeSpeaker authors is implied.
+
+3. MossFormer2_SS_16K (optional two-speaker overlap separation)
+   Source: https://huggingface.co/alibabasglab/MossFormer2_SS_16K
+   Revision: 407cb030cd66340918ebb6c8cc63b18f8592cdbe
+   Authors: Shengkui Zhao, Yukun Ma, Chongjia Ni, Chong Zhang, Hao Wang,
+   Trung Hieu Nguyen, Kun Zhou, Jia Qi Yip, Dianwen Ng, Bin Ma (Alibaba,
+   ClearerVoice-Studio, https://github.com/modelscope/ClearerVoice-Studio)
+   License: Apache License, Version 2.0 (see LICENSE-APACHE-2.0)
+   Changes made for Sorello: converted to a fixed-window (32,776-sample)
+   Core ML FP16 model (MossFormer2_SS_16K.mlmodelc) running on macOS.
+   Reference: Shengkui Zhao et al., "MossFormer2: Combining Transformer
+   and RNN-Free Recurrent Network for Enhanced Time-Domain Monaural
+   Speech Separation", ICASSP 2024.
+   No endorsement by Alibaba is implied.
+
+4. AS-Norm impostor cohort (asnorm_cohort.f32bin, asnorm_cohort.json)
+   40 L2-normalized 256-dimensional speaker mean embeddings computed with
+   WeSpeaker ResNet34-LM from LibriSpeech dev-clean (OpenSLR SLR12,
+   https://www.openslr.org/12, Vassil Panayotov, Guoguo Chen, Daniel
+   Povey, Sanjeev Khudanpur, ICASSP 2015), licensed CC-BY-4.0 (see
+   ModelNotices/LICENSE). Contains no audio waveforms or speaker text.
+   No endorsement by OpenSLR or the LibriSpeech authors is implied.

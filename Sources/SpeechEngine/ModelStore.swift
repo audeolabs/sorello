@@ -36,7 +36,7 @@ final class ModelStore: Sendable {
     }
 
     let root: URL
-    private static let marker = ".sorello-complete"
+    static let marker = ".sorello-complete"
     private static let stagingPrefix = ".staging-"
     private static let downloadPrefix = ".download-"
     private static let lockName = ".lock"
@@ -61,6 +61,21 @@ final class ModelStore: Sendable {
         let target = directory(identity)
         return exclusively { () -> URL? in
             guard isComplete(target, identity: identity) else { return nil }
+            collectGarbage(keeping: identity)
+            return target
+        } ?? nil
+    }
+
+    /// Like `stored(_:)`, but runs `verify` while the store's lock is still held; a directory that fails verification
+    /// is removed under the same lock so a fresh download can replace it.
+    func storedVerified(_ identity: String, verify: (URL) -> Bool) -> URL? {
+        let target = directory(identity)
+        return exclusively { () -> URL? in
+            guard isComplete(target, identity: identity) else { return nil }
+            guard verify(target) else {
+                try? FileManager.default.removeItem(at: target)
+                return nil
+            }
             collectGarbage(keeping: identity)
             return target
         } ?? nil

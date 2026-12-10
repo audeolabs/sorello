@@ -56,7 +56,7 @@ final class ScreenNoteCoordinator {
     @ObservationIgnored private var pasting: Task<Void, Never>?
     /// Paste Screen Note was pressed while the note was being made: it is pasted once made.
     @ObservationIgnored private var pasteWhenMade = false
-    @ObservationIgnored private var ids = NoteNoticeID()
+    @ObservationIgnored private var ids = AppNoticeID(owner: .note)
 
     /// The note in progress.
     @ObservationIgnored private var current: Current?
@@ -135,9 +135,6 @@ final class ScreenNoteCoordinator {
             store.removeUnfinished()
         }
     }
-
-    /// Whether `id` is one of this coordinator's notices.
-    func owns(_ id: UInt64) -> Bool { NoteNoticeID.owns(id) }
 
     // MARK: - Triggers
 
@@ -556,18 +553,4 @@ final class ScreenNoteCoordinator {
             self.notice = nil
         }
     }
-}
-
-/// Ids for screen notes' notices: in the app's range (`AppNoticeID`), with a bit of their own, so they are never
-/// another notice's.
-nonisolated struct NoteNoticeID {
-    static let base: UInt64 = AppNoticeID.base | (1 << 62)
-    private var next: UInt64 = 0
-
-    mutating func make() -> UInt64 {
-        next += 1
-        return Self.base | next
-    }
-
-    static func owns(_ id: UInt64) -> Bool { id & base == base }
 }
