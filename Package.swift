@@ -37,6 +37,8 @@ let package = Package(
         .target(name: "DesignCore", swiftSettings: strict),
         // Screen notes' rules, pure but for the Mac app only (ARCHITECTURE.md, section 14).
         .target(name: "ScreenNotes", swiftSettings: strict),
+        // Meeting transcripts' rules and runtime, pure but for the Mac app only (ARCHITECTURE.md, section 15).
+        .target(name: "MeetingTranscription", dependencies: ["DictationCore", "TextRules"], swiftSettings: strict),
         .target(name: "SpeechEngine", dependencies: ["DictationCore", "DictionaryKit"],
                 cSettings: [.define("ACCELERATE_NEW_LAPACK")], swiftSettings: strict),
         .target(name: "Persistence", dependencies: ["DictationCore", "TextRules"], swiftSettings: strict),
@@ -73,6 +75,9 @@ let package = Package(
         .testTarget(name: "DictionaryKitTests", dependencies: ["DictionaryKit", "TestSupport"], swiftSettings: strict),
         .testTarget(name: "DesignCoreTests", dependencies: ["DesignCore", "TestSupport"], swiftSettings: strict),
         .testTarget(name: "ScreenNotesTests", dependencies: ["ScreenNotes"], swiftSettings: strict),
+        .testTarget(name: "MeetingTranscriptionTests",
+                    dependencies: ["MeetingTranscription", "DictationCore", "TextRules", "TestSupport"],
+                    swiftSettings: strict),
         .testTarget(name: "SpeechEngineTests", dependencies: ["SpeechEngine", "DictionaryKit", "DictationCore", "TestSupport"],
                     resources: [.copy("Fixtures")], swiftSettings: strict),
         .testTarget(name: "PersistenceTests", dependencies: ["Persistence", "DictationCore", "TextRules", "TestSupport"], swiftSettings: strict),

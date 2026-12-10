@@ -219,8 +219,8 @@ UNCHECKED = re.compile(r"@unchecked\s+Sendable")
 OLD_NAMES = re.compile(r"localflow|freeflow|wilderness", re.IGNORECASE)
 WEIGHTS = re.compile(r"\.(mlmodelc|mlpackage|f32bin|f16bin|safetensors|wav|caf|m4a|dmg)(/|$)")
 
-UI_AND_MODEL = {"AppKit", "SwiftUI", "UIKit", "Cocoa", "AVFoundation", "AVFAudio", "CoreML"}
-PURE = ("DictationCore", "TextRules", "DesignCore", "DictionaryKit", "ScreenNotes")
+UI_AND_MODEL = {"AppKit", "SwiftUI", "UIKit", "Cocoa", "AVFoundation", "AVFAudio", "CoreML", "ScreenCaptureKit"}
+PURE = ("DictationCore", "TextRules", "DesignCore", "DictionaryKit", "ScreenNotes", "MeetingTranscription")
 NEUTRAL = {"SpeechEngine": {"AppKit", "SwiftUI", "UIKit", "Cocoa"}, "Persistence": {"AppKit", "SwiftUI", "UIKit", "Cocoa"}}
 # Transcribing a file goes through the engine, which reads the file; this module adds rules and progress to it, and
 # imports no framework that draws or decodes (ARCHITECTURE.md, section 5, "Transcribing a file").
@@ -393,6 +393,13 @@ def self_test():
         ("FileTranscription", "import AVFoundation", ["FileTranscription"]),
         ("FileTranscription", "import SwiftUI", ["FileTranscription"]),
         ("MacPlatform", "import AppKit", []),
+        # Meeting transcripts' module is pure: ScreenCaptureKit's audio reaches it through its ports only.
+        ("MeetingTranscription", "import Foundation\nimport Observation\nimport Synchronization", []),
+        ("MeetingTranscription", "import AVFoundation", ["pure"]),
+        ("MeetingTranscription", "@preconcurrency import AVFAudio", ["pure"]),
+        ("MeetingTranscription", "import ScreenCaptureKit", ["pure"]),
+        ("MacPlatform", "import ScreenCaptureKit", []),
+        ("MeetingTranscription", 'print("x")', ["log"]),
         # Sparkle in its one file, and nowhere else, however the import is written.
         ("SorelloApp", "import Sparkle", [], "Adapters/SparkleUpdater.swift"),
         ("SorelloApp", "@preconcurrency import Sparkle", [], "Adapters/SparkleUpdater.swift"),
