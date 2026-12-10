@@ -944,9 +944,11 @@ without spellings is written exactly as by casing alone.
   to a word not known yet. (`TranscriptRestorer.settle`;
   `SoundsLikeTests.spellingsSettleWhatLaterWordsCannotChange`)
 - **Timed words.** A screen note's words (ARCHITECTURE.md, section 14) keep
-  one text for each word heard, so each keeps its time. When spellings
-  would change how many words there are, the words get casing alone.
-  (`SpeechEngine.transcribeWords`;
+  one text for each word heard, so each keeps its time. When a spelling
+  written has another number of words than its entry ("so rello" for
+  "Sorello"), the words get casing alone, even if another spelling makes
+  up the count. (`TranscriptRestorer.applyWordForWord`,
+  `SpeechEngine.transcribeWords`;
   `TimedWordsTests.wordsAreWrittenAsTheDictionaryWritesThemWhileEachKeepsItsTime`)
 
 **Suggestions.** A correction candidate whose key is any entry's spelling

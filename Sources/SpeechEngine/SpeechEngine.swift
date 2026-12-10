@@ -472,16 +472,16 @@ public actor SpeechEngine: SpeechTranscribing {
             _ = try await read(open(), into: work, model: model, check: check) {}
             let heard = work.transcription.words
             // The transcript is written over the whole of it, so an entry of several words is found across them; each
-            // word keeps its time, so the words are taken only when there are as many as were heard. Casing never
-            // changes how many there are; a spelling can ("so rello" for "Sorello"), and then the words get the
-            // dictionary's casing alone.
+            // word keeps its time, so the words are taken only while each written word stands where one was heard.
+            // Casing never moves them; a spelling written as another number of words can ("so rello" for "Sorello"),
+            // and then the words get the dictionary's casing alone.
             let joined = heard.map(\.text).joined(separator: " ")
-            func words(_ text: String) -> [String]? {
-                let words = text.split(separator: " ").map(String.init)
+            func words(_ text: String?) -> [String]? {
+                guard let words = text?.split(separator: " ").map(String.init) else { return nil }
                 return words.count == heard.count ? words : nil
             }
-            let texts = words(prepared.restorer.apply(joined)) ?? words(prepared.restorer.casing.apply(joined))
-                ?? heard.map(\.text)
+            let texts = words(prepared.restorer.applyWordForWord(joined))
+                ?? words(prepared.restorer.casing.apply(joined)) ?? heard.map(\.text)
             return zip(heard, texts).map { word, text in
                 TimedWord(text: text, time: Double(word.start) / Double(SpeechCore.sampleRate))
             }

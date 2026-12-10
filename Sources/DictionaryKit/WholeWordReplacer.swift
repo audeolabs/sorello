@@ -14,6 +14,16 @@ struct WholeWordReplacer: Sendable {
         let folded: [Unicode.Scalar]
         /// What a match is replaced by.
         let replacement: [Unicode.Scalar]
+        /// A match stands for as many words as its fold has, since only a space folds to a space; whether the
+        /// replacement has another number.
+        let changesWordCount: Bool
+
+        init(order: [Unicode.Scalar], folded: [Unicode.Scalar], replacement: [Unicode.Scalar]) {
+            self.order = order
+            self.folded = folded
+            self.replacement = replacement
+            changesWordCount = folded.count(where: { $0 == " " }) != replacement.count(where: { $0 == " " })
+        }
     }
 
     /// The patterns, grouped by the hash of their key (`key(of:)`), each group in order. A match can only start
@@ -43,14 +53,23 @@ struct WholeWordReplacer: Sendable {
         return restore(input).output
     }
 
+    /// `apply`, or nil when a match is replaced by another number of words than it stands for, so the output's words
+    /// are no longer the input's, one for one.
+    func applyWordForWord(_ input: [Unicode.Scalar]) -> [Unicode.Scalar]? {
+        guard !groups.isEmpty else { return input }
+        let result = restore(input)
+        return result.changesWordCount ? nil : result.output
+    }
+
     /// The scan, stopping at `cuts`: ascending positions in `input`. `reached` holds each cut the scan stopped at
     /// rather than replaced across, by its index in `cuts`, with the output's length there, in order.
+    /// `changesWordCount` says whether any match's replacement has another number of words than the match.
     func restore(_ input: [Unicode.Scalar], cuts: [Int] = [])
-        -> (output: [Unicode.Scalar], reached: [(cut: Int, length: Int)]) {
+        -> (output: [Unicode.Scalar], reached: [(cut: Int, length: Int)], changesWordCount: Bool) {
         let folds = FoldedText(input)
         var output: [Unicode.Scalar] = []
         output.reserveCapacity(input.count)
-        var position = 0, nextCut = 0
+        var position = 0, nextCut = 0, changesWordCount = false
         var reached: [(cut: Int, length: Int)] = []
         func stop() {
             while nextCut < cuts.count && cuts[nextCut] < position { nextCut += 1 }
@@ -67,6 +86,7 @@ struct WholeWordReplacer: Sendable {
                     if let end = folds.match(pattern.folded, from: position),
                        end == input.count || !DictionaryText.isWordCharacter(input[end]) {
                         output += pattern.replacement
+                        changesWordCount = changesWordCount || pattern.changesWordCount
                         position = end
                         continue scan
                     }
@@ -76,7 +96,7 @@ struct WholeWordReplacer: Sendable {
             position += 1
         }
         if !cuts.isEmpty { stop() }
-        return (output, reached)
+        return (output, reached, changesWordCount)
     }
 
     /// Where a fold can match: its run of word characters from the start, or its first scalar when that is not a

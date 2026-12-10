@@ -39,8 +39,9 @@ struct TimedWordsTests {
         #expect(Set(heard.map(\.time)).count == heard.count)
     }
 
-    /// The words are written as a dictation's are, spellings then casing (DESIGN §3.7), while that keeps one text
-    /// for each word heard; where a spelling would not, they get the dictionary's casing alone, and keep their times.
+    /// The words are written as a dictation's are, spellings then casing (DESIGN §3.7), while each written word stands
+    /// where one was heard; where a spelling is written as another number of words, they get the dictionary's casing
+    /// alone, and keep their times.
     @Test func wordsAreWrittenAsTheDictionaryWritesThemWhileEachKeepsItsTime() async throws {
         let plexa = DictionaryEntry(text: "Plexa", strength: 1, soundsLike: ["w1"])
         let cased = DictionaryEntry(text: "W3", strength: 1)
@@ -52,6 +53,13 @@ struct TimedWordsTests {
         let casedOnly = try await words([.tone(5)], entries: [joining, cased])
         #expect(casedOnly.map(\.text) == ["W0", "w1", "w2", "W3", "w4."])
         #expect(casedOnly.map(\.time) == [0, 1, 2, 3, 4])
+
+        // One spelling joins two words and another splits one: as many words in all, but not where they were heard.
+        let splitting = DictionaryEntry(text: "Plexa Bay", strength: 1, soundsLike: ["w3"])
+        let cased4 = DictionaryEntry(text: "W4", strength: 1)
+        let shifted = try await words([.tone(6)], entries: [joining, splitting, cased4])
+        #expect(shifted.map(\.text) == ["W0", "w1", "w2", "w3", "W4", "w5."])
+        #expect(shifted.map(\.time) == [0, 1, 2, 3, 4, 5])
     }
 
     @Test func aFileThatCannotBeOpenedFailsAtOnce() async throws {

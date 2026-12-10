@@ -132,6 +132,14 @@ public struct TranscriptRestorer: Sendable {
         return casing.apply(DictionaryText.string(spellings.apply(Array(transcript.unicodeScalars))))
     }
 
+    /// `apply`, or nil when a spelling written stands for another number of words than its entry has ("so rello" for
+    /// "Sorello"), so the result's words are no longer the transcript's, one for one. Casing never changes them.
+    public func applyWordForWord(_ transcript: String) -> String? {
+        guard !spellings.isEmpty else { return casing.apply(transcript) }
+        return spellings.applyWordForWord(Array(transcript.unicodeScalars))
+            .map { casing.apply(DictionaryText.string($0)) }
+    }
+
     /// `CasingRestorer.settle` for both halves: how many of `words` (the first words of a transcript still growing,
     /// each free of white space, more following one space apart) no later word can change, and their text. `apply`
     /// over the whole transcript gives that text, then a space and `apply` over the remaining words.
@@ -149,7 +157,7 @@ public struct TranscriptRestorer: Sendable {
             input += word.unicodeScalars
         }
         if last == words.count { cuts.append(input.count) }
-        let (spelled, reached) = spellings.restore(input, cuts: cuts)
+        let (spelled, reached, _) = spellings.restore(input, cuts: cuts)
         guard let final = reached.last else { return (0, "") }
         // Spelled text up to the last cut the spellings stopped at will not change. It ends in the space before the
         // next word, unless it is all of the words.
@@ -159,14 +167,17 @@ public struct TranscriptRestorer: Sendable {
         // Casing over the known spelled text, cut only where the spellings stopped and where every casing decision
         // before the cut sees only known words.
         var casingCuts: [Int] = [], wordsBefore: [Int] = []
+        var spaces = 0, counted = 0
         for stop in reached {
             let isEndCut = stop.cut + 1 == words.count
-            let spelledWords = isEndCut ? finalWords : spelled[..<stop.length].count(where: { $0 == " " })
+            spaces += known[counted..<stop.length].count(where: { $0 == " " })
+            counted = stop.length
+            let spelledWords = isEndCut ? finalWords : spaces
             guard spelledWords <= finalWords - casing.replacer.reach else { continue }
             casingCuts.append(stop.length)
             wordsBefore.append(stop.cut + 1)
         }
-        let (cased, casedReached) = casing.replacer.restore(known, cuts: casingCuts)
+        let (cased, casedReached, _) = casing.replacer.restore(known, cuts: casingCuts)
         guard let stop = casedReached.last else { return (0, "") }
         let count = wordsBefore[stop.cut]
         let text = count == words.count ? cased[...] : cased[..<(stop.length - 1)]

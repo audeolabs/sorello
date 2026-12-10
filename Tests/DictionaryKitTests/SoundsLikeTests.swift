@@ -269,6 +269,14 @@ struct SoundsLikeTests {
             expectScalars(apply(text, entries), CasingRestorer.apply(text, entries: entries))
         }
         expectScalars(apply("anything at all", []), "anything at all")
+
+        // Word for word: only while every spelling written is as many words as its entry.
+        let restorer = TranscriptRestorer(entries: [sorello, nix, DictionaryEntry(text: "Plexa", strength: 1,
+                                                                                  soundsLike: ["plecksa"])])
+        #expect(restorer.applyWordForWord("ask plecksa about nixos") == "ask Plexa about NixOS")
+        #expect(restorer.applyWordForWord("ask so rello") == nil)
+        #expect(restorer.applyWordForWord("nix o s") == nil)
+        #expect(TranscriptRestorer(entries: [entry("NixOS")]).applyWordForWord("on nixos") == "on NixOS")
     }
 
     /// A transcript that is still growing settles as the whole would be written (ARCHITECTURE.md, section 5,

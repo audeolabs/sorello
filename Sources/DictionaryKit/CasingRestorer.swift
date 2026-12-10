@@ -66,7 +66,7 @@ public enum CasingRestorer {
                 input += word.unicodeScalars
             }
             if last == words.count { cuts.append(input.count) }
-            let (output, reached) = replacer.restore(input, cuts: cuts)
+            let (output, reached, _) = replacer.restore(input, cuts: cuts)
             guard let (cut, length) = reached.last else { return (0, "") }
             // Each cut but the end follows a space, which the output keeps as it is.
             let count = cut + 1
