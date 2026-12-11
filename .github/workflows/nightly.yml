@@ -1,4 +1,5 @@
-# Every night, the signed build of main, if main has moved (ARCHITECTURE.md, section 10).
+# Every night, the signed build of the newest commit of main whose check passed, if it has moved (ARCHITECTURE.md,
+# section 10).
 name: Nightly
 on:
   schedule:
@@ -16,11 +17,17 @@ env:
   GH_REPO: ${{ github.repository }}
   TAG: nightly
 jobs:
-  # The published nightly says in its notes which commit it was built from. Notes that cannot be read, or that name
-  # another commit, mean a nightly is due.
+  # The nightly is built from the newest commit of main whose push passed the check. A head whose check failed, or
+  # has not finished, leaves the nightly on the commit before it: a check that GitHub never gave a runner says
+  # nothing about the code, and should not cost a night's build. Only the last 100 commits are looked through, and
+  # an answer that could not be had stops the job. The published nightly says in its notes which commit it was built
+  # from. Notes that cannot be read, or that name another commit, mean a nightly is due.
   moved:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       commit: ${{ steps.compare.outputs.commit }}
       moved: ${{ steps.compare.outputs.moved }}
@@ -30,13 +37,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          commit=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+          runs="repos/$GH_REPO/actions/workflows/check.yml/runs"
+          passed=$(gh api "$runs?event=push&branch=main&status=success&per_page=100" --jq '.workflow_runs[].head_sha')
+          commits=$(gh api "repos/$GH_REPO/commits?sha=main&per_page=100" --jq '.[].sha')
+          head=$(head -n 1 <<< "$commits")
+          commit=$(grep -m 1 -Fxf <(printf '%s\n' "$passed") <<< "$commits") || commit=""
+          if [ -z "$commit" ]; then
+            echo "::error::None of the last 100 commits of main passed the check of its push"
+            exit 1
+          fi
+          if [ "$commit" != "$head" ]; then
+            echo "The check has not passed for $head, the head of main. The newest commit that passed is $commit." \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
           notes=$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq .body 2> /dev/null) || notes=""
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           case "$notes" in
             *"built from $commit."*)
               echo "moved=false" >> "$GITHUB_OUTPUT"
-              echo "main has not moved since the last nightly" >> "$GITHUB_STEP_SUMMARY"
+              echo "The last nightly was built from $commit" >> "$GITHUB_STEP_SUMMARY"
               ;;
             *) echo "moved=true" >> "$GITHUB_OUTPUT" ;;
           esac
