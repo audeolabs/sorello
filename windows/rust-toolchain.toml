@@ -1,0 +1,4 @@
+# The toolchain Rune is built and tested with; the Windows targets are added by the build scripts.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]

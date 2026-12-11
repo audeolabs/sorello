@@ -1,0 +1,87 @@
+# Sorello for Windows. ARCHITECTURE.md in this directory is the contract; it says what each crate holds and may
+# depend on.
+[workspace]
+resolver = "3"
+members = [
+    "crates/sorello-core",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Every crate is warning-free. `unsafe` is forbidden crate by crate, except where ARCHITECTURE.md allows it.
+[workspace.lints.rust]
+warnings = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+
+[workspace.dependencies]
+sorello-core = { path = "crates/sorello-core" }
+sorello-files = { path = "crates/sorello-files" }
+sorello-text = { path = "crates/sorello-text" }
+sorello-dictionary = { path = "crates/sorello-dictionary" }
+sorello-design = { path = "crates/sorello-design" }
+sorello-chunk = { path = "crates/sorello-chunk" }
+sorello-model = { path = "crates/sorello-model" }
+sorello-persistence = { path = "crates/sorello-persistence" }
+sorello-kernels = { path = "crates/sorello-kernels" }
+sorello-engine = { path = "crates/sorello-engine" }
+sorello-win-shortcuts = { path = "crates/sorello-win-shortcuts" }
+sorello-win-capture = { path = "crates/sorello-win-capture" }
+sorello-win-insertion = { path = "crates/sorello-win-insertion" }
+sorello-win-shell = { path = "crates/sorello-win-shell" }
+sorello-ui = { path = "crates/sorello-ui" }
+sorello-app = { path = "crates/sorello-app" }
+
+# Outside crates, one version each for the whole workspace. ARCHITECTURE.md lists what each is for.
+serde = { version = "1", features = ["derive"] }
+# `float_roundtrip`: a number read from a file is the nearest float to what was written, which the model's
+# manifest check needs and nothing else is harmed by.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+unicode-normalization = "0.1"
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+unicode-segmentation = "1"
+# The version Rune's own tree uses, so the app carries one copy.
+windows = "0.62"
+# The same crate `windows` is built on, named only where its `#[implement]` macro needs the path.
+windows-core = "0.62"
+
+# Rune, the UI framework, pinned to one revision of its `dev` branch. Every Rune line below, the patches included,
+# names the same URL and the same revision; `make check` verifies that with Rune's own script.
+rune = { git = "https://github.com/anomalyco/rune", rev = "bf4b3e4f56e55516eaee54a138329285b0b44b95" }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "bf4b3e4f56e55516eaee54a138329285b0b44b95", default-features = false }
+
+# Cargo does not inherit a dependency's patches, so Rune's own list is repeated here: the same five, at Rune's revision.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "bf4b3e4f56e55516eaee54a138329285b0b44b95" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "bf4b3e4f56e55516eaee54a138329285b0b44b95" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "bf4b3e4f56e55516eaee54a138329285b0b44b95" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "bf4b3e4f56e55516eaee54a138329285b0b44b95" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "bf4b3e4f56e55516eaee54a138329285b0b44b95" }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+debug = "line-tables-only"
+# Without this a Windows executable carries about 150 MB of debug sections.
+strip = "debuginfo"
+
+# The model's 105 MB are hashed every time it is opened; unoptimised, that alone takes seconds in every test run.
+[profile.dev.package.sha2]
+opt-level = 3
+
+# The engine's tests run the whole model. With the arithmetic unoptimised they take most of an hour; optimising
+# it changes no result (Rust never reorders floating-point arithmetic).
+[profile.dev.package.sorello-kernels]
+opt-level = 3
+
+[profile.dev.package.sorello-engine]
+opt-level = 3
