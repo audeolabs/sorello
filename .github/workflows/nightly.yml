@@ -80,7 +80,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.moved.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
       - name: Collect Mac changes since the published build
@@ -90,10 +89,9 @@ jobs:
           PREVIOUS: ${{ needs.moved.outputs.previous }}
           COMMIT: ${{ needs.moved.outputs.commit }}
         run: |
-          # Use the checked build's script. The first run can select an older
-          # build that predates the script, so bootstrap it from the workflow.
-          if [ ! -f scripts/release_notes.py ]; then
-            git show "$GITHUB_SHA:scripts/release_notes.py" > scripts/release_notes.py
+          # Keep the script matched to this workflow commit; fetch the build commit if main moved.
+          if ! git cat-file -e "$COMMIT^{commit}" 2> /dev/null; then
+            git fetch --quiet --no-tags origin "$COMMIT"
           fi
           changes=$(python3 scripts/release_notes.py notes --from "$PREVIOUS" --to "$COMMIT" --platform Mac)
           delimiter="notes-$(openssl rand -hex 16)"

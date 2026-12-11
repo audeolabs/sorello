@@ -1,5 +1,9 @@
 """Offline contract tests for the PR check and the nightly, with invented GitHub responses."""
 import html
+import os
+from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 from release_notes import GitHub, check, nightly
@@ -207,6 +211,171 @@ class Notes(unittest.TestCase):
         self.repo.pr(2, FIX)
         self.repo.pr(3, None, messages=[f"This reverts commit {sha}." for sha in (A, B)])
         self.assertIn("Nothing", nightly(self.repo, [A, B, C], "Mac"))
+
+
+class GitRepository(GitHub):
+    """Real Git plumbing (`landing`, `inverse`, `branch_update`) backed by local commits."""
+    def __init__(self, root):
+        self.root = Path(root)
+        self.responses = {}
+        self.git("init", "-b", "main")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "commit.gpgsign", "false")
+        self.git("config", "core.hooksPath", os.devnull)
+
+    def git(self, *args):
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        result = subprocess.run(["git", *args], cwd=self.root, env=env, check=True, capture_output=True, text=True)
+        return result.stdout.strip()
+
+    def write(self, path, content):
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+        self.git("add", path)
+
+    def commit(self, message, path=None, content=None):
+        if path is not None:
+            self.write(path, content)
+        self.git("commit", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def commit_data(self, sha):
+        tree, parents_line = self.git("show", "-s", "--format=%T%n%P", sha).splitlines()
+        message = self.git("show", "-s", "--format=%B", sha)
+        parents = [{"sha": p} for p in parents_line.split()]
+        return {"sha": sha, "commit": {"message": message, "tree": {"sha": tree}}, "parents": parents}
+
+    def get(self, path):
+        if path.startswith("git/commits/"):
+            sha = path.split("/", 2)[2]
+            return {"parents": self.commit_data(sha)["parents"]}
+        return self.responses.get(path, [])
+
+    def register_pr(self, n, base_sha, commits, body=FIX, paths=(MAC,), merge_sha=None):
+        self.responses[f"pulls/{n}"] = {
+            "base": {"sha": base_sha, "ref": "main"},
+            "head": {"sha": commits[-1]},
+            "body": body,
+            "commits": len(commits),
+            "changed_files": len(paths),
+        }
+        self.responses[f"pulls/{n}/commits"] = [self.commit_data(sha) for sha in commits]
+        self.responses[f"pulls/{n}/files"] = [{"filename": p} for p in paths]
+        if merge_sha:
+            self.responses[f"commits/{merge_sha}/pulls"] = [
+                {"number": n, "merged_at": "today", "merge_commit_sha": merge_sha, "base": {"ref": "main"}}
+            ]
+
+
+class GitPlumbing(unittest.TestCase):
+    def setUp(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        original = os.getcwd()
+        os.chdir(tmpdir.name)
+        self.addCleanup(os.chdir, original)
+        self.repo = GitRepository(tmpdir.name)
+        self.base = self.repo.commit("Initial", MAC, "v0\n")
+
+    def test_merge_commit_revert_and_edited_revert(self):
+        self.repo.git("checkout", "-b", "feat")
+        head = self.repo.commit("Add feature", MAC, "v1\n")
+        self.repo.git("checkout", "main")
+        self.repo.git("merge", "--no-ff", "feat", "-m", "Merge PR #1")
+        merge_sha = self.repo.git("rev-parse", "HEAD")
+        self.repo.register_pr(1, self.base, [head], merge_sha=merge_sha)
+
+        # Clean revert of the merge commit is accepted and cancels #1 in nightly.
+        self.repo.git("checkout", "-b", "revert-clean")
+        self.repo.git("revert", "-m", "1", "--no-edit", merge_sha)
+        clean_revert = self.repo.git("rev-parse", "HEAD")
+        self.repo.register_pr(2, merge_sha, [clean_revert], body=None, merge_sha=clean_revert)
+        self.assertEqual(check(self.repo, 2).reverts, (1,))
+        self.assertIn("Nothing", nightly(self.repo, [merge_sha, clean_revert], "Mac"))
+
+        # Amending the revert with an extra change keeps the message but fails inverse().
+        self.repo.write(MAC, "v0\nextra\n")
+        self.repo.git("commit", "--amend", "--no-edit")
+        edited_revert = self.repo.git("rev-parse", "HEAD")
+        self.repo.register_pr(3, merge_sha, [edited_revert], body=None)
+        self.assertTrue(check(self.repo, 3).errors)
+
+    def test_branch_update_merge_clean_and_edited(self):
+        self.repo.git("checkout", "-b", "feat")
+        head = self.repo.commit("Add feature", MAC, "v1\n")
+        self.repo.git("checkout", "main")
+        self.repo.git("merge", "--no-ff", "feat", "-m", "Merge PR #1")
+        merge_sha = self.repo.git("rev-parse", "HEAD")
+        self.repo.register_pr(1, self.base, [head], merge_sha=merge_sha)
+
+        # Start a revert branch, then advance main with an unrelated file.
+        self.repo.git("checkout", "-b", "revert-pr")
+        self.repo.git("revert", "-m", "1", "--no-edit", merge_sha)
+        rev = self.repo.git("rev-parse", "HEAD")
+        self.repo.git("checkout", "main")
+        other = self.repo.commit("Unrelated", IOS, "ios\n")
+
+        # A clean "Update branch" merge of main passes branch_update().
+        self.repo.git("checkout", "revert-pr")
+        self.repo.git("merge", "--no-ff", "main", "-m", "Update branch")
+        clean_update = self.repo.git("rev-parse", "HEAD")
+        self.repo.register_pr(2, other, [rev, clean_update], body=None)
+        self.assertEqual(check(self.repo, 2).reverts, (1,))
+
+        # Adding an extra edit to that merge fails branch_update().
+        self.repo.write(IOS, "ios-edited\n")
+        self.repo.git("commit", "--amend", "--no-edit")
+        dirty_update = self.repo.git("rev-parse", "HEAD")
+        self.repo.register_pr(3, other, [rev, dirty_update], body=None)
+        self.assertTrue(check(self.repo, 3).errors)
+
+    def test_rebased_multi_commit_pr_revert(self):
+        self.repo.git("checkout", "-b", "feat")
+        c1 = self.repo.commit("Part one", MAC, "v1\n")
+        c2 = self.repo.commit("Part two", "Sources/SorelloApp/Other.swift", "o1\n")
+        self.repo.git("checkout", "main")
+        other = self.repo.commit("Advance main", IOS, "ios\n")
+
+        # Rebase-merge the two commits onto main (rewriting SHAs while keeping feat head).
+        self.repo.git("cherry-pick", c1)
+        r1 = self.repo.git("rev-parse", "HEAD")
+        self.repo.git("cherry-pick", c2)
+        r2 = self.repo.git("rev-parse", "HEAD")
+        self.repo.register_pr(1, other, [c1, c2], merge_sha=r2)
+
+        # Reverting only the tip commit fails because landing() finds both r1 and r2.
+        self.repo.git("checkout", "-b", "revert-rebase")
+        self.repo.git("revert", "--no-edit", r2)
+        rev2 = self.repo.git("rev-parse", "HEAD")
+        self.repo.register_pr(2, r2, [rev2], body=None)
+        self.assertTrue(check(self.repo, 2).errors)
+
+        # Reverting both commits passes and cancels #1 in nightly.
+        self.repo.git("revert", "--no-edit", r1)
+        rev1 = self.repo.git("rev-parse", "HEAD")
+        self.repo.register_pr(3, r2, [rev2, rev1], body=None, merge_sha=rev1)
+        self.assertEqual(check(self.repo, 3).reverts, (1,))
+        self.assertIn("Nothing", nightly(self.repo, [r1, r2, rev1], "Mac"))
+
+    def test_squashed_multi_commit_pr_revert(self):
+        self.repo.git("checkout", "-b", "feat")
+        c1 = self.repo.commit("Part one", MAC, "v1\n")
+        c2 = self.repo.commit("Part two", "Sources/SorelloApp/Other.swift", "o1\n")
+        self.repo.git("checkout", "main")
+        other = self.repo.commit("Advance main", IOS, "ios\n")
+
+        self.repo.git("merge", "--squash", "feat")
+        squash = self.repo.commit("Squash PR #1")
+        self.repo.register_pr(1, other, [c1, c2], merge_sha=squash)
+
+        self.repo.git("checkout", "-b", "revert-squash")
+        self.repo.git("revert", "--no-edit", squash)
+        rev = self.repo.git("rev-parse", "HEAD")
+        self.repo.register_pr(2, squash, [rev], body=None, merge_sha=rev)
+        self.assertEqual(check(self.repo, 2).reverts, (1,))
+        self.assertIn("Nothing", nightly(self.repo, [squash, rev], "Mac"))
 
 
 if __name__ == "__main__":
