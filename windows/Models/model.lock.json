@@ -1,0 +1,14 @@
+{
+  "model": "kea-b-0.1",
+  "repository": "audeolabs/kea-b-0.1",
+  "revision": "599307ecead5df505a148934484e478197b8f9ac",
+  "format": "parakeet-binary-v1",
+  "source": "https://huggingface.co/audeolabs/kea-b-0.1/resolve/599307ecead5df505a148934484e478197b8f9ac/compat",
+  "files": [
+    { "path": "manifest.json", "bytes": 126880, "sha256": "0bc0a2a768de2bf47e9470238fcf3befbc8f5a3aba104a629c1d8cb1f71c4a7f" },
+    { "path": "export.safetensors", "bytes": 105299804, "sha256": "ec05526ed7aa7c742ee970c09724b1b8ccfaef6eb10f2ff1a11b031e9dfc4995" },
+    { "path": "tokenizer/tokenizer.model", "bytes": 251396, "sha256": "5a3a82c48998709f9bc9f5db2924d99a899d20bf82550ca52272da7c7557b0a0" },
+    { "path": "tokenizer/tokenizer.vocab", "bytes": 10393, "sha256": "dbe7ec6bd066c4526080940e1614e6582b9161515e856c2c39a1d49267c88cbc" },
+    { "path": "tokenizer/vocab.txt", "bytes": 5066, "sha256": "70b25deed256d79365a3c290d6191c31cc2315d952faf18d5c3a334f46e4866e" }
+  ]
+}

@@ -1,0 +1,30 @@
+[package]
+name = "sorello-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# How the store's files are read, written and removed, never through a link, and waited for while another process
+# holds one.
+sorello-files = { workspace = true }
+# The pin, the manifest and the tensor file's header.
+serde = { workspace = true }
+# `float_roundtrip`: numbers in the manifest's config are compared exactly (part 1, 1.4), so they must parse
+# correctly rounded; serde_json's default parser can be one unit in the last place off.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+# Checking every file of the model.
+sha2 = { workspace = true }
+
+[features]
+# The download server this crate's own tests use (`testkit`), for other crates' tests and developer executables
+# (ruling A5). Enable it only under [dev-dependencies] or in a developer executable: the app never builds with it.
+testkit = []
+
+[dev-dependencies]
+# The crate's own integration tests use its testkit.
+sorello-model = { path = ".", features = ["testkit"] }

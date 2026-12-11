@@ -9,6 +9,7 @@ members = [
     "crates/sorello-dictionary",
     "crates/sorello-design",
     "crates/sorello-chunk",
+    "crates/sorello-model",
     "crates/sorello-persistence",
 ]
 
