@@ -20,6 +20,9 @@ members = [
     "crates/sorello-ui",
     "crates/sorello-snapshots",
     "crates/sorello-app",
+    "crates/sorello-transcribe",
+    "crates/sorello-sim",
+    "crates/sorello",
 ]
 
 [workspace.package]

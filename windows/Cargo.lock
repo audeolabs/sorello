@@ -3363,6 +3363,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sorello"
+version = "0.0.1"
+dependencies = [
+ "sorello-app",
+ "sorello-win-shell",
+]
+
+[[package]]
 name = "sorello-app"
 version = "0.0.1"
 dependencies = [
@@ -3461,6 +3469,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sorello-sim"
+version = "0.0.1"
+dependencies = [
+ "rune",
+ "sorello-app",
+ "sorello-core",
+ "sorello-engine",
+ "sorello-model",
+ "sorello-ui",
+ "sorello-win-insertion",
+ "sorello-win-shell",
+ "sorello-win-shortcuts",
+]
+
+[[package]]
 name = "sorello-snapshots"
 version = "0.0.1"
 dependencies = [
@@ -3479,6 +3502,17 @@ dependencies = [
  "unicode-normalization",
  "unicode-properties",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "sorello-transcribe"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "sorello-chunk",
+ "sorello-dictionary",
+ "sorello-engine",
+ "sorello-model",
 ]
 
 [[package]]

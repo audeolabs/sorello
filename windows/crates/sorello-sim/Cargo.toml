@@ -1,0 +1,27 @@
+# The simulator: the real composition and the real shell, run on a Mac over the simulated platform, with a control
+# window of its own. A developer executable (ruling A11): never packaged, and `make app` never builds it.
+[package]
+name = "sorello-sim"
+description = "Runs Sorello's composition and shell on a Mac over the simulated platform, with a control window."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rune.workspace = true
+# The simulated platform (ruling A10), which only developer executables and tests may turn on.
+sorello-app = { workspace = true, features = ["simulated"] }
+sorello-core.workspace = true
+# The options the app computes with (ruling A27).
+sorello-engine.workspace = true
+sorello-model.workspace = true
+# The control window is drawn with the app's own controls.
+sorello-ui.workspace = true
+# The portable halves the simulation's values are made of: the app in front, a recorded binding, the identity.
+sorello-win-insertion.workspace = true
+sorello-win-shell.workspace = true
+sorello-win-shortcuts.workspace = true

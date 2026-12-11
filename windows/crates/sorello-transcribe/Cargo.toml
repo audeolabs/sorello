@@ -1,0 +1,24 @@
+[package]
+name = "sorello-transcribe"
+description = "A developer tool: transcribes WAV files with the engine the app uses, and says how fast. Never packaged."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The arithmetic and the dictation path the app uses.
+sorello-engine = { workspace = true }
+# The export, opened and checked against the pin the app carries.
+sorello-model = { workspace = true }
+# `--dictionary`: the app's dictionary store, and the bias graph `--stages` recognises with.
+sorello-dictionary = { workspace = true }
+# `--stages`: the dictation path's 15 s windows.
+sorello-chunk = { workspace = true }
+
+[dev-dependencies]
+# The golden data's index files.
+serde_json = { workspace = true }
