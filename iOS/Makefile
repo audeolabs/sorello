@@ -24,11 +24,22 @@ endif
 ifneq ($(findstring SORELLO_SELFTEST,$(SWIFT_FLAGS)),)
 $(error CHANNEL=appstore never builds the self-test variant)
 endif
+# The commit the build is made from, which the app's Info.plist names (SorelloSourceCommit), followed by -dirty when
+# a file the build reads has changes not committed; and the build number, unless one is given, the number of commits
+# behind it, as the Mac app's is. appstore-upload sends only a clean commit's build, and tags it
+# (../ARCHITECTURE.md, section 13, "Versions").
+SOURCE_COMMIT := $(shell git rev-parse HEAD)
+SOURCE_CHANGES := $(shell git status --porcelain -- . ../Sources ../Package.swift ../Package.resolved ../Models ../Resources)
+SOURCE_STATE := $(SOURCE_COMMIT)$(if $(SOURCE_CHANGES),-dirty)
+ifeq ($(origin BUILD_NUMBER),undefined)
+BUILD_NUMBER := $(shell git rev-list --count HEAD)
+endif
 else ifneq ($(CHANNEL),dev)
 $(error CHANNEL must be dev or appstore)
 endif
 # Optional CFBundleVersion for every bundle, which App Store Connect requires to
-# grow with every upload of a version; empty keeps the template's.
+# grow with every upload of a version; empty keeps the template's. CHANNEL=appstore
+# gives it the commit count above unless it is set.
 BUILD_NUMBER ?=
 ifneq ($(strip $(BUILD_NUMBER)),)
 ifneq ($(shell printf '%s' '$(BUILD_NUMBER)' | grep -Ex '[0-9]+(\.[0-9]+){0,2}'),$(BUILD_NUMBER))
@@ -322,7 +333,7 @@ all: signing-requirements $(APP_SIGNATURE)
 binaries: $(APP_BINARY) $(KEYBOARD_BINARY) $(ACTIVITY_BINARY)
 
 # Rebuild when identifiers, flags, signing inputs or source lists change.
-CONFIGURATION = $(CHANNEL)|$(PLATFORM)|$(BUNDLE_ID)|$(APP_GROUP)|$(URL_SCHEME)|$(UNIVERSAL_LINK)|$(DISPLAY_NAME)|$(DEPLOYMENT_TARGET)|$(SDK_PATH)|$(SWIFT_OPTIMIZATION)|$(SWIFT_FLAGS)|$(CODESIGN_IDENTITY)|$(TEAM_ID)|$(APP_PROFILE)|$(KEYBOARD_PROFILE)|$(ACTIVITY_PROFILE)|$(ICON_SOURCE)|$(XCODE_BUILD)|$(SDK_BUILD)|$(BUILD_NUMBER)|$(KEYBOARD_DICTATION)|$(APP_SOURCES)|$(KEYBOARD_SOURCES)|$(ACTIVITY_SOURCES)
+CONFIGURATION = $(CHANNEL)|$(PLATFORM)|$(BUNDLE_ID)|$(APP_GROUP)|$(URL_SCHEME)|$(UNIVERSAL_LINK)|$(DISPLAY_NAME)|$(DEPLOYMENT_TARGET)|$(SDK_PATH)|$(SWIFT_OPTIMIZATION)|$(SWIFT_FLAGS)|$(CODESIGN_IDENTITY)|$(TEAM_ID)|$(APP_PROFILE)|$(KEYBOARD_PROFILE)|$(ACTIVITY_PROFILE)|$(ICON_SOURCE)|$(XCODE_BUILD)|$(SDK_BUILD)|$(BUILD_NUMBER)|$(SOURCE_STATE)|$(KEYBOARD_DICTATION)|$(APP_SOURCES)|$(KEYBOARD_SOURCES)|$(ACTIVITY_SOURCES)
 configuration:
 	@mkdir -p "$(OBJ_DIR)"
 	@printf '%s\n' "$(CONFIGURATION)" > "$(CONFIG_STAMP).tmp"
@@ -498,6 +509,9 @@ $(APP_SIGNATURE): $(APP_BINARY) $(KEYBOARD_BINARY) $(ACTIVITY_BINARY) $(APP_ENTI
 	@$(call appintents_metadata,Sorello,$(BUNDLE_ID),$(APP_BUNDLE),$(APP_BINARY),$(APP_CONST_VALUES))
 	@$(call appintents_metadata,SorelloActivity,$(ACTIVITY_BUNDLE_ID),$(ACTIVITY_APPEX_BUNDLE),$(ACTIVITY_BINARY),$(ACTIVITY_CONST_VALUES))
 	@$(call info_plist,Config/Sorello-Info.plist,$(APP_BUNDLE)/Info.plist,$(BUNDLE_ID))
+ifneq ($(strip $(SOURCE_STATE)),)
+	@plutil -replace SorelloSourceCommit -string "$(SOURCE_STATE)" "$(APP_BUNDLE)/Info.plist"
+endif
 	@plutil -replace CFBundleURLTypes.0.CFBundleURLName -string "$(BUNDLE_ID)" "$(APP_BUNDLE)/Info.plist"
 	@plutil -replace CFBundleURLTypes.0.CFBundleURLSchemes -json '["$(URL_SCHEME)"]' "$(APP_BUNDLE)/Info.plist"
 	@$(call info_plist,Config/SorelloKeyboard-Info.plist,$(APPEX_BUNDLE)/Info.plist,$(KEYBOARD_BUNDLE_ID))
@@ -613,14 +627,18 @@ appstore-check: $(filter ipa,$(MAKECMDGOALS))
 # (ASC_KEY_ID, ASC_ISSUER_ID; the .p8 in ~/.appstoreconnect/private_keys). Both
 # send the .ipa to Apple, so neither runs as part of any other target. Each takes a private copy of the .ipa, runs the
 # App Store check on that copy with this invocation's KEYBOARD_DICTATION, stops if it fails, and sends that same copy,
-# so nothing written to $(IPA) meanwhile is sent unchecked.
+# so nothing written to $(IPA) meanwhile is sent unchecked. An upload also sends only the build of a commit that is on
+# GitHub with nothing uncommitted, and once Apple has taken it, tags that commit ios-v<version>-<build>
+# (scripts/upload-provenance.sh).
 appstore-validate appstore-upload: appstore-check
 	@[ -n "$(ASC_KEY_ID)" ] && [ -n "$(ASC_ISSUER_ID)" ] || { echo "$@ needs ASC_KEY_ID and ASC_ISSUER_ID." >&2; exit 1; }
 	@set -e; snapshot=$$(mktemp -d "$${TMPDIR:-/tmp}/sorello-upload.XXXXXX"); trap 'rm -rf "$$snapshot"' EXIT; \
 	cp "$(IPA)" "$$snapshot/Sorello.ipa"; \
 	$(call appstore_check,$$snapshot/Sorello.ipa); \
+	$(if $(filter appstore-upload,$@),sh scripts/upload-provenance.sh check "$$snapshot/Sorello.ipa";) \
 	xcrun altool $(if $(filter appstore-upload,$@),--upload-package,--validate-app) "$$snapshot/Sorello.ipa" -t ios \
-		--api-key "$(ASC_KEY_ID)" --api-issuer "$(ASC_ISSUER_ID)"
+		--api-key "$(ASC_KEY_ID)" --api-issuer "$(ASC_ISSUER_ID)"; \
+	$(if $(filter appstore-upload,$@),sh scripts/upload-provenance.sh tag "$$snapshot/Sorello.ipa";)
 
 check: typecheck test lint check-binaries
 

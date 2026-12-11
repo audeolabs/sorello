@@ -1894,7 +1894,15 @@ and ship it. This section holds what concerns both apps.
   dictation starts.
 - **Versions.** The iPhone app has its own version and build number, in
   its `Info.plist` templates and its build. `Config/identity.conf` is the
-  Mac app's alone.
+  Mac app's alone. An App Store build's number is, unless one is given,
+  the number of commits behind the one it is built from, as the Mac
+  app's is, and its app's `Info.plist` names that commit
+  (`SorelloSourceCommit`), followed by `-dirty` when files the build
+  reads had changes not committed. An upload sends only a build of a
+  commit that is on GitHub, with nothing uncommitted, and once Apple has
+  taken it, tags that commit `ios-v<version>-<build>`, such as
+  `ios-v0.1.1-720`. So every upload names the code it holds, and the
+  iPhone app's release notes start from the last one.
 - **Checks.** `make check` covers the Mac app only. The iPhone app's
   checks are `make -C iOS check`, which GitHub Actions' Check runs
   beside it on every pull request and push to `main` (section 10), and
