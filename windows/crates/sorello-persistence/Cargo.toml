@@ -1,0 +1,20 @@
+[package]
+name = "sorello-persistence"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The binding types, the session's settings, the Run Log port and Diagnostics.
+sorello-core = { workspace = true }
+# How the files are read, replaced, moved aside and removed, and waited for while another process holds one.
+sorello-files = { workspace = true }
+# RuleOptions, VoiceMacro and MacroKey: the settings and macros become the text rules here.
+sorello-text = { workspace = true }
+# settings.json, macros.json and the Run Log's index.
+serde = { workspace = true }
+serde_json = { workspace = true }

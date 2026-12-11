@@ -1,0 +1,12 @@
+[package]
+name = "sorello-files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# `std` only: how the app's own files are read, replaced, moved aside and removed, in one place.
+[dependencies]

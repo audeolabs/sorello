@@ -1,0 +1,82 @@
+//! ln(d) for the depths a bias graph can have (ruling E8): read from a table, so a bonus never depends on a C
+//! runtime's `log`. The values are the decoder specification's Appendix A, each the correctly rounded `f64` natural
+//! logarithm of `d`. They equal macOS's `log` and Rust's `f64::ln` on an Apple-silicon Mac, so the Mac's `BiasGraph`
+//! and this one give the same bonuses.
+
+/// The deepest state a graph has: the longest phrase it accepts, in tokens.
+pub(crate) const MAX_DEPTH: usize = 256;
+
+/// ln(d) for `d` in 1…=[`MAX_DEPTH`], or `None` for any other depth.
+pub(crate) fn ln_depth(depth: usize) -> Option<f64> {
+    let index = depth.checked_sub(1)?;
+    LN_BITS.get(index).map(|&bits| f64::from_bits(bits))
+}
+
+/// `LN_BITS[d - 1]` is the bit pattern of ln(d). Four to a row, so the table reads like the specification's.
+#[rustfmt::skip]
+const LN_BITS: [u64; MAX_DEPTH] = [
+    0x0000_0000_0000_0000, 0x3fe6_2e42_fefa_39ef, 0x3ff1_93ea_7aad_030b, 0x3ff6_2e42_fefa_39ef,
+    0x3ff9_c041_f7ed_8d33, 0x3ffc_ab0b_fa2a_2002, 0x3fff_2272_ae32_5a57, 0x4000_a2b2_3f3b_ab73,
+    0x4001_93ea_7aad_030b, 0x4002_6bb1_bbb5_5516, 0x4003_2ee3_b77f_374c, 0x4003_e116_bcd3_9e7d,
+    0x4004_8504_2b31_8c51, 0x4005_1cca_16d7_bba7, 0x4005_aa16_394d_481f, 0x4006_2e42_fefa_39ef,
+    0x4006_aa6b_c1fa_7f7a, 0x4007_1f7b_3a6b_9186, 0x4007_8e36_0604_b32c, 0x4007_f742_7b73_e391,
+    0x4008_5b2e_946f_aeb1, 0x4008_ba74_773d_c5c8, 0x4009_157d_fdd1_b3f0, 0x4009_6ca7_7c92_2cf9,
+    0x4009_c041_f7ed_8d33, 0x400a_1094_eaf0_1acd, 0x400a_5ddf_b803_8490, 0x400a_a85a_d696_4a23,
+    0x400a_f038_cbcd_fe1f, 0x400b_35a6_f90b_d69b, 0x400b_78ce_4891_2b5a, 0x400b_b9d3_beb8_c86b,
+    0x400b_f8d8_f4d5_b8d1, 0x400c_35fc_81b9_0df6, 0x400c_715a_530f_f3c5, 0x400c_ab0b_fa2a_2002,
+    0x400c_e328_ee3a_c7bd, 0x400d_19c6_c5c3_41a8, 0x400d_4ef9_6888_0dd6, 0x400d_82d3_3b32_720d,
+    0x400d_b565_458e_ac4e, 0x400d_e6bf_542e_3d2d, 0x400e_16f0_1614_ec11, 0x400e_4605_36fc_5443,
+    0x400e_740b_76a3_c9a4, 0x400e_a10e_bd90_426c, 0x400e_cd1a_2f90_f0b6, 0x400e_f838_3c50_bb75,
+    0x400f_2272_ae32_5a57, 0x400f_4bd2_b7ac_1baf, 0x400f_7460_ff51_00ff, 0x400f_9c25_aaae_a949,
+    0x400f_c328_6822_3cab, 0x400f_e970_77c2_130c, 0x4010_0782_59ba_fef3, 0x4010_19f5_cb2a_6c50,
+    0x4010_2c15_a1ad_9a59, 0x4010_3de4_c5c6_464d, 0x4010_4f65_f9c7_2979, 0x4010_609b_dc65_328b,
+    0x4010_7188_eb12_6c0d, 0x4010_822f_8427_dceb, 0x4010_9291_e8e3_181b, 0x4010_a2b2_3f3b_ab73,
+    0x4010_b292_9394_2975, 0x4010_c234_da4a_23a6, 0x4010_d19a_f128_112d, 0x4010_e0c6_a0bb_ce39,
+    0x4010_efb9_9d94_1abb, 0x4010_fe75_8967_4121, 0x4011_0cfb_f424_d6c9, 0x4011_1b4e_5cf4_573f,
+    0x4011_296e_3322_2fe6, 0x4011_375c_d6fc_ab1d, 0x4011_451b_9aa2_075c, 0x4011_52ab_c2c0_e812,
+    0x4011_600e_874c_323c, 0x4011_6d45_1423_4e29, 0x4011_7a50_89af_b173, 0x4011_8731_fd78_8044,
+    0x4011_93ea_7aad_030b, 0x4011_a07b_02a6_9d65, 0x4011_ace4_8d62_e482, 0x4011_b928_09f6_65d4,
+    0x4011_c546_5ef8_a30a, 0x4011_d140_6ae9_bd46, 0x4011_dd17_0492_3fd2, 0x4011_e8ca_fb5d_7160,
+    0x4011_f45d_17ae_8af6, 0x4011_ffce_1b31_2c10, 0x4012_0b1e_c125_5cbe, 0x4012_164f_bea7_6874,
+    0x4012_2161_c2f3_d670, 0x4012_2c55_77a7_bf99, 0x4012_372b_80fd_bce3, 0x4012_41e4_7e07_a4f8,
+    0x4012_4c81_08e5_4bf8, 0x4012_5701_b6f8_746a, 0x4012_6167_1916_1d2b, 0x4012_6bb1_bbb5_5516,
+    0x4012_75e2_271b_ba31, 0x4012_7ff8_df87_c7bd, 0x4012_89f6_6559_13ec, 0x4012_93db_3536_9be2,
+    0x4012_9da7_c833_3aa5, 0x4012_a75c_93f0_6593, 0x4012_b0fa_0abf_475b, 0x4012_ba80_9bc0_50c4,
+    0x4012_c3f0_b301_5506, 0x4012_cd4a_b99a_4631, 0x4012_d68f_15c8_a4a1, 0x4012_dfbe_2b09_b38d,
+    0x4012_e8d8_5a33_835c, 0x4012_f1de_018c_e197, 0x4012_facf_7ce4_3d45, 0x4013_03ad_25a5_8d8b,
+    0x4013_0c77_52ef_47ae, 0x4013_152e_59a6_70b7, 0x4013_1dd2_8c89_d653, 0x4013_2664_3c44_79c9,
+    0x4013_2ee3_b77f_374c, 0x4013_3751_4af1_b34b, 0x4013_3fad_4172_96e9, 0x4013_47f7_e407_2429,
+    0x4013_5031_79f2_29e7, 0x4013_585a_48c2_5f59, 0x4013_6072_9460_2e42, 0x4013_687a_9f1a_f2b1,
+    0x4013_7072_a9b5_b6cb, 0x4013_785a_f373_70b3, 0x4013_8033_ba22_c862, 0x4013_87fd_3a29_6ae4,
+    0x4013_8fb7_ae8e_f02c, 0x4013_9763_5107_586b, 0x4013_9f00_59fd_2595, 0x4013_a68f_009b_1577,
+    0x4013_ae0f_7ad5_809d, 0x4013_b581_fd73_61f9, 0x4013_bce6_bc17_0b12, 0x4013_c43d_e946_885e,
+    0x4013_cb87_b673_b91e, 0x4013_d2c4_5404_1e07, 0x4013_d9f3_f158_61ce, 0x4013_e116_bcd3_9e7d,
+    0x4013_e82c_e3e2_625c, 0x4013_ef36_9301_7724, 0x4013_f633_f5c4_6dee, 0x4013_fd25_36db_f25a,
+    0x4014_040a_801b_e72d, 0x4014_0ae3_fa81_4e9a, 0x4014_11b1_ce38_0053, 0x4014_1874_22a0_2f50,
+    0x4014_1f2b_1e53_c142, 0x4014_25d6_e72b_797a, 0x4014_2c77_a243_f8fa, 0x4014_330d_7402_9567,
+    0x4014_3998_801a_085c, 0x4014_4018_e98e_f8b1, 0x4014_468e_d2bc_5f18, 0x4014_4cfa_5d57_c782,
+    0x4014_535b_aa75_708e, 0x4014_59b2_da8c_4a48, 0x4014_6000_0d79_d57b, 0x4014_6643_6285_e4a3,
+    0x4014_6c7c_f866_3fb5, 0x4014_72ac_ed42_2bc0, 0x4014_78d3_5eb5_d75f, 0x4014_7ef0_69d5_ad12,
+    0x4014_8504_2b31_8c51, 0x4014_8b0e_bed7_ea48, 0x4014_9110_4058_db1c, 0x4014_9708_cac9_0484,
+    0x4014_9cf8_78c4_7a87, 0x4014_a2df_6471_8710, 0x4014_a8bd_a783_5d30, 0x4014_ae93_5b3c_b89d,
+    0x4014_b460_9872_6a3b, 0x4014_ba25_778d_d234, 0x4014_bfe2_108f_4858, 0x4014_c596_7b10_734e,
+    0x4014_cb42_ce46_8f2b, 0x4014_d0e7_2104_a3fc, 0x4014_d683_89bd_acd0, 0x4014_dc18_1e86_afb2,
+    0x4014_e1a4_f518_c72b, 0x4014_e72a_22d3_1dae, 0x4014_eca7_bcbc_db63, 0x4014_f21d_d787_06d7,
+    0x4014_f78c_878e_58de, 0x4014_fcf3_e0dd_0421, 0x4015_0253_f72c_70ba, 0x4015_07ac_dde6_ec36,
+    0x4015_0cfe_a829_4e62, 0x4015_1249_68c4_9336, 0x4015_178d_323f_6a38, 0x4015_1cca_16d7_bba7,
+    0x4015_2200_2884_23c1, 0x4015_272f_78f5_6469, 0x4015_2c58_1997_cd86, 0x4015_317a_1b94_9c53,
+    0x4015_3695_8fd3_51f0, 0x4015_3baa_86fb_016f, 0x4015_40b9_1173_95a5, 0x4015_45c1_3f67_0efb,
+    0x4015_4ac3_20c2_b974, 0x4015_4fbe_c538_5b2a, 0x4015_54b4_3c3f_5b7d, 0x4015_59a3_9515_e320,
+    0x4015_5e8c_dec1_f53c, 0x4015_6370_2812_81e3, 0x4015_684d_7fa0_71fb, 0x4015_6d24_f3cf_acd1,
+    0x4015_71f6_92d0_178c, 0x4015_76c2_6a9e_8e99, 0x4015_7b88_8905_d955, 0x4015_8048_fb9f_9802,
+    0x4015_8503_cfd5_2c43, 0x4015_89b9_12e0_9c44, 0x4015_8e68_d1cd_70a9, 0x4015_9313_1979_8d6f,
+    0x4015_97b7_f696_05e5, 0x4015_9c57_75a7_ebdf, 0x4015_a0f1_a309_1a36, 0x4015_a586_8ae8_facb,
+    0x4015_aa16_394d_481f, 0x4015_aea0_ba12_ca9a, 0x4015_b326_18ee_11ab, 0x4015_b7a6_616c_28d5,
+    0x4015_bc21_9ef3_48c3, 0x4015_c097_dcc3_8483, 0x4015_c509_25f7_72fe, 0x4015_c975_8584_d4c9,
+    0x4015_cddd_063d_365f, 0x4015_d23f_b2ce_8eec, 0x4015_d69d_95c3_dba8, 0x4015_daf6_b985_b7f5,
+    0x4015_df4b_285a_f236, 0x4015_e39a_ec69_1d91, 0x4015_e7e6_0fb5_209a, 0x4015_ec2c_9c23_c107,
+    0x4015_f06e_9b7a_2c7e, 0x4015_f4ac_175e_7e8a, 0x4015_f8e5_1958_43cd, 0x4015_fd19_aad0_fa89,
+    0x4016_0149_d514_9079, 0x4016_0575_a151_de27, 0x4016_099d_189b_1fbf, 0x4016_0dc0_43e6_6b67,
+    0x4016_11df_2c0e_2544, 0x4016_15f9_d9d1_7124, 0x4016_1a10_55d4_a1e2, 0x4016_1e22_a8a1_a697,
+    0x4016_2230_daa8_759e, 0x4016_263a_f43f_7580, 0x4016_2a40_fda3_e3cc, 0x4016_2e42_fefa_39ef,
+];

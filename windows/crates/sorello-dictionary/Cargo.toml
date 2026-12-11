@@ -1,0 +1,18 @@
+[package]
+name = "sorello-dictionary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# How dictionary.json is read, replaced and moved aside, and waited for while another process holds it.
+sorello-files = { workspace = true }
+# General categories (letters, marks, decimal digits, connector punctuation), which `std` does not expose.
+unicode-properties = { workspace = true }
+# dictionary.json.
+serde = { workspace = true }
+serde_json = { workspace = true }

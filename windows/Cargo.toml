@@ -4,9 +4,12 @@
 resolver = "3"
 members = [
     "crates/sorello-core",
+    "crates/sorello-files",
     "crates/sorello-text",
+    "crates/sorello-dictionary",
     "crates/sorello-design",
     "crates/sorello-chunk",
+    "crates/sorello-persistence",
 ]
 
 [workspace.package]
