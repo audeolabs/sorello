@@ -4,7 +4,7 @@ import Foundation
 // state `MeetingState.reduce` changes.
 
 /// Who said a line: the microphone is "me", what the Mac plays is "them".
-public enum MeetingSpeaker: String, Sendable, CaseIterable {
+public enum MeetingSpeaker: String, Sendable, CaseIterable, Codable {
     case me, them
 }
 
@@ -67,6 +67,9 @@ public struct Meeting: Equatable, Sendable {
     /// Ordered by `start`, then by `id`.
     public internal(set) var lines: [MeetingLine]
 
+    /// True only until another turn contributes text.
+    public internal(set) var isSaved = false
+
     /// The monotonic time `start` counts from: the first capture's start.
     var zero: TimeInterval
     /// Each capture's start, by attempt, as seconds after `zero`.
@@ -91,6 +94,17 @@ public struct MeetingState: Equatable, Sendable {
     /// Nil until a capture starts, and again after Clear, or once every capture has ended with no line.
     public internal(set) var meeting: Meeting?
     public internal(set) var notice: MeetingNotice?
+
+    /// After Stop more lines can still arrive, even when all visible rows already have text.
+    public var isFinishing: Bool {
+        guard let meeting, capture == .idle else { return false }
+        return !meeting.ending.isEmpty || meeting.lines.contains { $0.text == nil }
+    }
+
+    public var needsQuitDecision: Bool {
+        guard let meeting else { return false }
+        return capture != .idle || isFinishing || !meeting.isSaved
+    }
 
     /// The last attempt number taken.
     var attempts: UInt64 = 0

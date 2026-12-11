@@ -24,25 +24,48 @@ struct TranscribePanels {
 
     /// The save panel, offering `name`, and then `text` written where the user chose, as plain UTF-8 text. If it
     /// cannot be written, a sheet says so; it never names the file or quotes the text.
-    func save(_ text: String, name: String) {
-        guard let window = window(), window.attachedSheet == nil else { return }
+    func save(_ text: String, name: String, completed: @escaping @MainActor (Bool) -> Void) {
+        guard let window = window(), window.attachedSheet == nil else { return completed(false) }
+        let panel = savePanel(name)
+        panel.beginSheetModal(for: window) { response in
+            MainActor.assumeIsolated {
+                completed(response == .OK && write(text, to: panel.url, presentingOn: window))
+            }
+        }
+    }
+
+    /// At launch and quit the app may have no window to host a sheet.
+    func saveModal(_ text: String, name: String) -> Bool {
+        NSApp.activate()
+        let panel = savePanel(name)
+        return panel.runModal() == .OK && write(text, to: panel.url)
+    }
+
+    private func savePanel(_ name: String) -> NSSavePanel {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.plainText]
         panel.nameFieldStringValue = name
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
-        panel.beginSheetModal(for: window) { response in
-            guard response == .OK, let destination = panel.url else { return }
-            MainActor.assumeIsolated {
-                do {
-                    try Data(text.utf8).write(to: destination, options: .atomic)
-                } catch {
-                    let alert = NSAlert()
-                    alert.messageText = String(localized: "The text couldn’t be saved")
-                    alert.informativeText = String(localized: "Choose another place, or check there is room on the disk.")
-                    alert.beginSheetModal(for: window)
-                }
+        return panel
+    }
+
+    private func write(_ text: String, to destination: URL?, presentingOn window: NSWindow? = nil) -> Bool {
+        guard let destination else { return false }
+        do {
+            try Data(text.utf8).write(to: destination, options: .atomic)
+            return true
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = String(localized: "The text couldn’t be saved")
+            alert.informativeText = String(localized: "Choose another place, or check there is room on the disk.")
+            if let window {
+                alert.beginSheetModal(for: window)
+            } else {
+                NSApp.activate()
+                alert.runModal()
             }
+            return false
         }
     }
 }

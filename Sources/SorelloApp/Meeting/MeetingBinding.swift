@@ -7,7 +7,7 @@ import SorelloUI
 struct MeetingScreenPorts {
     var copy: @MainActor (String) -> Void = { _ in }
     /// Shows the save panel as a sheet on the main window, offering `name`, and writes `text` where the user chooses.
-    var save: @MainActor (_ text: String, _ name: String) -> Void = { _, _ in }
+    var save: @MainActor (String, String, @escaping @MainActor (Bool) -> Void) -> Void = { _, _, done in done(false) }
     var openScreenRecordingSettings: @MainActor () -> Void = {}
     var openMicrophoneSettings: @MainActor () -> Void = {}
     /// Opens the main window's General screen, where the model is downloaded.
@@ -39,7 +39,7 @@ final class MeetingBinding {
             start: { runtime.start() }, stop: { runtime.stop() }, resume: { runtime.start() },
             clear: { runtime.clear() },
             copy: { [weak self] in if let self, let text = transcript { ports.copy(text.text) } },
-            save: { [weak self] in if let self, let text = transcript { ports.save(text.text, text.name) } },
+            save: { [weak self] in self?.save() },
             perform: { remedy in
                 switch remedy {
                 case .openScreenRecordingSettings: ports.openScreenRecordingSettings()
@@ -50,8 +50,55 @@ final class MeetingBinding {
             })
     }
 
+    private func save() {
+        guard let meeting = runtime.state.meeting, !runtime.state.isFinishing, runtime.state.capture == .idle else { return }
+        ports.save(Self.transcript(meeting, timeZone: timeZone), Self.fileName(began: meeting.began, timeZone: timeZone)) {
+            [weak runtime] written in
+            if written { runtime?.exported(meeting) }
+        }
+    }
+
+    enum QuitChoice { case save, discard, cancel }
+
+    /// Decide before shutting down any part of the app. Consult the runtime even when the window is closed.
+    func prepareToQuit(choose: () async -> QuitChoice, save: (String, String) -> Bool,
+                       limit: Duration = .seconds(10), finishing: () -> Void = {},
+                       timedOut: () -> Void = {}) async -> Bool {
+        guard runtime.state.needsQuitDecision else { return true }
+        switch await choose() {
+        case .cancel: return false
+        case .discard:
+            runtime.stop()
+            runtime.clear()
+            return true
+        case .save:
+            runtime.stop()
+            if runtime.state.isFinishing { finishing() }
+            let deadline = ContinuousClock.now + limit
+            while runtime.state.isFinishing {
+                guard ContinuousClock.now < deadline else {
+                    timedOut()
+                    return false
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            return saveUnsavedText(using: save)
+        }
+    }
+
+    /// At launch or quit, finish the save before proceeding with any pending file open or termination.
+    func saveUnsavedText(using save: (String, String) -> Bool) -> Bool {
+        guard runtime.state.capture == .idle, !runtime.state.isFinishing else { return false }
+        guard let meeting = runtime.state.meeting, !meeting.isSaved else { return true }
+        guard save(Self.transcript(meeting, timeZone: timeZone),
+                   Self.fileName(began: meeting.began, timeZone: timeZone)) else { return false }
+        runtime.exported(meeting)
+        return !runtime.state.needsQuitDecision
+    }
+
     /// Shows the meeting as it is now. The app calls it whenever the meeting changes.
     func refresh() {
+        if model.isFinishing != runtime.state.isFinishing { model.isFinishing = runtime.state.isFinishing }
         let screen = Self.screen(runtime.state)
         if model.stage != screen.stage { model.stage = screen.stage }
         if model.rows != screen.rows { model.rows = screen.rows }

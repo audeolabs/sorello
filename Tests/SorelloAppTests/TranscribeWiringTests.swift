@@ -29,7 +29,7 @@ import TextRules
         defer { if opened { harness.windows.transcribe.open() } }
         let shell = Shell()
         harness.app.navigation.chooseAudioFile = { shell.pickers.append($0) }
-        harness.app.navigation.saveText = { shell.saved.append(($0, $1)) }
+        harness.app.navigation.saveText = { shell.saved.append(($0, $1)); $2(true) }
         harness.app.navigation.openMain = { shell.opened.append($0) }
         return shell
     }

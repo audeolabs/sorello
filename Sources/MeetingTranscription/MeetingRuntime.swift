@@ -29,6 +29,16 @@ public final class MeetingRuntime {
     @ObservationIgnored private let transcriptions = Transcriptions()
     @ObservationIgnored private var lastTurn: UInt64 = 0
 
+    /// The app chooses whether to keep a draft. A nil value retires the previous draft.
+    @ObservationIgnored public var checkpoint: @MainActor (Meeting?) -> Void = { _ in }
+
+    public func restore(_ draft: MeetingDraft) {
+        send(.restore(draft, at: ports.clock.now, date: ports.date()))
+        lastTurn = max(lastTurn, UInt64(state.meeting?.lines.count ?? 0))
+    }
+
+    public func exported(_ snapshot: Meeting) { send(.exported(snapshot)) }
+
     /// - Parameters:
     ///   - request: The capture request; read once when each capture starts, and kept for it.
     ///   - rules: The user's text rules; read once when each capture starts, and kept for its lines.
@@ -93,6 +103,9 @@ public final class MeetingRuntime {
             }
         case .forget:
             transcriptions.cancelAll()
+            checkpoint(nil)
+        case .checkpoint:
+            checkpoint(state.meeting?.isSaved == false ? state.meeting : nil)
         }
     }
 

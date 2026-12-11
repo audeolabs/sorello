@@ -260,6 +260,7 @@ public final class MeetingModel {
     public var appName: String
     /// What the screen shows.
     public var stage: MeetingStage
+    public var isFinishing = false
     /// The transcript, in order.
     public var rows: [MeetingRow]
     /// Why the meeting is not being heard, shown in `empty` and `stopped`.
@@ -284,7 +285,7 @@ public final class MeetingModel {
         case .empty: nil
         case .starting: rows.isEmpty ? nil : MeetingWords.starting
         case .listening: MeetingWords.listening
-        case .stopped: MeetingWords.stopped
+        case .stopped: isFinishing ? String(localized: "Finishing…") : MeetingWords.stopped
         }
     }
 
@@ -301,7 +302,7 @@ public final class MeetingModel {
 
     /// Whether Copy and Save… can be used: the meeting has stopped, and it has lines, every one with its text.
     public var canCopyAndSave: Bool {
-        stage == .stopped && !rows.isEmpty && rows.allSatisfy { $0.text != nil }
+        stage == .stopped && !isFinishing && !rows.isEmpty && rows.allSatisfy { $0.text != nil }
     }
 
     /// Whether `control` can be pressed now. While the meeting is starting, only Cancel can.

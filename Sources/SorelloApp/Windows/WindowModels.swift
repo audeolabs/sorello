@@ -48,13 +48,13 @@ final class WindowModels {
             rules: { TextRulesSnapshot(settings: app.settings, macros: app.macros.macros).options },
             ports: TranscribePorts(show: { app.navigation.openMain(.transcribe) },
                                    chooseFile: { app.navigation.chooseAudioFile($0) },
-                                   save: { app.navigation.saveText($0, $1) },
+                                   save: { app.navigation.saveText($0, $1) { _ in } },
                                    copy: { app.platform.system.copy($0) },
                                    openGeneral: { app.navigation.openMain(.general) },
                                    prepareModel: { await speech.prepare() }))
         meeting = app.meeting.map { runtime in
             MeetingBinding(appName: app.info.name, runtime: runtime, ports: MeetingScreenPorts(
-                copy: { app.platform.system.copy($0) }, save: { app.navigation.saveText($0, $1) },
+                copy: { app.platform.system.copy($0) }, save: { app.navigation.saveText($0, $1, $2) },
                 openScreenRecordingSettings: { app.meetingPlatform?.permission.openSettings() },
                 openMicrophoneSettings: { app.platform.system.openMicrophoneSettings() },
                 openGeneral: { app.navigation.openMain(.general) }, retryModel: { app.runtime.retryPreparation() }))

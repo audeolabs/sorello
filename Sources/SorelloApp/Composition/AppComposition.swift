@@ -49,7 +49,9 @@ struct Navigation {
     /// Shows the file picker as a sheet on the main window, and hands over the file chosen, if any.
     var chooseAudioFile: @MainActor (_ chosen: @escaping @MainActor (URL) -> Void) -> Void = { _ in }
     /// Shows the save panel as a sheet on the main window, offering `name`, and writes `text` where the user chooses.
-    var saveText: @MainActor (_ text: String, _ name: String) -> Void = { _, _ in }
+    var saveText: @MainActor (String, String, @escaping @MainActor (Bool) -> Void) -> Void = { _, _, done in
+        done(false)
+    }
     /// Brings a window that is open in front again, as after the system's microphone prompt; a closed one stays shut.
     var bringBack: @MainActor (AppWindow) -> Void = { _ in }
     var showNotice: @MainActor (_ title: String, _ files: [URL]) -> Void = { _, _ in }
@@ -81,6 +83,9 @@ final class AppComposition {
     let settings: SettingsStore
     let macros: MacroStore
     let history: HistoryStore
+    let meetingDrafts: MeetingDraftStore
+    /// A previous launch's unreadable file belongs to no current meeting. Only an explicit opt-out may remove it.
+    private var unreadableDraft = false
     let dictionary: DictionaryLibrary
     let speech: any AppSpeech
     /// Transcribes the Transcribe screen's files with `speech`.
@@ -140,6 +145,7 @@ final class AppComposition {
         }
         let settings = SettingsStore(defaults: storage.defaults)
         self.settings = settings
+        meetingDrafts = MeetingDraftStore(paths: paths)
         let macros = MacroStore(fileURL: paths.macrosFile)
         self.macros = macros
         history = HistoryStore(directory: paths.historyDirectory, isEnabled: { settings.keepRunLog })
@@ -283,6 +289,7 @@ final class AppComposition {
                 rules: { TextRuleOptions(settings: settings, macros: macros.macros) })
         }
         self.meeting = meeting
+        meeting?.checkpoint = { [weak self] in self?.checkpoint($0) }
         relay.meeting = meeting
         // An enrollment waits while a dictation, a screen note or a meeting has the microphone.
         voice?.isDictating = { [weak runtime, weak notes, weak meeting] in
@@ -300,6 +307,20 @@ final class AppComposition {
         live.accessibilityTrusted = platform.accessibility.isTrusted
         live.microphones = platform.microphones.current()
         live.screenRecordingGranted = screenNotes?.permission.isGranted ?? false
+        if let meeting {
+            if settings.meetingTranscripts && settings.meetingRecovery {
+                do {
+                    if let draft = try meetingDrafts.read() { meeting.restore(draft) }
+                } catch {
+                    unreadableDraft = true
+                    navigation.alert(String(localized: "Couldn’t read the previous meeting draft"),
+                                     String(localized: "Recovery is paused. To delete the draft and start over, turn recovery off and on in Labs."))
+                }
+            } else {
+                if settings.meetingRecovery { settings.meetingRecovery = false }
+                checkpoint(nil)
+            }
+        }
         notes?.start()
         voiceIsolation?.start()
         let history = self.history
@@ -314,6 +335,33 @@ final class AppComposition {
         // could read it.
         defaults.removeObject(forKey: Updates.storedFeedKey)
         updater?.start()
+    }
+
+    func setMeetingRecovery(_ enabled: Bool) {
+        settings.meetingRecovery = enabled
+        checkpoint(enabled ? meeting?.state.meeting : nil)
+    }
+
+    private func checkpoint(_ meeting: Meeting?) {
+        let enabled = settings.meetingTranscripts && settings.meetingRecovery
+        guard !unreadableDraft || !enabled else { return }
+        guard let meeting else {
+            do {
+                try meetingDrafts.remove()
+                unreadableDraft = false
+            } catch {
+                navigation.alert(String(localized: "Couldn’t remove the meeting draft"),
+                                 String(localized: "A copy of the transcript may still be on this Mac."))
+            }
+            return
+        }
+        guard enabled else { return }
+        meetingDrafts.write(meeting) { [weak self] in self?.recoveryFailed() }
+    }
+
+    private func recoveryFailed() {
+        navigation.alert(String(localized: "Meeting recovery is unavailable"),
+                         String(localized: "Sorello will retry after the next line. Use Save… before quitting."))
     }
 
     /// Starts the model's download. Only the user's Download, in setup or on the General screen, calls this.
@@ -379,6 +427,7 @@ final class AppComposition {
                 async let quit: Void? = notes?.quitting()
                 async let saved: Void? = voice?.saved()
                 _ = await (idle, released, quit, saved)
+                await meetingDrafts.flush()
                 finish()
             }
             Task {
@@ -426,6 +475,7 @@ final class AppComposition {
                 let on = settings.meetingTranscripts
                 defer { meetingsOn = on }
                 guard meetingsOn && !on else { return }
+                settings.meetingRecovery = false
                 meeting.stop()
                 meeting.clear()
             })

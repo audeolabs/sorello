@@ -54,6 +54,8 @@ extension WindowModels {
             guard let lab = all.first(where: { $0.experiment.id == id }) else { return }
             app.settings[keyPath: lab.setting] = on
         })
+        follow(for: .main) { labs.meetingRecovery = app.settings.meetingRecovery }
+        labs.changeMeetingRecovery = { app.setMeetingRecovery($0) }
         guard let voice = app.voiceIsolation else { return }
         follow(for: .main) { labs.voiceIsolation = voice.labsUIState }
         labs.voiceIsolationActions = { voice.perform($0) }

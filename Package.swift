@@ -41,7 +41,7 @@ let package = Package(
         .target(name: "MeetingTranscription", dependencies: ["DictationCore", "TextRules"], swiftSettings: strict),
         .target(name: "SpeechEngine", dependencies: ["DictationCore", "DictionaryKit"],
                 cSettings: [.define("ACCELERATE_NEW_LAPACK")], swiftSettings: strict),
-        .target(name: "Persistence", dependencies: ["DictationCore", "TextRules"], swiftSettings: strict),
+        .target(name: "Persistence", dependencies: ["DictationCore", "TextRules", "MeetingTranscription"], swiftSettings: strict),
         .target(name: "FileTranscription", dependencies: ["SpeechEngine", "TextRules", "DictationCore"],
                 swiftSettings: strict),
 
