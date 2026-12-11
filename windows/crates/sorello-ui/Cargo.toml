@@ -1,0 +1,15 @@
+[package]
+name = "sorello-ui"
+description = "Sorello's Rune views: the pill, the main window and its screens, setup, the tray menu's rows. Draws values, reports actions."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rune = { workspace = true }
+rune-kit-core = { workspace = true }
+sorello-design = { workspace = true }

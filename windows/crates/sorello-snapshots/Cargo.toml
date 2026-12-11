@@ -1,0 +1,17 @@
+[package]
+name = "sorello-snapshots"
+description = "Renders every pill state, screen and setup step to PNG on the Mac, from the views the app draws."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rune = { workspace = true }
+sorello-core = { workspace = true }
+sorello-design = { workspace = true }
+sorello-model = { workspace = true }
+sorello-ui = { workspace = true }
