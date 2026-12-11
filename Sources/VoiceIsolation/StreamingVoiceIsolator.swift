@@ -20,7 +20,9 @@ enum ChunkOutcome: Sendable, Equatable {
 /// work is done during capture. A chunk without overlap is checked turn by turn against the profile; a chunk with
 /// overlapping voices is separated in the background, one chunk at a time, and the user's stem replaces it only when
 /// there is evidence of a real interferer. At most three separations wait at once; an overlapping chunk beyond them is
-/// judged turn by turn instead. Kept chunks are joined by Hann overlap-add, so a kept sample no other chunk covers
+/// judged turn by turn instead. Kept chunks are joined by Hann overlap-add in a bounded sliding window: settled chunk
+/// outcomes and drained or silent/rejected overlap-add regions are retired immediately, while the raw recording is
+/// preserved in fixed-size pages for recovery and deferred adaptation reports. A kept sample no other chunk covers
 /// comes through unchanged, and a rejected chunk fades its neighbours out rather than cutting them off. What no later
 /// chunk can change drains to speech recognition while the user is still talking. `finish` judges only the trailing
 /// partial chunk and leaves the whole-recording report until after the paste. Model failures fail open: the chunk,
@@ -38,11 +40,26 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
     /// A buffer whose active level is at or below this is silent.
     static let silentRMS: Float = 0.003
 
-    /// A chunk of `raw`: its outcome once settled, or the separation that will settle it.
-    private struct Chunk {
-        var range: Range<Int>
-        var outcome: ChunkOutcome?
-        var task: Task<ChunkOutcome, Never>?
+    /// Observable working-storage footprint of the active sliding window (excluding the raw recording kept for recovery).
+    struct WorkingStorageMetrics: Sendable, Equatable {
+        var bufferedChunkCount: Int
+        var pendingSeparationCount: Int
+        var overlapWindowSampleCount: Int
+        var overlapWindowCapacity: Int
+    }
+
+    var workingStorageMetrics: WorkingStorageMetrics {
+        WorkingStorageMetrics(
+            bufferedChunkCount: chunks.count,
+            pendingSeparationCount: pendingSeparations.count,
+            overlapWindowSampleCount: ola.liveSampleCount,
+            overlapWindowCapacity: ola.allocatedSlotCount
+        )
+    }
+
+    private struct PendingSeparation {
+        let chunkID: Int
+        let task: Task<ChunkOutcome, Never>
     }
 
     private let separator: (any OverlapSeparating)?
@@ -53,14 +70,14 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
         0.5 - 0.5 * cos(2 * Float.pi * Float($0) / Float(chunkSamples - 1))
     }
     private static let minimumKeptWeight: Float = 1e-3
-    private var raw: [Float] = []
+    private var raw = RawAudioBuffer()
     private var nextStart = 0
-    private var chunks: [Chunk] = []
-    private var lastSeparation: Task<ChunkOutcome, Never>?
-    /// Overlap-add of the settled chunks so far.
-    private var accumulated = 0
-    private var olaSum: [Float] = []
-    private var olaWeight: [Float] = []
+    private var lastChunkUpperBound = 0
+    private var chunks = ChunkQueue()
+    /// Pending separation tasks in strictly ascending `chunkID` order (`count <= maximumPendingSeparations`).
+    private var pendingSeparations: [PendingSeparation] = []
+    /// Bounded sliding overlap-add window covering the live overlap frontier.
+    private var ola = SlidingOverlapAdd()
     private var drained = 0
     private var keptAny = false
     private var changed = false
@@ -75,14 +92,14 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
     }
 
     deinit {
-        for chunk in chunks { chunk.task?.cancel() }
+        for pending in pendingSeparations { pending.task.cancel() }
     }
 
     /// Takes captured samples, judges every chunk they complete, and returns the isolated audio no later chunk can
     /// change: nothing until a chunk of the user's has been kept, so a TV alone streams nothing.
     public func appendAndDrain(_ samples: [Float]) async -> [Float] {
         guard !cancelled, !finished else { return [] }
-        raw += samples
+        raw.append(samples)
         while nextStart + Self.chunkSamples <= raw.count {
             judgeChunk(end: nextStart + Self.chunkSamples, isLast: false)
             nextStart += Self.hopSamples
@@ -93,24 +110,29 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
     public func finish() async -> VoiceIsolationFinish {
         guard !cancelled, !finished else { return VoiceIsolationFinish(decision: .passRaw, tailSamples: []) }
         finished = true
-        if raw.count > (chunks.last?.range.upperBound ?? 0) { judgeChunk(end: raw.count, isLast: true) }
-        for index in chunks.indices {
-            if let task = chunks[index].task { settle(index, await task.value) }
+        if raw.count > lastChunkUpperBound { judgeChunk(end: raw.count, isLast: true) }
+        while !cancelled, let pending = pendingSeparations.first {
+            let outcome = await pending.task.value
+            settle(pending.chunkID, outcome)
         }
-        lastSeparation = nil
         guard !cancelled else { return VoiceIsolationFinish(decision: .passRaw, tailSamples: []) }
-        accumulate(upTo: chunks.count)
-        let tail = finalize(drained..<raw.count)
-        let raw = raw, judge = judge
+        let tail = consumeChunks(upTo: chunks.nextID, finalUpperBound: raw.count, isFinishing: true)
+        let rawCount = raw.count
+        var rawBuffer = raw
+        raw.reset()
+        ola.reset()
+        chunks.reset()
+        let judge = judge
         guard keptAny, drained > 0 || VoiceMath.activeRMS(tail) >= Self.silentRMS else {
             // Speech recognition is skipped, so the report is ready at once for "That Was Me".
-            let report = judge.report(raw: raw, decision: nil)
+            let report = judge.report(raw: rawBuffer.takeFlattened(), decision: nil)
             return VoiceIsolationFinish(decision: report.decision, tailSamples: [], report: .immediate(report))
         }
-        drained = raw.count
+        drained = rawCount
         let decision: VoiceIsolationDecision = changed ? .filtered : .passRaw
+        let immutableRaw = rawBuffer
         return VoiceIsolationFinish(decision: decision, tailSamples: tail, report: .deferred {
-            judge.report(raw: raw, decision: decision)
+            judge.report(raw: immutableRaw.flattened(), decision: decision)
         })
     }
 
@@ -119,110 +141,439 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
     public func cancel() async {
         guard !cancelled else { return }
         cancelled = true
-        let tasks = chunks.compactMap(\.task)
+        let tasks = pendingSeparations.map(\.task)
+        pendingSeparations.removeAll()
+        chunks.reset()
+        ola.reset()
+        raw.reset()
         for task in tasks { task.cancel() }
         for task in tasks { _ = await task.value }
-        lastSeparation = nil
     }
 
     private func judgeChunk(end: Int, isLast: Bool) {
-        let start = nextStart, index = chunks.count
-        let samples = Array(raw[start..<end])
-        let newSamples = end - (chunks.last?.range.upperBound ?? start)
-        var chunk = Chunk(range: start..<end)
+        let start = nextStart
+        let isFirstChunk = chunks.nextID == 0
+        let samples = raw.copySamples(in: start..<end)
+        let newSamples = end - (isFirstChunk ? start : lastChunkUpperBound)
+        var outcome: ChunkOutcome?
+        var separationTask: Task<ChunkOutcome, Never>?
+        let chunkID = chunks.nextID
+
         if let segmentation = try? judge.segmenter.segment(samples) {
             if segmentation.speechSeconds < Self.minimumSpeechSeconds {
-                chunk.outcome = .silent
+                outcome = .silent
             } else if segmentation.speakers.isEmpty {
                 // Speech, but no speaker held it for a quarter second: too short to judge, so it passes.
-                chunk.outcome = .raw
+                outcome = .raw
             } else if let separator, segmentation.overlapSeconds >= Self.overlapTriggerSeconds,
                       !isLast || newSamples >= Self.minimumOverlapTailSamples,
-                      pendingSeparations < Self.maximumPendingSeparations {
+                      pendingSeparations.count < Self.maximumPendingSeparations {
                 // Separations run one at a time, in order, off the actor.
-                let judge = judge, previous = lastSeparation
-                let task = Task.detached(priority: .userInitiated) { [weak self] in
+                let judge = judge, previous = pendingSeparations.last?.task
+                separationTask = Task.detached(priority: .userInitiated) { [weak self] in
                     _ = await previous?.value
                     guard !Task.isCancelled else { return ChunkOutcome.raw }
-                    let outcome = await judge.separate(samples, segmentation: segmentation, separator: separator)
-                    await self?.settle(index, outcome)
-                    return outcome
+                    let result = await judge.separate(samples, segmentation: segmentation, separator: separator)
+                    await self?.settle(chunkID, result)
+                    return result
                 }
-                lastSeparation = task
-                chunk.task = task
             } else {
-                chunk.outcome = judge.gate(samples, segmentation: segmentation, isOnlyChunk: chunks.isEmpty && isLast)
+                outcome = judge.gate(samples, segmentation: segmentation, isOnlyChunk: isFirstChunk && isLast)
             }
         } else {
-            chunk.outcome = .raw
+            outcome = .raw
         }
-        chunks.append(chunk)
+
+        _ = chunks.append(range: start..<end, outcome: outcome)
+        lastChunkUpperBound = end
+        if let separationTask {
+            pendingSeparations.append(PendingSeparation(chunkID: chunkID, task: separationTask))
+        }
     }
 
-    private var pendingSeparations: Int { chunks.count { $0.task != nil } }
-
-    private func settle(_ index: Int, _ outcome: ChunkOutcome) {
-        guard !cancelled, index < chunks.count else { return }
-        chunks[index].outcome = outcome
-        chunks[index].task = nil
+    private func settle(_ chunkID: Int, _ outcome: ChunkOutcome) {
+        guard !cancelled else { return }
+        guard let pendingIndex = pendingSeparations.firstIndex(where: { $0.chunkID == chunkID }) else { return }
+        pendingSeparations.remove(at: pendingIndex)
+        chunks.setOutcome(outcome, for: chunkID)
     }
 
     /// The overlap-added samples before the last settled chunk, which its successors cannot change.
     private func drain() -> [Float] {
-        let settled = chunks.firstIndex { $0.task != nil } ?? chunks.count
-        guard settled >= 2 else { return [] }
-        accumulate(upTo: settled - 1)
-        let frontier = chunks[settled - 1].range.lowerBound
-        guard keptAny, frontier > drained else { return [] }
-        defer { drained = frontier }
-        return finalize(drained..<frontier)
+        let settledLimit = pendingSeparations.first?.chunkID ?? chunks.nextID
+        guard settledLimit >= 2 else { return [] }
+        let targetLimit = settledLimit - 1
+        let frontier = targetLimit * Self.hopSamples
+        return consumeChunks(upTo: targetLimit, finalUpperBound: frontier, isFinishing: false)
     }
 
-    /// Adds the chunks before `limit` to the overlap-add. A kept chunk adds its samples at its Hann weight, never
-    /// under `minimumKeptWeight`; a rejected one adds silence at its Hann weight, which fades out what overlaps it.
-    private func accumulate(upTo limit: Int) {
-        while accumulated < limit {
-            let chunk = chunks[accumulated]
-            accumulated += 1
-            guard let outcome = chunk.outcome else { continue }
-            let start = chunk.range.lowerBound, length = chunk.range.count
-            let kept: [Float]?
-            switch outcome {
-            case .silent: continue
-            case .rejected:
-                changed = true
-                kept = nil
-            case .raw: kept = Array(raw[chunk.range])
-            case .modified(let samples):
-                changed = true
-                kept = Array(samples.prefix(length))
+    /// Accumulates and retires every settled chunk before `targetLimit`, keeping the overlap-add window bounded to
+    /// `chunkSamples`, and returns the newly finalized samples in `drained..<finalUpperBound` once any speech has
+    /// been kept.
+    private func consumeChunks(upTo targetLimit: Int, finalUpperBound: Int, isFinishing: Bool) -> [Float] {
+        if !changed && chunks.hasModification(upTo: targetLimit) { changed = true }
+
+        if !changed {
+            while chunks.firstID < targetLimit, let chunk = chunks.popFirst() {
+                let chunkID = chunks.firstID - 1
+                accumulateChunk(chunk)
+                let retireTo = isFinishing && chunkID + 1 == targetLimit
+                    ? finalUpperBound
+                    : min(finalUpperBound, (chunkID + 1) * Self.hopSamples)
+                ola.retire(upTo: retireTo)
             }
-            if let samples = kept {
-                guard VoiceMath.activeRMS(samples) > Self.silentRMS else { continue }
-                keptAny = true
-            }
-            let end = start + (kept?.count ?? length)
-            if olaSum.count < end {
-                olaSum += repeatElement(0, count: end - olaSum.count)
-                olaWeight += repeatElement(0, count: end - olaWeight.count)
-            }
-            if let kept {
-                for offset in kept.indices {
-                    let weight = max(Self.hann[offset], Self.minimumKeptWeight)
-                    olaSum[start + offset] += kept[offset] * weight
-                    olaWeight[start + offset] += weight
+            guard keptAny, finalUpperBound > drained else { return [] }
+            let start = drained
+            if !isFinishing { drained = finalUpperBound }
+            return raw.copySamples(in: start..<finalUpperBound)
+        }
+
+        var output: [Float] = []
+        var emittedUpTo = drained
+        while chunks.firstID < targetLimit, let chunk = chunks.popFirst() {
+            let chunkID = chunks.firstID - 1
+            accumulateChunk(chunk)
+            let safeEnd = isFinishing && chunkID + 1 == targetLimit
+                ? finalUpperBound
+                : min(finalUpperBound, (chunkID + 1) * Self.hopSamples)
+            if keptAny {
+                if output.isEmpty && finalUpperBound > emittedUpTo {
+                    output.reserveCapacity(finalUpperBound - emittedUpTo)
                 }
-            } else {
-                for offset in 0..<length { olaWeight[start + offset] += Self.hann[offset] }
+                if safeEnd > emittedUpTo {
+                    ola.appendFinalized(in: emittedUpTo..<safeEnd, into: &output)
+                    emittedUpTo = safeEnd
+                }
             }
+            ola.retire(upTo: safeEnd)
+        }
+        if keptAny && finalUpperBound > emittedUpTo {
+            if output.isEmpty { output.reserveCapacity(finalUpperBound - emittedUpTo) }
+            ola.appendFinalized(in: emittedUpTo..<finalUpperBound, into: &output)
+            emittedUpTo = finalUpperBound
+            ola.retire(upTo: finalUpperBound)
+        }
+        guard keptAny, finalUpperBound > drained else { return [] }
+        if !isFinishing { drained = finalUpperBound }
+        return output
+    }
+
+    /// Adds one chunk to the sliding overlap-add window. A kept chunk adds its samples at its Hann weight, never
+    /// under `minimumKeptWeight`; a rejected one adds silence at its Hann weight, which fades out what overlaps it.
+    private func accumulateChunk(_ chunk: ChunkQueue.Entry) {
+        guard let outcome = chunk.outcome else { return }
+        let start = chunk.range.lowerBound, length = chunk.range.count
+        switch outcome {
+        case .silent:
+            return
+        case .rejected:
+            changed = true
+            ola.addRejected(at: start, length: length, hann: Self.hann)
+        case .raw:
+            let samples = raw.copySamples(in: chunk.range)
+            guard VoiceMath.activeRMS(samples) > Self.silentRMS else { return }
+            keptAny = true
+            ola.addKept(samples, count: samples.count, at: start, hann: Self.hann,
+                        minimumWeight: Self.minimumKeptWeight)
+        case .modified(let samples):
+            changed = true
+            let count = min(samples.count, length)
+            let activeSamples = count == samples.count ? samples : Array(samples.prefix(count))
+            guard VoiceMath.activeRMS(activeSamples) > Self.silentRMS else { return }
+            keptAny = true
+            ola.addKept(activeSamples, count: count, at: start, hann: Self.hann,
+                        minimumWeight: Self.minimumKeptWeight)
+        }
+    }
+}
+
+/// Paged raw-audio storage that preserves the full recording for recovery and deferred reports without geometric
+/// reallocation spikes.
+private struct RawAudioBuffer: Sendable {
+    /// 262,144 Floats = 1 MiB per page (power of two for shift/mask indexing).
+    private static let pageShift = 18
+    private static let pageCapacity = 1 << pageShift
+    private static let pageMask = pageCapacity - 1
+
+    private var pages: [[Float]] = []
+    private(set) var count = 0
+
+    mutating func append(_ samples: [Float]) {
+        guard !samples.isEmpty else { return }
+        var offset = 0
+        while offset < samples.count {
+            if pages.isEmpty || pages[pages.count - 1].count == Self.pageCapacity {
+                var page: [Float] = []
+                if !pages.isEmpty { page.reserveCapacity(Self.pageCapacity) }
+                pages.append(page)
+            }
+            let lastIndex = pages.count - 1
+            let room = Self.pageCapacity - pages[lastIndex].count
+            let take = min(room, samples.count - offset)
+            pages[lastIndex].append(contentsOf: samples[offset..<(offset + take)])
+            offset += take
+        }
+        count += samples.count
+    }
+
+    func copySamples(in range: Range<Int>) -> [Float] {
+        let clampedStart = max(0, min(range.lowerBound, count))
+        let clampedEnd = max(clampedStart, min(range.upperBound, count))
+        let length = clampedEnd - clampedStart
+        guard length > 0 else { return [] }
+        return Array(unsafeUninitializedCapacity: length) { destination, initializedCount in
+            var copied = 0
+            var position = clampedStart
+            while copied < length {
+                let pageIndex = position >> Self.pageShift
+                let pageOffset = position & Self.pageMask
+                let page = pages[pageIndex]
+                let take = min(length - copied, page.count - pageOffset)
+                page.withUnsafeBufferPointer { source in
+                    guard let srcBase = source.baseAddress, let dstBase = destination.baseAddress else { return }
+                    (dstBase + copied).initialize(from: srcBase + pageOffset, count: take)
+                }
+                copied += take
+                position += take
+            }
+            initializedCount = copied
         }
     }
 
-    private func finalize(_ range: Range<Int>) -> [Float] {
-        guard changed else { return Array(raw[range]) }
-        return range.map { index in
-            guard index < olaWeight.count, olaWeight[index] >= 1e-4 else { return 0 }
-            return min(1, max(-1, olaSum[index] / olaWeight[index]))
+    func flattened() -> [Float] {
+        guard count > 0 else { return [] }
+        if pages.count == 1 { return pages[0] }
+        return copySamples(in: 0..<count)
+    }
+
+    mutating func takeFlattened() -> [Float] {
+        guard count > 0 else {
+            reset()
+            return []
+        }
+        if pages.count == 1 {
+            let single = pages[0]
+            reset()
+            return single
+        }
+        let total = count
+        var takenPages = pages
+        reset()
+        return Array(unsafeUninitializedCapacity: total) { destination, initializedCount in
+            var copied = 0
+            for index in takenPages.indices {
+                let pageCount = takenPages[index].count
+                takenPages[index].withUnsafeBufferPointer { source in
+                    guard let srcBase = source.baseAddress, let dstBase = destination.baseAddress else { return }
+                    (dstBase + copied).initialize(from: srcBase, count: pageCount)
+                }
+                copied += pageCount
+                takenPages[index] = []
+            }
+            takenPages.removeAll()
+            initializedCount = copied
+        }
+    }
+
+    mutating func reset() {
+        pages.removeAll(keepingCapacity: false)
+        count = 0
+    }
+}
+
+/// Queue of unaccumulated chunks indexed by monotonic chunk ID; settled entries are popped and retired as they drain.
+private struct ChunkQueue {
+    struct Entry {
+        let range: Range<Int>
+        var outcome: ChunkOutcome?
+    }
+
+    private var storage: [Entry?] = []
+    private var head = 0
+    private(set) var firstID = 0
+    private(set) var nextID = 0
+
+    var count: Int { nextID - firstID }
+
+    @discardableResult
+    mutating func append(range: Range<Int>, outcome: ChunkOutcome?) -> Int {
+        let id = nextID
+        storage.append(Entry(range: range, outcome: outcome))
+        nextID += 1
+        return id
+    }
+
+    mutating func setOutcome(_ outcome: ChunkOutcome, for id: Int) {
+        let offset = id - firstID
+        guard offset >= 0, offset < count else { return }
+        storage[head + offset]?.outcome = outcome
+    }
+
+    func hasModification(upTo limitID: Int) -> Bool {
+        let end = min(limitID, nextID)
+        guard end > firstID else { return false }
+        for offset in 0..<(end - firstID) {
+            switch storage[head + offset]?.outcome {
+            case .rejected?, .modified?: return true
+            case .silent?, .raw?, nil: continue
+            }
+        }
+        return false
+    }
+
+    mutating func popFirst() -> Entry? {
+        guard firstID < nextID else { return nil }
+        let entry = storage[head]
+        storage[head] = nil
+        head += 1
+        firstID += 1
+        if firstID == nextID {
+            storage.removeAll(keepingCapacity: storage.capacity <= 64)
+            head = 0
+        } else if head >= 64 && head * 2 >= storage.count {
+            storage.removeFirst(head)
+            head = 0
+        }
+        return entry
+    }
+
+    mutating func reset() {
+        storage.removeAll(keepingCapacity: false)
+        head = 0
+        firstID = nextID
+    }
+}
+
+/// Fixed-capacity ring buffer holding overlap-add sums and weights over `[baseIndex, endIndex)`.
+///
+/// Each chunk overlaps only its immediate neighbours (`chunkSamples < 2 * hopSamples`), and every settled prefix is
+/// finalized or retired before the next chunk is added, so the live window never exceeds `chunkSamples`.
+private struct SlidingOverlapAdd {
+    static let capacity = StreamingVoiceIsolator.chunkSamples
+
+    private var sum: [Float] = []
+    private var weight: [Float] = []
+    private(set) var baseIndex = 0
+    private(set) var endIndex = 0
+    private var head = 0
+
+    var liveSampleCount: Int { endIndex - baseIndex }
+    var allocatedSlotCount: Int { sum.count }
+
+    private mutating func ensureAllocated() {
+        guard sum.isEmpty else { return }
+        sum = [Float](repeating: 0, count: Self.capacity)
+        weight = [Float](repeating: 0, count: Self.capacity)
+    }
+
+    mutating func addKept(_ samples: [Float], count: Int, at start: Int, hann: [Float], minimumWeight: Float) {
+        guard count > 0 else { return }
+        precondition(start >= baseIndex && start + count <= baseIndex + Self.capacity)
+        ensureAllocated()
+        var ringIndex = head + (start - baseIndex)
+        if ringIndex >= Self.capacity { ringIndex -= Self.capacity }
+        let firstSpan = min(count, Self.capacity - ringIndex)
+        for i in 0..<firstSpan {
+            let w = max(hann[i], minimumWeight)
+            sum[ringIndex + i] += samples[i] * w
+            weight[ringIndex + i] += w
+        }
+        if firstSpan < count {
+            for i in firstSpan..<count {
+                let w = max(hann[i], minimumWeight)
+                let slot = i - firstSpan
+                sum[slot] += samples[i] * w
+                weight[slot] += w
+            }
+        }
+        endIndex = max(endIndex, start + count)
+    }
+
+    mutating func addRejected(at start: Int, length: Int, hann: [Float]) {
+        guard length > 0 else { return }
+        precondition(start >= baseIndex && start + length <= baseIndex + Self.capacity)
+        ensureAllocated()
+        var ringIndex = head + (start - baseIndex)
+        if ringIndex >= Self.capacity { ringIndex -= Self.capacity }
+        let firstSpan = min(length, Self.capacity - ringIndex)
+        for i in 0..<firstSpan {
+            weight[ringIndex + i] += hann[i]
+        }
+        if firstSpan < length {
+            for i in firstSpan..<length {
+                weight[i - firstSpan] += hann[i]
+            }
+        }
+        endIndex = max(endIndex, start + length)
+    }
+
+    func appendFinalized(in range: Range<Int>, into output: inout [Float]) {
+        guard !range.isEmpty else { return }
+        let zeroPrefixEnd = min(range.upperBound, baseIndex)
+        if range.lowerBound < zeroPrefixEnd {
+            output.append(contentsOf: repeatElement(0, count: zeroPrefixEnd - range.lowerBound))
+        }
+        let liveStart = max(range.lowerBound, baseIndex)
+        let liveEnd = min(range.upperBound, endIndex)
+        if liveStart < liveEnd {
+            let count = liveEnd - liveStart
+            var ringIndex = head + (liveStart - baseIndex)
+            if ringIndex >= Self.capacity { ringIndex -= Self.capacity }
+            let firstSpan = min(count, Self.capacity - ringIndex)
+            for i in 0..<firstSpan {
+                let slot = ringIndex + i
+                let w = weight[slot]
+                output.append(w >= 1e-4 ? min(1, max(-1, sum[slot] / w)) : 0)
+            }
+            if firstSpan < count {
+                for slot in 0..<(count - firstSpan) {
+                    let w = weight[slot]
+                    output.append(w >= 1e-4 ? min(1, max(-1, sum[slot] / w)) : 0)
+                }
+            }
+        }
+        let zeroSuffixStart = max(range.lowerBound, endIndex)
+        if zeroSuffixStart < range.upperBound {
+            output.append(contentsOf: repeatElement(0, count: range.upperBound - zeroSuffixStart))
+        }
+    }
+
+    mutating func retire(upTo target: Int) {
+        guard target > baseIndex else { return }
+        if target >= endIndex {
+            let live = endIndex - baseIndex
+            if live > 0, !sum.isEmpty { zeroRingSlots(from: head, count: live) }
+            head = 0
+            baseIndex = target
+            endIndex = target
+            return
+        }
+        let drop = target - baseIndex
+        if !sum.isEmpty { zeroRingSlots(from: head, count: drop) }
+        head += drop
+        if head >= Self.capacity { head -= Self.capacity }
+        baseIndex = target
+    }
+
+    mutating func reset() {
+        sum.removeAll(keepingCapacity: false)
+        weight.removeAll(keepingCapacity: false)
+        baseIndex = 0
+        endIndex = 0
+        head = 0
+    }
+
+    private mutating func zeroRingSlots(from start: Int, count: Int) {
+        let firstSpan = min(count, Self.capacity - start)
+        sum.withUnsafeMutableBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            (base + start).update(repeating: 0, count: firstSpan)
+            if firstSpan < count { base.update(repeating: 0, count: count - firstSpan) }
+        }
+        weight.withUnsafeMutableBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            (base + start).update(repeating: 0, count: firstSpan)
+            if firstSpan < count { base.update(repeating: 0, count: count - firstSpan) }
         }
     }
 }
