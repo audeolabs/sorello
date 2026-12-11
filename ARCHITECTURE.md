@@ -1578,9 +1578,14 @@ the model the app has downloaded, whether the app is running or not.
   same recording must say the model is not downloaded and exit 69, since
   the runner's own store for that app is empty. A build that fails any
   of this is not handed on.
-- **Nightly** runs every night, and when it is started by hand. If `main`
-  has not moved since the last nightly, it does nothing. Otherwise it
-  packages "Sorello Nightly" from `main` and publishes it in the
+- **Nightly** runs every night, and when it is started by hand. It builds
+  the newest commit of `main` whose push passed the check, looking back
+  over the last hundred commits, and fails if none did. A head whose
+  check failed or has not finished leaves the nightly on the commit
+  before it, so a check that never got a runner does not cost a night's
+  build. If that commit is the one the last nightly was built from, it
+  does nothing. Otherwise it packages "Sorello Nightly" from that commit
+  and publishes it in the
   prerelease `nightly`, in place of the last one: `Sorello-Nightly.dmg`,
   the same image under a name of its own, which holds its build number
   and the start of its SHA-256, such as
