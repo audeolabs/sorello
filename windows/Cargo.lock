@@ -250,6 +250,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sorello-win-shell"
+version = "0.0.1"
+dependencies = [
+ "sorello-core",
+ "sorello-model",
+ "windows",
+]
+
+[[package]]
 name = "sorello-win-shortcuts"
 version = "0.0.1"
 dependencies = [

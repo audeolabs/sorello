@@ -16,6 +16,7 @@ members = [
     "crates/sorello-win-shortcuts",
     "crates/sorello-win-capture",
     "crates/sorello-win-insertion",
+    "crates/sorello-win-shell",
 ]
 
 [workspace.package]
