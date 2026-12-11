@@ -76,7 +76,7 @@ instead of copying it again.
 | `BUILD_DIR` | `build/$(PLATFORM)` | output directory |
 | `SWIFT_FLAGS` | empty | extra compiler flags, e.g. `-D SORELLO_SELFTEST` |
 | `SWIFT_JOBS` | the Mac's active cores | parallel compiler jobs for `-Onone` builds, the type-check and the test compile; code generation threads for optimized (whole-module) builds |
-| `BUILD_NUMBER` | empty | `CFBundleVersion` for all three bundles; empty keeps the template's `1`, and `CHANNEL=appstore` makes it the number of commits behind `HEAD` |
+| `BUILD_NUMBER` | empty | `CFBundleVersion` for all three bundles; empty keeps the template's `1`, and `CHANNEL=appstore` makes it the number of commits in `HEAD`'s history |
 | `CODESIGN_IDENTITY`, `TEAM_ID`, `APP_PROFILE`, `KEYBOARD_PROFILE`, `ACTIVITY_PROFILE` | `-` on the simulator | device signing |
 
 Source lists (`APP_SWIFT_SOURCES`, `KEYBOARD_SWIFT_SOURCES`, `SHARED_SOURCES`, `KEYBOARDCORE_SOURCES`,
@@ -336,9 +336,11 @@ make -C iOS appstore-upload "${STORE[@]}" ASC_KEY_ID=<key id> ASC_ISSUER_ID=<iss
 
 - `BUILD_NUMBER` must grow with every upload of the same version
   (`CFBundleShortVersionString`, in `Config/*-Info.plist`). An App Store
-  build takes the number of commits behind `HEAD` unless it is given, so
-  each commit's build has its own; a second build of the same commit, such
-  as the keyboard dictation experiment's, gives one such as `720.1`.
+  build takes the number of commits in `HEAD`'s history unless it is
+  given, which grows along a branch's history. Another build with the same
+  number, such as a second build of the same commit (the keyboard dictation
+  experiment's) or a commit on another branch with as long a history, gives
+  one such as `720.1`.
 - An App Store build's app names its commit in its `Info.plist`
   (`SorelloSourceCommit`), followed by `-dirty` when the app's files, the
   package's or the shared resources had changes not committed.

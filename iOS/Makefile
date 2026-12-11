@@ -28,8 +28,11 @@ endif
 # a file the build reads has changes not committed; and the build number, unless one is given, the number of commits
 # behind it, as the Mac app's is. appstore-upload sends only a clean commit's build, and tags it
 # (../ARCHITECTURE.md, section 13, "Versions").
+# Untracked files count, whatever Git's settings say, and a status that cannot be read counts as a change.
+SOURCE_PATHS := . ../Sources ../Package.swift ../Package.resolved ../Models ../Resources
+SOURCE_STATUS = git status --porcelain --untracked-files=normal -- $(SOURCE_PATHS) || echo unreadable
 SOURCE_COMMIT := $(shell git rev-parse HEAD)
-SOURCE_CHANGES := $(shell git status --porcelain -- . ../Sources ../Package.swift ../Package.resolved ../Models ../Resources)
+SOURCE_CHANGES := $(shell $(SOURCE_STATUS))
 SOURCE_STATE := $(SOURCE_COMMIT)$(if $(SOURCE_CHANGES),-dirty)
 ifeq ($(origin BUILD_NUMBER),undefined)
 BUILD_NUMBER := $(shell git rev-list --count HEAD)
@@ -334,12 +337,14 @@ binaries: $(APP_BINARY) $(KEYBOARD_BINARY) $(ACTIVITY_BINARY)
 
 # Rebuild when identifiers, flags, signing inputs or source lists change.
 CONFIGURATION = $(CHANNEL)|$(PLATFORM)|$(BUNDLE_ID)|$(APP_GROUP)|$(URL_SCHEME)|$(UNIVERSAL_LINK)|$(DISPLAY_NAME)|$(DEPLOYMENT_TARGET)|$(SDK_PATH)|$(SWIFT_OPTIMIZATION)|$(SWIFT_FLAGS)|$(CODESIGN_IDENTITY)|$(TEAM_ID)|$(APP_PROFILE)|$(KEYBOARD_PROFILE)|$(ACTIVITY_PROFILE)|$(ICON_SOURCE)|$(XCODE_BUILD)|$(SDK_BUILD)|$(BUILD_NUMBER)|$(SOURCE_STATE)|$(KEYBOARD_DICTATION)|$(APP_SOURCES)|$(KEYBOARD_SOURCES)|$(ACTIVITY_SOURCES)
-configuration:
+# The stamp is the target, remade on every run and touched only when the configuration changed: GNU Make 3.81 does
+# not see a stamp change that a phony prerequisite's recipe makes, as the swipe stamp below also knows.
+configuration: $(CONFIG_STAMP)
+
+$(CONFIG_STAMP): FORCE
 	@mkdir -p "$(OBJ_DIR)"
 	@printf '%s\n' "$(CONFIGURATION)" > "$(CONFIG_STAMP).tmp"
 	@if cmp -s "$(CONFIG_STAMP).tmp" "$(CONFIG_STAMP)"; then rm -f "$(CONFIG_STAMP).tmp"; else mv "$(CONFIG_STAMP).tmp" "$(CONFIG_STAMP)"; fi
-
-$(CONFIG_STAMP): configuration
 
 # Weights stay outside Git and are copied only into the local app bundle. bundle.json lists every file's SHA-256, so
 # its hash stands for the whole model.
@@ -510,6 +515,10 @@ $(APP_SIGNATURE): $(APP_BINARY) $(KEYBOARD_BINARY) $(ACTIVITY_BINARY) $(APP_ENTI
 	@$(call appintents_metadata,SorelloActivity,$(ACTIVITY_BUNDLE_ID),$(ACTIVITY_APPEX_BUNDLE),$(ACTIVITY_BINARY),$(ACTIVITY_CONST_VALUES))
 	@$(call info_plist,Config/Sorello-Info.plist,$(APP_BUNDLE)/Info.plist,$(BUNDLE_ID))
 ifneq ($(strip $(SOURCE_STATE)),)
+	@# The commit the build started from must still be what it holds, after compiling: an edit saved meanwhile
+	@# would put code in the app that the commit it names does not have.
+	@now="$$(git rev-parse HEAD)"; [ -z "$$($(SOURCE_STATUS))" ] || now="$$now-dirty"; \
+	[ "$$now" = "$(SOURCE_STATE)" ] || { echo "The sources changed during the build ($(SOURCE_STATE), now $$now). Build again." >&2; exit 1; }
 	@plutil -replace SorelloSourceCommit -string "$(SOURCE_STATE)" "$(APP_BUNDLE)/Info.plist"
 endif
 	@plutil -replace CFBundleURLTypes.0.CFBundleURLName -string "$(BUNDLE_ID)" "$(APP_BUNDLE)/Info.plist"

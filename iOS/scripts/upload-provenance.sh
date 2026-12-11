@@ -41,27 +41,46 @@ esac
 printf '%s\n' "$commit" | grep -Eqx '[0-9a-f]{40}' || fail "the app in $ipa names \"$commit\", which is not a commit"
 git cat-file -e "$commit^{commit}" 2> /dev/null || fail "$commit, which the app in $ipa names, is not in this repository"
 
-# The tag already on GitHub, if any: none, this commit's (an upload being tagged again), or another's.
+# The commit the tag names on GitHub, if any: none, this commit (an upload being tagged again), or another. An answer
+# that could not be had stops the script, and never passes for "none".
 remote_tag() {
-    git ls-remote --tags origin "refs/tags/$tag^{}" "refs/tags/$tag" | awk '
+    refs=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}") || return 1
+    printf '%s\n' "$refs" | awk '
         $2 ~ /\^\{\}$/ { peeled = $1 } $2 !~ /\^\{\}$/ { direct = $1 }
         END { print (peeled != "" ? peeled : direct) }'
 }
 
+# The commit a local tag of that name names, if any.
+local_tag() {
+    git rev-parse --quiet --verify "refs/tags/$tag^{commit}" || true
+}
+
 case "$command" in
 check)
-    git fetch --quiet origin || fail "could not read GitHub, to see whether $commit is there"
-    [ -n "$(git branch --remotes --contains "$commit")" ] ||
+    # Pruned, so that a branch deleted on GitHub does not count, and only origin's branches count.
+    git fetch --quiet --prune origin || fail "could not read GitHub, to see whether $commit is there"
+    [ -n "$(git branch --remotes --list 'origin/*' --contains "$commit")" ] ||
         fail "$commit is not on GitHub. Push it, then upload: the tag must name a commit others can read."
     on=$(remote_tag) || fail "could not read GitHub's tags"
-    [ -z "$on" ] || [ "$on" = "$commit" ] || fail "$tag already names $on, not $commit. Raise the build number."
+    [ -z "$on" ] || [ "$on" = "$commit" ] || fail "$tag already names $on on GitHub, not $commit. Raise the build number."
+    mine=$(local_tag)
+    [ -z "$mine" ] || [ "$mine" = "$commit" ] ||
+        fail "a local tag $tag already names $mine, not $commit. Delete it (git tag -d $tag) or raise the build number."
     echo "$tag"
     ;;
 tag)
-    if mine=$(git rev-parse --quiet --verify "refs/tags/$tag^{commit}"); then
-        [ "$mine" = "$commit" ] || fail "a local tag $tag already names $mine, not $commit"
-    else
-        git tag --annotate --message "Sorello for iPhone $version ($build), uploaded to App Store Connect" "$tag" "$commit"
+    recover="the upload went to Apple, but $commit was not tagged $tag. Tag it with: git tag -a -m 'Sorello for iPhone $version ($build)' $tag $commit && git push origin refs/tags/$tag"
+    on=$(remote_tag) || fail "$recover"
+    if [ "$on" = "$commit" ]; then
+        echo "$commit is already tagged $tag"
+        exit 0
+    fi
+    mine=$(local_tag)
+    if [ -z "$mine" ]; then
+        git tag --annotate --message "Sorello for iPhone $version ($build), uploaded to App Store Connect" "$tag" "$commit" ||
+            fail "$recover"
+    elif [ "$mine" != "$commit" ]; then
+        fail "a local tag $tag already names $mine, not $commit. $recover"
     fi
     git push --quiet origin "refs/tags/$tag" ||
         fail "the upload went to Apple, but the tag was not pushed. Push it with: git push origin refs/tags/$tag"

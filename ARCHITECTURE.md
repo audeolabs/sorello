@@ -1895,8 +1895,8 @@ and ship it. This section holds what concerns both apps.
 - **Versions.** The iPhone app has its own version and build number, in
   its `Info.plist` templates and its build. `Config/identity.conf` is the
   Mac app's alone. An App Store build's number is, unless one is given,
-  the number of commits behind the one it is built from, as the Mac
-  app's is, and its app's `Info.plist` names that commit
+  the number of commits in the history of the commit it is built from,
+  as the Mac app's is, and its app's `Info.plist` names that commit
   (`SorelloSourceCommit`), followed by `-dirty` when files the build
   reads had changes not committed. An upload sends only a build of a
   commit that is on GitHub, with nothing uncommitted, and once Apple has
