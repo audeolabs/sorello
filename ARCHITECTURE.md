@@ -16,6 +16,10 @@ contract of its own, `iOS/ARCHITECTURE.md`. It uses the modules marked
 *neutral* below, which import nothing from macOS. Section 13 says what the
 two apps share and what keeps them apart.
 
+The Windows app is in `windows/`, a new application in Rust under a contract
+of its own, `windows/ARCHITECTURE.md`. It shares no code with this one.
+Section 16 says what the two share.
+
 ## 1. What the app does
 
 - **Dictate.** A global shortcut starts a dictation. *Hold to Talk* records
@@ -2510,3 +2514,39 @@ the stream held.
 `MeetingTranscription` imports only Foundation, Observation,
 Synchronization, `DictationCore` and `TextRules`, like the pure modules
 of section 2, and is linked only by the Mac app.
+
+## 16. The Windows app
+
+`windows/` holds Sorello for Windows: a Cargo workspace of its own, built and
+checked on a Mac and cross-compiled for ARM64 and x64. `windows/ARCHITECTURE.md`
+is its contract, as this document is the Mac app's; `windows/README.md` says
+how to build and check it, and `windows/VERIFICATION.md` lists what only a
+Windows machine can show. This section holds what concerns both apps.
+
+- **No shared code.** The Windows app is written new in Rust from its own
+  contract and this one. Nothing in `Sources/` is compiled into it, and
+  nothing of it is part of the package.
+- **Shared behaviour.** Where `windows/ARCHITECTURE.md` is silent on a
+  behaviour this document states (the session's rules, the text rules, the
+  dictionary's rules, chunking and joining), this document holds for both.
+  A change to such behaviour here is a change to the Windows app: its
+  contract and its tests change in the same pull request, or the pull
+  request says why not.
+- **Shared vectors.** `Tests/Vectors` holds both apps to the same answers.
+  The Windows tests read the files where they are and never copy them, so
+  a vector changed for one app is changed for both.
+- **The model.** Both apps recognise speech with the same trained weights.
+  The Windows app downloads its own export of them, pinned in
+  `windows/Models/model.lock.json`, and computes with an engine of its own
+  (`windows/ARCHITECTURE.md`, section 5); the Mac's model, its pin and its
+  runtime are not used there.
+- **Its own identities.** The Windows app has its own executable names,
+  data folders and AppUserModelIDs, and shares no settings, dictionary or
+  Run Log with the Mac app.
+- **What it leaves out.** Its first version has no screen notes, meeting
+  transcripts, file transcription, updates or correction suggestions, and
+  it is neither installed nor signed (`windows/ARCHITECTURE.md`, section 1).
+- **Its own checks.** `make check` does not build or test it;
+  `make -C windows check` does. Nothing under `windows/` has run on Windows:
+  every statement its contract makes about Windows is a design until
+  `windows/VERIFICATION.md` has been worked through on one.
