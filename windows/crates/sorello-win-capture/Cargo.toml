@@ -1,0 +1,37 @@
+[package]
+name = "sorello-win-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sorello-core.workspace = true
+
+# Win32 is named only under cfg(windows), so the rest of the crate builds and tests on the Mac.
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# `#[implement]` (for the device watcher's IMMNotificationClient) expands to paths in `windows_core`, so the crate
+# must name it. It is the crate `windows` itself depends on and re-exports as `windows::core`, at the same version:
+# nothing new is built (ruling B8).
+windows-core = "0.62"
+
+[dev-dependencies]
+sorello-core = { workspace = true, features = ["testkit"] }

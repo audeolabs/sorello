@@ -233,6 +233,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sorello-win-capture"
+version = "0.0.1"
+dependencies = [
+ "sorello-core",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "sorello-win-shortcuts"
 version = "0.0.1"
 dependencies = [
