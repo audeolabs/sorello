@@ -9,6 +9,8 @@ public enum MeetingEvent: Equatable, Sendable {
     case startPressed
     case stopPressed
     case clearPressed
+    case exported(Meeting)
+    case restore(MeetingDraft, at: TimeInterval, date: Date)
     /// The session was locked or switched away, or the Mac is going to sleep.
     case systemInterrupted
     /// What the app answered for this attempt.
@@ -43,6 +45,8 @@ public enum MeetingEffect: Equatable, Sendable {
     case armLimit(attempt: UInt64)
     /// Cancel every transcription under way.
     case forget
+    /// Replace the optional draft with the completed lines, or retire it after a confirmed export.
+    case checkpoint
 }
 
 public enum MeetingLimits {
@@ -77,6 +81,18 @@ extension MeetingState {
             meeting = nil
             notice = nil
             return [.forget]
+        case .exported(let saved):
+            guard capture == .idle, !isFinishing, meeting == saved else { return [] }
+            meeting?.isSaved = true
+            return [.checkpoint]
+        case .restore(let draft, let time, let date):
+            guard attempts == 0, meeting == nil, draft.isValid else { return [] }
+            let elapsed = max(date.timeIntervalSince(draft.began), draft.lines.last?.start ?? 0)
+            let lines = draft.lines.enumerated().map { index, row in
+                MeetingLine(id: UInt64(index + 1), speaker: row.speaker, start: row.start, text: row.text)
+            }
+            meeting = Meeting(began: draft.began, lines: lines, zero: time - elapsed, offsets: [:], ending: [])
+            return []
         case .systemInterrupted:
             guard case .live = capture else { return stop() }
             notice = .systemInterrupted
@@ -125,6 +141,8 @@ extension MeetingState {
                 meeting?.lines.remove(at: index)
             } else {
                 meeting?.lines[index].text = trimmed
+                meeting?.isSaved = false
+                return [.checkpoint]
             }
             return []
         case .turnFailed(let id, let failure):

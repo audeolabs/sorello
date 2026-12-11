@@ -8,6 +8,27 @@ import Testing
 struct MeetingStateTests {
     static let began = Date(timeIntervalSince1970: 1_800_000_000)
 
+    @Test func savingAnEarlierSnapshotCannotAcknowledgeNewWords() throws {
+        var machine = Machine()
+        let first = machine.goLive()
+        machine.send(.turnBegan(id: 1, attempt: first, speaker: .me, at: 0))
+        machine.send(.turnHeard(id: 1, text: "The garden is ready."))
+        machine.send(.stopPressed)
+        machine.send(.captureEnded(attempt: first))
+        let original = try #require(machine.state.meeting)
+        let second = machine.goLive(at: 530)
+        machine.send(.turnBegan(id: 2, attempt: second, speaker: .them, at: 0))
+        machine.send(.stopPressed)
+        machine.send(.turnHeard(id: 2, text: "Plant the beans."))
+        #expect(machine.state.isFinishing)
+        machine.send(.captureEnded(attempt: second))
+        machine.send(.exported(original))
+        #expect(machine.state.needsQuitDecision)
+        let current = try #require(machine.state.meeting)
+        machine.send(.exported(current))
+        #expect(!machine.state.needsQuitDecision)
+    }
+
     // MARK: Start and readiness
 
     @Test func startWhileIdleChecksReadinessForANewAttempt() {
@@ -178,7 +199,7 @@ struct MeetingStateTests {
         var machine = Machine()
         let attempt = machine.goLive()
         machine.send(.turnBegan(id: 1, attempt: attempt, speaker: .me, at: 1))
-        #expect(machine.send(.turnHeard(id: 1, text: "  The invented plan works.\n ")).isEmpty)
+        #expect(machine.send(.turnHeard(id: 1, text: "  The invented plan works.\n ")) == [.checkpoint])
         #expect(machine.lines == [MeetingLine(id: 1, speaker: .me, start: 1, text: "The invented plan works.")])
     }
 
@@ -533,7 +554,7 @@ struct MeetingStateTests {
                                     .turnHeard(id: 2, text: "Later."), .stopPressed, .systemInterrupted] {
             effects += machine.send(event)
         }
-        #expect(effects.isEmpty)
+        #expect(effects == [.checkpoint], "late text updates the draft without starting capture")
         #expect(machine.state.capture == .idle && machine.state.notice == .systemInterrupted)
         #expect(machine.lines.count == 2)
     }

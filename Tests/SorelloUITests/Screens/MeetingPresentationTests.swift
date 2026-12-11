@@ -97,6 +97,9 @@ struct MeetingPresentationTests {
         #expect(stopped.canCopyAndSave && stopped.isEnabled(.copy) && stopped.isEnabled(.save))
         #expect(stopped.isEnabled(.resume) && stopped.isEnabled(.clear))
 
+        stopped.isFinishing = true
+        #expect(stopped.status == "Finishing…" && !stopped.canCopyAndSave)
+
         let waiting = Self.model(.stopped, rows: Self.written + [Self.row(3, .me, nil)])
         #expect(!waiting.canCopyAndSave && !waiting.isEnabled(.copy) && !waiting.isEnabled(.save))
         #expect(waiting.isEnabled(.resume) && waiting.isEnabled(.clear))

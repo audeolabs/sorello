@@ -235,8 +235,16 @@ dictate is said aloud, so it is in the meeting too. Locking the Mac or letting i
 four hours of it; Resume goes on.
 
 Everything your Mac plays is Them, a video in another tab as much as the call; only Sorello's own sounds are left
-out. The transcript is kept in memory only, until you clear it, quit Sorello or turn the experiment off. It is not
-in the Run Log, and only Save… writes it anywhere.
+out. By default, the transcript stays in memory. Quit asks you to save or discard unsaved words. Cancel keeps
+Sorello open. If you choose Save… while listening, Sorello stops and finishes the last lines before saving.
+
+For protection against a crash, turn on **Recover interrupted meetings** under Meeting transcripts in Labs.
+Sorello keeps one temporary draft of finished lines on this Mac, even when the Meeting window is closed.
+On the next launch you can recover it, save it as a text file or discard it. Listening stays stopped until
+you press Resume. The last words may be missing if they were still being transcribed or written.
+
+Saving the transcript, clearing it, discarding it or turning off either switch removes the draft. Copy leaves
+it in place. Turning off recovery alone leaves the current meeting in memory. Meeting audio is never saved.
 
 ## When something is wrong
 
@@ -272,9 +280,9 @@ analytics or crash reporting. It makes two kinds of network connection:
 - **The update check, and an update's download,** from GitHub. The server learns your address and Sorello's name
   and version. An update is installed only if its signature matches the key in the app.
 
-Your audio and transcripts are kept only in the Run Log and in screen notes you make, on this Mac. A file you transcribe is read where it is,
-and its text stays in memory until you close Settings, unless you save it. A meeting's transcript stays in memory
-until you clear it, quit Sorello or turn the experiment off, unless you save it. To fit the words, Sorello reads up to
+The Run Log and screen notes you make keep audio and transcripts on this Mac. A file you transcribe is read where it is,
+and its text stays in memory until you close Settings, unless you save it. Only Save… and optional
+[meeting recovery](#meeting-transcripts) write meeting text to disk. To fit the words, Sorello reads up to
 16 characters either side of the cursor, and to offer a dictionary word it watches what it pasted for up to a
 minute. It never reads a password field, and what it reads stays in memory only while it is needed. What you had
 copied is held in memory for about a second while Sorello pastes.

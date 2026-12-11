@@ -102,7 +102,7 @@ final class MeetingRig {
                           voiceIsolation: voiceIsolation)
         harness.app.settings.meetingTranscripts = on
         harness.app.navigation.openMain = { [unowned self] in opened.append($0) }
-        harness.app.navigation.saveText = { [unowned self] in saved.append(($0, $1)) }
+        harness.app.navigation.saveText = { [unowned self] in saved.append(($0, $1)); $2(true) }
         harness.app.navigation.bringBack = { [unowned self] in broughtBack.append($0) }
         harness.app.start()
     }

@@ -259,7 +259,10 @@ extension ScreenSnapshots {
     /// itself with its notice, resuming, and a long transcript; then the empty screen with a problem at the window's minimum
     /// size. The loop over the sections draws the stopped screen at the minimum size too.
     static var meeting: [SnapshotScene] {
+        let finishing = MeetingModel.sample(.stopped, rows: MeetingRow.sampleWaiting)
+        finishing.isFinishing = true
         let scenes: [(String, MeetingModel)] = [
+            ("finishing", finishing),
             ("empty", .sample()),
             ("empty-screen-recording", .sample(problem: .screenRecording)),
             ("empty-no-model", .sample(problem: .noModelForThisMac)),

@@ -25,6 +25,7 @@ final class AppShell: NSObject, NSApplicationDelegate {
     private var shutDown = false
     /// AppKit is waiting for `reply(toApplicationShouldTerminate:)`.
     private var replyPending = false
+    private var decidingQuit = false
     /// Files opened with Sorello before it had finished launching, as when opening one is what launched it.
     private var filesToOpen = OpenedFiles()
     /// Whether the status menu is open, so secure-input polling runs while status UI is visible and stops when idle.
@@ -94,7 +95,7 @@ final class AppShell: NSObject, NSApplicationDelegate {
             openSetup: { [weak self] in self?.showSetup() },
             closeSetup: { [weak self] in self?.windows.closeSetup() },
             chooseAudioFile: { [weak self] chosen in self?.panels.chooseFile(chosen) },
-            saveText: { [weak self] text, name in self?.panels.save(text, name: name) },
+            saveText: { [weak self] text, name, done in self?.panels.save(text, name: name, completed: done) },
             bringBack: { [weak self] window in self?.windows.bringBack(window) },
             showNotice: { [weak self] title, files in self?.windows.showNotice(title: title, files: files) },
             alert: { title, message in
@@ -126,6 +127,9 @@ final class AppShell: NSObject, NSApplicationDelegate {
         watchFrontApps()
         catchTermination()
         if showsSetup && models.setupIsNeeded { showSetup() }
+        if let draft = app.meeting?.state.meeting {
+            offerRecovery(began: draft.began, count: draft.lines.count)
+        }
         // A file whose opening launched the app, after the launch the app always has, setup included.
         if let file = filesToOpen.launched() { models.transcribe.open(file: file) }
     }
@@ -152,21 +156,74 @@ final class AppShell: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if shutDown || app == nil { return .terminateNow }
         replyPending = true
-        let shutdown = shutDownOnce()
-        Task {
-            await shutdown.value
-            finishedShuttingDown()
-        }
+        quit(nil)
         return .terminateLater
     }
 
-    /// A quit from inside the app (Quit, ⌘Q, SIGTERM) shuts down first and only then terminates, so AppKit never
-    /// waits for work queued behind the very call that asked it to quit.
+    /// Both the menu and AppKit must be able to cancel before we tear down bindings, shortcuts or the engine.
     @objc func quit(_ sender: Any?) {
-        let shutdown = shutDownOnce()
+        guard !decidingQuit else { return }
+        decidingQuit = true
         Task {
-            await shutdown.value
+            if let meeting = models?.meeting, !(await meeting.prepareToQuit(
+                choose: quitChoice, save: panels.saveModal,
+                finishing: { self.showMain(at: .meeting) },
+                timedOut: { [weak self] in
+                    self?.app?.navigation.alert(String(localized: "The meeting is still finishing"),
+                                                String(localized: "Try quitting again when the last words appear."))
+                })) {
+                decidingQuit = false
+                if replyPending {
+                    replyPending = false
+                    NSApp.reply(toApplicationShouldTerminate: false)
+                }
+                return
+            }
+            await shutDownOnce().value
             finishedShuttingDown()
+        }
+    }
+
+    private func quitChoice() async -> MeetingBinding.QuitChoice {
+        let alert = NSAlert()
+        alert.messageText = String(localized: "Save your meeting transcript before quitting?")
+        alert.informativeText = String(localized: "Discard removes unsaved text and any recovery copy.")
+        alert.addButton(withTitle: String(localized: "Save…"))
+        alert.addButton(withTitle: String(localized: "Cancel")).keyEquivalent = "\u{1b}"
+        alert.addButton(withTitle: String(localized: "Discard")).hasDestructiveAction = true
+        let response: NSApplication.ModalResponse
+        if windows.isOpen(.main), let window = windows.window(.main) {
+            windows.bringBack(.main)
+            guard window.attachedSheet == nil else { return .cancel }
+            response = await alert.beginSheetModal(for: window)
+        } else {
+            NSApp.activate()
+            response = alert.runModal()
+        }
+        switch response {
+        case .alertFirstButtonReturn: return .save
+        case .alertThirdButtonReturn: return .discard
+        default: return .cancel
+        }
+    }
+
+    private func offerRecovery(began: Date, count: Int) {
+        let alert = NSAlert()
+        alert.messageText = String(localized: "Recover interrupted meeting?")
+        let date = began.formatted(date: .abbreviated, time: .shortened)
+        alert.informativeText = String(localized: "Started \(date). Recovered lines: \(count). Listening is stopped.")
+        alert.addButton(withTitle: String(localized: "Recover"))
+        alert.addButton(withTitle: String(localized: "Save As…"))
+        alert.addButton(withTitle: String(localized: "Discard")).hasDestructiveAction = true
+        NSApp.activate()
+        let response = alert.runModal()
+        if response == .alertThirdButtonReturn {
+            app?.meeting?.clear()
+        } else {
+            showMain(at: .meeting)
+            if response == .alertSecondButtonReturn {
+                _ = models?.meeting?.saveUnsavedText(using: panels.saveModal)
+            }
         }
     }
 
@@ -184,6 +241,7 @@ final class AppShell: NSObject, NSApplicationDelegate {
     }
 
     private func finishedShuttingDown() {
+        guard !shutDown else { return }
         shutDown = true
         if replyPending {
             replyPending = false
@@ -246,13 +304,17 @@ final class AppShell: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// SIGTERM quits the way Quit does, so the microphone, the streams and a clipboard waiting to be put back are
-    /// all handled before the process ends.
+    /// A noninteractive stop cannot wait for a choice. Keep any local draft and use the bounded shutdown.
     private func catchTermination() {
         signal(SIGTERM, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         source.setEventHandler { [weak self] in
-            MainActor.assumeIsolated { self?.quit(nil) }
+            Task { @MainActor in
+                guard let self, self.shutdown == nil else { return }
+                self.decidingQuit = true
+                await self.shutDownOnce().value
+                self.finishedShuttingDown()
+            }
         }
         source.resume()
         terminationSignal = source

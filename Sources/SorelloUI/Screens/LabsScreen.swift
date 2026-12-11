@@ -57,6 +57,14 @@ public final class LabsModel {
     public var switches: [String: Bool]
     /// What the screen asks of the app layer.
     public var actions: LabsActions
+    public var meetingRecovery = false
+    public var changeMeetingRecovery: (Bool) -> Void = { _ in }
+
+    public func setMeetingRecovery(_ enabled: Bool) {
+        meetingRecovery = enabled
+        changeMeetingRecovery(enabled)
+    }
+
     /// "Only my voice", when the app has it: its models, its overlap switch and the user's enrollment.
     public var voiceIsolation: LabsVoiceIsolationState?
     /// What "Only my voice"'s card asks of the app layer.
@@ -114,6 +122,12 @@ public struct LabsScreen: View {
                             ToggleRow(experiment.title, symbol: experiment.symbol, detail: experiment.detail,
                                       isOn: Binding(get: { model.isOn(experiment.id) },
                                                     set: { model.set(experiment.id, $0) }))
+                            if experiment.id == "meetingTranscripts", model.isOn(experiment.id) {
+                                ToggleRow(String(localized: "Recover interrupted meetings"),
+                                          symbol: "arrow.counterclockwise.circle",
+                                          detail: String(localized: "Keep a temporary copy of unsaved text on this Mac. No audio is saved."),
+                                          isOn: Binding(get: { model.meetingRecovery }, set: model.setMeetingRecovery))
+                            }
                         }
                     }
                 } footer: {

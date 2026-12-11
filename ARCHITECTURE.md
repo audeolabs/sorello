@@ -94,7 +94,7 @@ Sendable` without a comment that says which lock or queue makes it safe.
 | `DictionaryKit` | neutral | nothing | Entries, validation, tokenizer, bias graph, casing, correction decisions and the correction watch, the `TextFieldReading` protocol it reads text through, the dictionary file |
 | `DesignCore` | neutral, pure | nothing | Palette, dot wave, level meter, pill geometry, motion constants, the mark |
 | `SpeechEngine` | neutral | `DictationCore`, `DictionaryKit` | The model's pin, download and store, feature front end, Core ML encoder, decoder, chunked streaming |
-| `Persistence` | neutral | `DictationCore`, `TextRules` | Settings, macros, Run Log |
+| `Persistence` | neutral | `DictationCore`, `TextRules`, `MeetingTranscription` | Settings, macros, Run Log, meeting draft |
 | `SorelloUI` | macOS UI | `DesignCore` | The pill, its overlay window, every screen and control |
 | `MacPlatform` | macOS | `DictationCore`, `DictionaryKit`, `DesignCore`, `ScreenNotes`, `MeetingTranscription` | Shortcuts, audio capture, text insertion, Accessibility reads, permissions, screen notes' recorder and renderer, the meeting capture |
 | `SorelloApp` | macOS | all of the above, and Sparkle | Composition: builds the objects, connects them, owns windows and the menu bar item, and updates the app |
@@ -1194,6 +1194,8 @@ which `SorelloSnapshots` writes.
   - *Meeting transcripts* (`meetingTranscripts`): section 15. Under its
     title, "Writes down a call live, as you and the other side. Nothing
     leaves this Mac, and no audio is kept." It is listed after the others.
+    While on, it offers Recover interrupted meetings (`meetingRecovery`).
+    Turning off Meeting transcripts turns off recovery too.
 - **Setup**: welcome, the speech model, microphone, Accessibility,
   shortcut, and a live test. The model's step is there only when the
   model is not on the Mac as setup opens, or when setup, already open,
@@ -1269,7 +1271,8 @@ which `SorelloSnapshots` writes.
     speaker's name and a small dot that is lit while that speaker has a
     line without text; the transcript; and Stop;
   - *stopped*: "Stopped"; the transcript; Resume, Copy, Save… and Clear….
-    Copy and Save… are unavailable while a line has no text yet.
+    The status reads "Finishing…" while waiting for capture to end and
+    every line to have text. Copy and Save… wait for both.
 
   A problem (section 15, "Notices") shows as one line with the ember
   symbol, above Start in *empty* and under "Stopped" in *stopped*, with a
@@ -1363,11 +1366,12 @@ A reviewer checks every change against these.
    which report on synthetic recordings to the person who ran them.
 3. In storage Sorello manages, audio and transcripts exist only in the Run
    Log and in screen notes (section 14), which the user turns on and makes
-   one at a time. A file transcribed on the Transcribe screen or by the
+   one at a time, and in the optional text-only meeting draft (section 15).
+   A file transcribed on the Transcribe screen or by the
    command is read where it is, and its text is held in memory only
    (section 5, "Transcribing a file"). A meeting's transcript is held in
-   memory only, until Clear, quitting or turning the experiment off, and
-   is written to a file only by Save…, where the user chooses. A meeting's
+   memory until Clear, quitting or turning the experiment off. Only Save…
+   and explicitly enabled meeting recovery write its text to disk. A meeting's
    audio is never kept: never on disk, and in memory only the turns being
    heard and transcribed (section 15). Clearing the Run Log deletes its own and makes the app forget the last
    dictation and any audio kept for a correction suggestion. Labs'
@@ -2379,8 +2383,9 @@ caller checks whether it is stale.
 5. **Lines.** A turn that begins in one of the meeting's captures, live
    or already stopped, adds a line at that capture's offset plus the
    turn's time, with no text. Its text, trimmed, is the line's; text
-   that is only white space removes the line, and so does a failed
-   transcription. A transcription that fails because the engine is
+   that is only white space removes the line. A nonempty result marks
+   the text unsaved and asks for a checkpoint. A failed
+   transcription removes the line. A transcription that fails because the engine is
    unavailable also sets the notice, `blocked(.modelMissing)` for a
    missing model and `blocked(.modelUnavailable)` for any other reason,
    and a live or starting capture stops as in rule 4.
@@ -2480,7 +2485,7 @@ the stream held.
 - **Copy** puts the transcript on the clipboard as plain text, and
   **Save…** writes it as a plain text file where the user chooses, named
   for the meeting's beginning, such as "Meeting 2026-12-09 14.03.txt".
-  Both are unavailable while a line has no text yet.
+  Both wait until capture has ended and every line has text.
 - **The text** is a heading, "Meeting transcript, " and the date and time
   the meeting began in the user's time zone, such as "Meeting transcript,
   2026-12-09 14:03"; a blank line; then, in order, one line for each
@@ -2496,11 +2501,41 @@ the stream held.
 
 - **Audio.** Never on disk. In memory, only each side's turn in progress
   and the turns being transcribed, each let go when its text arrives.
-- **The transcript.** In memory only, until Clear…, quitting Sorello or
-  turning the experiment off. It is not in the Run Log; there is no
-  autosave and no history of meetings. It is written to a file only by
-  Save…. Closing the main window neither stops a meeting nor forgets
-  it.
+- **The transcript.** In memory by default, until Clear…, quitting Sorello
+  or turning the experiment off. Closing the main window changes nothing.
+  No Run Log entry and no meeting history.
+
+### Quitting and recovery
+
+- Quit, including logout or an update quit, asks before shutting down if
+  a meeting is live, finishing or has unexported text. Use a sheet on
+  the main window when open and a separate alert otherwise. Cancel leaves it
+  alone. Discard forgets it. Save… stops listening and waits for the
+  capture and pending lines to finish for up to ten seconds. A timeout
+  or a failed or cancelled export keeps the app open. Only a successful file write of the current
+  transcript marks it saved. Copy does not. Further words after Resume
+  make it unsaved again. A noninteractive SIGTERM uses the bounded
+  shutdown without asking. It leaves the last recovery draft in place
+  and waits for queued writes within the existing shutdown limit.
+- Labs offers *Recover interrupted meetings* under Meeting transcripts,
+  off by default. When enabled, keep one local draft of unsaved text.
+  Each completed nonempty turn requests a replacement in transcript
+  order, including when another turn is still pending. Enabling it also
+  covers existing unsaved lines. Only the start date, completed lines
+  (speaker, offset and text) and format version go to disk. Never audio.
+- Persistence writes serially and atomically in a private, backup-excluded
+  folder under the app's directory (section 7), at
+  `MeetingRecovery.noindex/draft.json`. Clear, Discard, a
+  successful save of the current text and disabling either switch remove
+  the draft and leftovers after earlier writes. Report storage failures.
+  Retry a failed write on the next completed line. A draft unreadable
+  at launch stays untouched until recovery or the experiment is turned
+  off, even when another meeting is saved or cleared.
+- At launch offer Recover, Save As… or Discard for a valid draft. Recover
+  opens it stopped. No recording or permission request. A resumed meeting
+  keeps its original time, allowing for the elapsed wall time. Unfinished
+  speech and text not yet written can be lost. A cancelled or failed Save
+  As… leaves the stopped transcript available.
 
 ### Where the code is
 
@@ -2509,7 +2544,7 @@ the stream held.
 | `MeetingTranscription` (pure, Mac only) | Speakers and lines, `MeetingState` and `reduce`, `TurnDetector`, the ports (`MeetingAudioCapturing`, `MeetingSpeech`), `MeetingRuntime`, `MeetingText` |
 | `MacPlatform` | `MeetingCapture`: the ScreenCaptureKit stream and its conversion to 16 kHz mono |
 | `SorelloUI` | The Meeting screen and its values, the section, the menu row |
-| `Persistence` | The switch, `meetingTranscripts` |
+| `Persistence` | The two settings and `MeetingDraftStore` |
 | `SorelloApp` | `MeetingBinding`, which maps the state to the screen and gives its actions their meaning; the readiness; the speech, through "Only my voice" for Me; the Lab's row; the menu; `--self-test --meeting` |
 
 `MeetingTranscription` imports only Foundation, Observation,

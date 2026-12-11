@@ -81,6 +81,11 @@ public final class SettingsStore {
         didSet { Keys.meetingTranscripts.write(meetingTranscripts, to: defaults) }
     }
 
+    /// Keep a temporary, text-only copy of unsaved meeting lines on this Mac.
+    public var meetingRecovery: Bool {
+        didSet { Keys.meetingRecovery.write(meetingRecovery, to: defaults) }
+    }
+
     /// Separate overlapping voices with MossFormer2 while `onlyMyVoice` is on. On by default.
     public var separateOverlappingVoices: Bool {
         didSet { Keys.separateOverlappingVoices.write(separateOverlappingVoices, to: defaults) }
@@ -147,6 +152,7 @@ public final class SettingsStore {
         spokenUnits = Keys.spokenUnits.read(from: defaults)
         soundsLike = Keys.soundsLike.read(from: defaults)
         onlyMyVoice = Keys.onlyMyVoice.read(from: defaults)
+        meetingRecovery = Keys.meetingRecovery.read(from: defaults)
         meetingTranscripts = Keys.meetingTranscripts.read(from: defaults)
         separateOverlappingVoices = Keys.separateOverlappingVoices.read(from: defaults)
         pressEnterCommand = Keys.pressEnterCommand.read(from: defaults)
@@ -200,6 +206,7 @@ enum Keys {
     static let spokenUnits = PlainKey("spokenUnits", default: false)
     static let soundsLike = PlainKey("soundsLike", default: false)
     static let onlyMyVoice = PlainKey("onlyMyVoice", default: false)
+    static let meetingRecovery = PlainKey("meetingRecovery", default: false)
     static let meetingTranscripts = PlainKey("meetingTranscripts", default: false)
     static let separateOverlappingVoices = PlainKey("separateOverlappingVoices", default: true)
     static let pressEnterCommand = PlainKey("pressEnterCommand", default: false)
