@@ -242,6 +242,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sorello-win-insertion"
+version = "0.0.1"
+dependencies = [
+ "sorello-core",
+ "windows",
+]
+
+[[package]]
 name = "sorello-win-shortcuts"
 version = "0.0.1"
 dependencies = [

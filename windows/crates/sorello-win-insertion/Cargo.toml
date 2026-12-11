@@ -1,0 +1,37 @@
+[package]
+name = "sorello-win-insertion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sorello-core.workspace = true
+
+# Win32 is named only under cfg(windows), so the rest of the crate builds and tests on the Mac.
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    # Enhanced metafiles on the clipboard; HBRUSH in the owner window's class.
+    "Win32_Graphics_Gdi",
+    # Version resources: the app in front's name.
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    # VARIANT needs Ole as well as Com and Variant.
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# One contract test drives a transaction from a ticket the real session runtime handed over.
+sorello-core = { workspace = true, features = ["testkit"] }
