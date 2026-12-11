@@ -5816,7 +5816,13 @@ app reads only the count. The models are fixed.
   ([Identifiers](#identifiers)), signed with an Apple Distribution identity.
 - **Versions.** `CFBundleShortVersionString` stays in the Info.plist
   templates, the same for every bundle. `BUILD_NUMBER` sets
-  `CFBundleVersion` for all three and must grow with each upload.
+  `CFBundleVersion` for all three and must grow with each upload; an App
+  Store build takes, unless it is given, the number of commits in the
+  history of `HEAD`. The app's Info.plist names the commit the build is
+  made from (`SorelloSourceCommit`), followed by `-dirty` when files the
+  build reads had changes not committed; the build checks again before
+  signing that they have not changed since it started (`../ARCHITECTURE.md`,
+  section 13, "Versions").
 - **Metadata.** `ITSAppUsesNonExemptEncryption` is false: the only
   cryptography is Apple's own, SHA-256 for model verification and CryptoKit
   and the Keychain for sealing notes on the iPhone. Every executable requires
@@ -5840,6 +5846,9 @@ app reads only the count. The models are fixed.
   `appstore-validate` and `appstore-upload` run `xcrun altool` with an App
   Store Connect API key that is never stored in the repository. They are the
   only targets that contact Apple, and no other target runs them.
+  `appstore-upload` sends only a build of a commit on GitHub with nothing
+  uncommitted, and once Apple has taken it, tags that commit
+  `ios-v<version>-<build>` (`scripts/upload-provenance.sh`).
 - **Not covered here:** the App Store listing, the privacy label, review
   notes on the keyboard opening the app and on the background microphone, and
   the account steps (App IDs with Associated Domains, distribution

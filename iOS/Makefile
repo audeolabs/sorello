@@ -32,10 +32,16 @@ endif
 SOURCE_PATHS := . ../Sources ../Package.swift ../Package.resolved ../Models ../Resources
 SOURCE_STATUS = git status --porcelain --untracked-files=normal -- $(SOURCE_PATHS) || echo unreadable
 SOURCE_COMMIT := $(shell git rev-parse HEAD)
+ifeq ($(strip $(SOURCE_COMMIT)),)
+$(error CHANNEL=appstore builds from a Git checkout, and could not read its HEAD)
+endif
 SOURCE_CHANGES := $(shell $(SOURCE_STATUS))
 SOURCE_STATE := $(SOURCE_COMMIT)$(if $(SOURCE_CHANGES),-dirty)
 ifeq ($(origin BUILD_NUMBER),undefined)
 BUILD_NUMBER := $(shell git rev-list --count HEAD)
+ifeq ($(strip $(BUILD_NUMBER)),)
+$(error CHANNEL=appstore could not count the commits in HEAD's history; give BUILD_NUMBER)
+endif
 endif
 else ifneq ($(CHANNEL),dev)
 $(error CHANNEL must be dev or appstore)

@@ -45,8 +45,9 @@ git cat-file -e "$commit^{commit}" 2> /dev/null || fail "$commit, which the app 
 # that could not be had stops the script, and never passes for "none".
 remote_tag() {
     refs=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}") || return 1
-    printf '%s\n' "$refs" | awk '
-        $2 ~ /\^\{\}$/ { peeled = $1 } $2 !~ /\^\{\}$/ { direct = $1 }
+    # ls-remote matches the end of a ref's name, so the names are compared whole.
+    printf '%s\n' "$refs" | awk -v ref="refs/tags/$tag" '
+        $2 == ref "^{}" { peeled = $1 } $2 == ref { direct = $1 }
         END { print (peeled != "" ? peeled : direct) }'
 }
 
