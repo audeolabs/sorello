@@ -22,7 +22,7 @@ jobs:
   # nothing about the code, and should not cost a night's build. Only the last 100 commits are looked through, and
   # an answer that could not be had stops the job. The published nightly says in the last line of its notes that
   # names a commit which commit it was built from; the notes above it quote pull requests, which could name another.
-  # Notes that cannot be read, or that name another commit, mean a nightly is due.
+  # No nightly, or notes that name another commit or none, mean a nightly is due.
   moved:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -52,7 +52,14 @@ jobs:
             echo "The check has not passed for $head, the head of main. The newest commit that passed is $commit." \
               >> "$GITHUB_STEP_SUMMARY"
           fi
-          notes=$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq .body 2> /dev/null) || notes=""
+          # Whether there is a nightly is read from the list of releases: an answer that could not be had stops the
+          # job, and never passes for "no", which would leave the next notes nowhere to start from.
+          release=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | "\(.id) \(.tag_name)"' \
+            | awk -v tag="$TAG" '$2 == tag && !found { print $1; found = 1 }')
+          notes=""
+          if [ -n "$release" ]; then
+            notes=$(gh api "repos/$GH_REPO/releases/$release" --jq .body)
+          fi
           previous=$(grep -oE 'built from [0-9a-f]{40}\.' <<< "$notes" | tail -n 1 | cut -c 12-51) || previous=""
           {
             echo "commit=$commit"
@@ -66,9 +73,9 @@ jobs:
           fi
   # What changed since the last nightly, for the Mac app: the Release notes of the pull requests merged after the
   # commit the last nightly was built from (ARCHITECTURE.md, section 10, "Release notes"). The script comes from the
-  # commit this run started on, which holds the commit being built, so a nightly of an older commit is not left
-  # without it. It runs code from the repository, so this job may only read. An answer that could not be had stops
-  # the job, and the nightly with it: the next run tries again.
+  # commit this run started on, so a nightly of a commit older than the script still has it. It runs code from the
+  # repository, so this job may only read. An answer that could not be had stops the job, and the nightly with it:
+  # the next run tries again.
   notes:
     needs: moved
     if: needs.moved.outputs.moved == 'true'
@@ -92,6 +99,11 @@ jobs:
           PREVIOUS: ${{ needs.moved.outputs.previous }}
           COMMIT: ${{ needs.moved.outputs.commit }}
         run: |
+          # Main can move after this run starts, and a run started by hand can start from another branch, so the
+          # commit being built is fetched when the checkout does not hold it.
+          if ! git cat-file -e "$COMMIT^{commit}" 2> /dev/null; then
+            git fetch --quiet --no-tags origin "$COMMIT"
+          fi
           changes=$(python3 scripts/release-notes.py notes --from "$PREVIOUS" --to "$COMMIT" --platform Mac)
           end="end-$(openssl rand -hex 16)"
           {

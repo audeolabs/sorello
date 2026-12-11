@@ -1581,13 +1581,17 @@ the model the app has downloaded, whether the app is running or not.
   `Package.swift`, `Package.resolved`, `Models/model.lock.json`, the model
   notices and the fonts) both the Mac app and the iPhone app, and the
   rest of `Sources/`, `Config/`, `Resources/`, `Models/` and
-  `scripts/build-app.sh` the Mac app. Tests, documentation, CI and the
-  other scripts reach none. A note may leave out an app the files reach,
-  when its users will not notice. A pull request that only reverts
-  others needs no note: one made by GitHub's Revert button, or whose
-  every commit is a `git revert` of a merged pull request.
+  `scripts/build-app.sh` the Mac app, as does `ThirdPartyNotices.md`,
+  which the Mac app carries. Other documentation and tests, wherever
+  they are, CI and the other scripts reach none. A note may leave out an
+  app the files reach, when its users will not notice. A pull request
+  that only reverts others needs no note: one whose every commit is a
+  `git revert` of the merge commit of a merged pull request, as GitHub's
+  Revert button makes. Reverting some of a pull request's commits is not
+  reverting it, and needs a note.
   `scripts/release-notes.py` holds these rules and writes the notes for
-  a range of `main`, one line per pull request, grouped by kind. A pull
+  a range of `main`, one line per note, grouped by kind, whether
+  it was merged with a merge commit, squashed or rebased. A pull
   request merged and reverted within the range leaves nothing; one
   merged before the range and reverted within it is listed under
   Reverted; a reverted revert puts its original back. A pull request

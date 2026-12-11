@@ -44,7 +44,8 @@ app's. Their credentials are repository secrets: they are never in the repositor
   Mac, iOS · Improved: Dictionary casing is restored up to 10× faster.
   ```
 - **Reverting is one step.** Revert with GitHub's Revert button, or a pull request of nothing but `git revert` of the
-  merge commit. It needs no release note: the notes drop or mark the reverted change themselves.
+  merge commit. It needs no release note: the notes drop or mark the reverted change themselves. Reverting only some
+  of a pull request's commits is a change like any other, and needs a note.
 - **No plans in the repository.** Design notes, roadmaps and review rounds live outside it. Markdown here is for
   users (README) or maintainers (this file, ARCHITECTURE.md, the dictionary design).
 - **Dependencies.** Sorello has one, Sparkle, which updates the app. SwiftPM fetches it on the first build. Add
