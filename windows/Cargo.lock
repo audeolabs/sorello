@@ -3363,6 +3363,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "sorello-app"
+version = "0.0.1"
+dependencies = [
+ "rune",
+ "serde_json",
+ "sorello-app",
+ "sorello-chunk",
+ "sorello-core",
+ "sorello-design",
+ "sorello-dictionary",
+ "sorello-engine",
+ "sorello-model",
+ "sorello-persistence",
+ "sorello-text",
+ "sorello-ui",
+ "sorello-win-capture",
+ "sorello-win-insertion",
+ "sorello-win-shell",
+ "sorello-win-shortcuts",
+]
+
+[[package]]
 name = "sorello-chunk"
 version = "0.0.1"
 dependencies = [

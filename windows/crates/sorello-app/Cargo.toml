@@ -1,0 +1,47 @@
+# The composition root: builds each object once and connects them. The only crate that knows every other one;
+# nothing depends on it but the executables. windows/ARCHITECTURE.md, "The composition", is its contract.
+[package]
+name = "sorello-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sorello-core.workspace = true
+sorello-text.workspace = true
+sorello-dictionary.workspace = true
+sorello-model.workspace = true
+sorello-engine.workspace = true
+sorello-persistence.workspace = true
+# The values the windows draw (ruling U13). Pure data here; Rune's handles are held only by the Windows shell.
+sorello-ui.workspace = true
+# The pill's `Display`, which the platform's `Look` gives in the coordinates the pill's geometry answers in.
+sorello-design.workspace = true
+# The adapters' portable halves: their value types (devices, the app in front, shortcut status, login state,
+# playback) and their pure rules. Their Win32 halves are joined only under cfg(windows), in `src/windows/`.
+sorello-win-shortcuts.workspace = true
+sorello-win-capture.workspace = true
+sorello-win-insertion.workspace = true
+sorello-win-shell.workspace = true
+# The shell (`src/shell/`): the event loop, the windows, the pill's overlays and the tray. This crate holds Rune's
+# handles (ruling U13); no adapter does.
+rune.workspace = true
+
+[features]
+# The simulated platform (`simulated` module): fakes of everything Windows gives, for this crate's tests and the
+# developer executables that run the app on a Mac. Never enabled by the `sorello` executable.
+simulated = []
+
+[dev-dependencies]
+# The tests read the golden data's index: the reference engine's text for a clip.
+serde_json.workspace = true
+# The speech join's test implements `sorello_engine::Recognise`, whose chunk and words are this crate's types.
+sorello-chunk.workspace = true
+# Invented models served by the model crate's own test server (ruling A5), so the download's faults are tested
+# without the real weights.
+sorello-model = { workspace = true, features = ["testkit"] }
+sorello-app = { path = ".", features = ["simulated"] }

@@ -19,6 +19,7 @@ members = [
     "crates/sorello-win-shell",
     "crates/sorello-ui",
     "crates/sorello-snapshots",
+    "crates/sorello-app",
 ]
 
 [workspace.package]
