@@ -178,6 +178,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sorello-engine"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "sha2",
+ "sorello-chunk",
+ "sorello-dictionary",
+ "sorello-kernels",
+ "sorello-model",
+]
+
+[[package]]
 name = "sorello-files"
 version = "0.0.1"
 

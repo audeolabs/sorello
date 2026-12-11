@@ -1,0 +1,26 @@
+[package]
+name = "sorello-engine"
+description = "Sorello's speech engine: the model's front end, encoder and decoder, and the streams dictation uses."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sorello-kernels.workspace = true
+# Chunking a recording and joining what each chunk heard.
+sorello-chunk.workspace = true
+# The bias graph the decoder follows, the tokenizer, and the dictionary's casing.
+sorello-dictionary.workspace = true
+# The export's model configuration, checked against the architecture the engine is built for.
+serde_json.workspace = true
+# The verified export the model is loaded from.
+sorello-model.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+# The tables' hashes the specifications fix (the DFT basis, the position table).
+sha2.workspace = true
