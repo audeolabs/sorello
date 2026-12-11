@@ -1,0 +1,16 @@
+[package]
+name = "sorello-kernels"
+description = "The speech engine's arithmetic: scalar reference kernels and their NEON tier, bit-identical."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+# Reading the reference engine's kernel vectors (SORELLO_GOLDEN_DIR) in the contract tests.
+serde_json.workspace = true

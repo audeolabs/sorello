@@ -11,6 +11,7 @@ members = [
     "crates/sorello-chunk",
     "crates/sorello-model",
     "crates/sorello-persistence",
+    "crates/sorello-kernels",
 ]
 
 [workspace.package]
