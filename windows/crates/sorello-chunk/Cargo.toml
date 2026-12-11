@@ -1,0 +1,20 @@
+[package]
+name = "sorello-chunk"
+description = "Turns a growing recording into text: silence compaction, overlapping chunks, joining at seams."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Swift's string semantics where the shared vectors pin them: grapheme clusters when tokens become words, general
+# categories and canonical equivalence when words from two chunks are compared.
+unicode-normalization.workspace = true
+unicode-properties.workspace = true
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

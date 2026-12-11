@@ -1,0 +1,10 @@
+[package]
+name = "sorello-design"
+description = "Sorello's look and motion as numbers: palette, level meter, wave, pill geometry, motion, the mark."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
