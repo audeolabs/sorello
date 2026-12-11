@@ -1572,6 +1572,27 @@ the model the app has downloaded, whether the app is running or not.
   iPhone app. A push to `main` is checked to the end, whatever is pushed
   after it, and passes only when both jobs pass; so a commit that breaks
   the iPhone app's checks is not packaged.
+- **Release note** checks the description when a pull request opens,
+  reopens, changes its description or gets a push. It runs separately
+  on Linux so editing a note costs no Mac build. Under `## Release note`,
+  write `None` alone for no visible change, or one line per change, e.g.
+  `Mac, iOS · Fixed: The first word keeps its capital.` Separate apps
+  with commas and use `·` or `|` before New, Labs, Improved or Fixed.
+  Fenced examples and HTML comments do not count.
+  - A missing or malformed note fails, as does naming an app outside the
+    changed paths (including both sides of a rename). Omitting an app
+    those files reach only warns, including when the note says `None`.
+    `iOS/`, `Windows/` and `Linux/` each reach their own app. The shared
+    modules in section 13, DictationCore, Package.swift, Package.resolved,
+    Models/model.lock.json, model notices and fonts reach Mac and iOS.
+    Other files under Sources, Config, Resources and Models, the Mac build script and
+    ThirdPartyNotices.md reach Mac. Other Markdown, Tests directories,
+    CI and other top-level scripts reach none.
+  - A pull request made entirely of Git reverts of whole merged pull
+    requests needs no note. Each revert must reproduce the tree Git
+    makes by undoing the named commit against its first parent. For a
+    rebase the reverts must cover all the commits that landed together.
+    A partial revert or a manual conflict resolution needs its own note.
 - **Package** is what Nightly and Release share. It builds only a commit
   that is on `main` and whose push to `main` passed the check. It builds
   the channel's app signed with the Developer ID, notarizes it into its
@@ -1601,9 +1622,19 @@ the model the app has downloaded, whether the app is running or not.
   are published. An app that has held an offer for longer than that is
   told the download failed, and its next check offers the newest. The `nightly` tag is moved to the commit the nightly was
   built from before anything is published, so a nightly is never
-  published on a tag that is on another commit. The release's notes,
-  which say what it was built from, are written last: if publishing
-  fails part way, the next run builds and publishes again.
+  published on a tag that is on another commit. A read-only job lists
+  each pull request between the previous published build and this one
+  once, including squashes and rebases. It applies the same checks to
+  current descriptions, groups Mac notes by kind, prints their text
+  literally and names missing or invalid notes by pull request number.
+  If the rendered notes are too large to publish, list the affected
+  pull requests by number instead.
+  A change undone in the same interval disappears. Undoing an earlier
+  change lists it under Reverted. Undoing a revert restores the note.
+  No previous build marker means the range is unknown. A failed lookup
+  stops publication so the next run can retry the same range.
+  The notes end with the build commit and checksum and are written last.
+  If publishing fails part way, the next run builds and publishes again.
 - **Release** is started by hand, from `main`. It packages "Sorello" and
   leaves `Sorello.dmg` and `appcast.xml` in a draft release named for the
   version, such as `v0.0.1`. Publishing the draft, which creates the tag,
