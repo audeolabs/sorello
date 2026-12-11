@@ -33,6 +33,18 @@ app's. Their credentials are repository secrets: they are never in the repositor
   show (shortcuts, the paste, the microphone, the pill on real hardware) is checked by running the app.
 - **Small commits.** Each commit builds, passes `make check` and says why it exists, so `git bisect` works.
   Commit messages carry no AI attribution lines.
+- **A release note in every pull request.** End the description with a section the release notes are made from
+  (ARCHITECTURE.md, section 10, "Release notes"), written for users, not reviewers. Name only apps the change
+  reaches; write `None` alone when no user will notice. A note is one sentence; give it a second only when it earns
+  one. The Release note check says what is wrong with a note, and an edit to the description runs it again.
+
+  ```
+  ## Release note
+  Mac · Fixed: The pill no longer sticks after a cancelled paste.
+  Mac, iOS · Improved: Dictionary casing is restored up to 10× faster.
+  ```
+- **Reverting is one step.** Revert with GitHub's Revert button, or a pull request of nothing but `git revert` of the
+  merge commit. It needs no release note: the notes drop or mark the reverted change themselves.
 - **No plans in the repository.** Design notes, roadmaps and review rounds live outside it. Markdown here is for
   users (README) or maintainers (this file, ARCHITECTURE.md, the dictionary design).
 - **Dependencies.** Sorello has one, Sparkle, which updates the app. SwiftPM fetches it on the first build. Add

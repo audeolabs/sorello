@@ -20,8 +20,9 @@ jobs:
   # The nightly is built from the newest commit of main whose push passed the check. A head whose check failed, or
   # has not finished, leaves the nightly on the commit before it: a check that GitHub never gave a runner says
   # nothing about the code, and should not cost a night's build. Only the last 100 commits are looked through, and
-  # an answer that could not be had stops the job. The published nightly says in its notes which commit it was built
-  # from. Notes that cannot be read, or that name another commit, mean a nightly is due.
+  # an answer that could not be had stops the job. The published nightly says in the last line of its notes that
+  # names a commit which commit it was built from; the notes above it quote pull requests, which could name another.
+  # Notes that cannot be read, or that name another commit, mean a nightly is due.
   moved:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -30,6 +31,7 @@ jobs:
       actions: read
     outputs:
       commit: ${{ steps.compare.outputs.commit }}
+      previous: ${{ steps.compare.outputs.previous }}
       moved: ${{ steps.compare.outputs.moved }}
     steps:
       - name: Has main moved since the last nightly
@@ -51,14 +53,53 @@ jobs:
               >> "$GITHUB_STEP_SUMMARY"
           fi
           notes=$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq .body 2> /dev/null) || notes=""
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
-          case "$notes" in
-            *"built from $commit."*)
-              echo "moved=false" >> "$GITHUB_OUTPUT"
-              echo "The last nightly was built from $commit" >> "$GITHUB_STEP_SUMMARY"
-              ;;
-            *) echo "moved=true" >> "$GITHUB_OUTPUT" ;;
-          esac
+          previous=$(grep -oE 'built from [0-9a-f]{40}\.' <<< "$notes" | tail -n 1 | cut -c 12-51) || previous=""
+          {
+            echo "commit=$commit"
+            echo "previous=$previous"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$previous" = "$commit" ]; then
+            echo "moved=false" >> "$GITHUB_OUTPUT"
+            echo "The last nightly was built from $commit" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "moved=true" >> "$GITHUB_OUTPUT"
+          fi
+  # What changed since the last nightly, for the Mac app: the Release notes of the pull requests merged after the
+  # commit the last nightly was built from (ARCHITECTURE.md, section 10, "Release notes"). The script comes from the
+  # commit this run started on, which holds the commit being built, so a nightly of an older commit is not left
+  # without it. It runs code from the repository, so this job may only read. An answer that could not be had stops
+  # the job, and the nightly with it: the next run tries again.
+  notes:
+    needs: moved
+    if: needs.moved.outputs.moved == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      changes: ${{ steps.notes.outputs.changes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The history back to the last nightly's commit, which git log reads.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: What changed since the last nightly
+        id: notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ needs.moved.outputs.previous }}
+          COMMIT: ${{ needs.moved.outputs.commit }}
+        run: |
+          changes=$(python3 scripts/release-notes.py notes --from "$PREVIOUS" --to "$COMMIT" --platform Mac)
+          end="end-$(openssl rand -hex 16)"
+          {
+            echo "changes<<$end"
+            echo "$changes"
+            echo "$end"
+          } >> "$GITHUB_OUTPUT"
+          echo "$changes" >> "$GITHUB_STEP_SUMMARY"
   package:
     needs: moved
     if: needs.moved.outputs.moved == 'true'
@@ -80,7 +121,7 @@ jobs:
   # from, are written last: if a step here fails, the next run builds and publishes again. Whether the release and
   # the tag are there is read from lists: an answer that could not be had stops the job, and never passes for "no".
   publish:
-    needs: [moved, package]
+    needs: [moved, notes, package]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -93,6 +134,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ needs.moved.outputs.commit }}
+          CHANGES: ${{ needs.notes.outputs.changes }}
           VERSION: ${{ needs.package.outputs.version }}
           BUILD: ${{ needs.package.outputs.build }}
           DMG: ${{ needs.package.outputs.dmg }}
@@ -106,7 +148,11 @@ jobs:
           echo "$FEED_SHA256  appcast.xml" | shasum -a 256 --check
           own="${DMG%.dmg}-$BUILD-${SHA256:0:12}.dmg"
           cp "$DMG" "$own"
-          notes="Version $VERSION ($BUILD), built from $COMMIT. Signed with the Developer ID and notarized by Apple.
+          notes="## Since the last nightly
+
+          $CHANGES
+
+          Version $VERSION ($BUILD), built from $COMMIT. Signed with the Developer ID and notarized by Apple.
 
           SHA-256 of $DMG: $SHA256"
           releases=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | "\(.id) \(.tag_name)"' \

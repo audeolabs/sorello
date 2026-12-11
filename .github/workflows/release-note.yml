@@ -1,0 +1,28 @@
+# Every pull request says what a user of each app will notice, or that nobody will (ARCHITECTURE.md, section 10,
+# "Release notes"). It is checked when the pull request is opened, pushed to or reopened, and when its description is
+# edited, so fixing the note needs no new commit. It runs on its own, apart from Check, so that editing a description
+# costs a minute on Linux, not a build on macOS.
+name: Release note
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: release-note-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  release-note:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The pull request has a Release note
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: python3 scripts/release-notes.py check --pr "$PR"

@@ -1568,6 +1568,33 @@ the model the app has downloaded, whether the app is running or not.
   iPhone app. A push to `main` is checked to the end, whatever is pushed
   after it, and passes only when both jobs pass; so a commit that breaks
   the iPhone app's checks is not packaged.
+- **Release notes.** Every pull request says in its description, under a
+  heading "Release note", what a user of each app will notice: one line
+  per note, naming the apps (Mac, iOS, Windows, Linux), then `·` or `|`,
+  then New, Labs, Improved or Fixed, a colon and the note, such as
+  `Mac · Fixed: The pill no longer sticks after a cancelled paste.` A
+  note is a sentence, and earns a second only when one cannot say it.
+  `None` alone says no user will notice. A note may name only apps that
+  the pull request's files reach: `iOS/` reaches the iPhone app,
+  `Windows/` and `Linux/` theirs, the shared files the iPhone app builds
+  from (`DictationCore`, `TextRules`, `DictionaryKit`, `SpeechEngine`,
+  `Package.swift`, `Package.resolved`, `Models/model.lock.json`, the model
+  notices and the fonts) both the Mac app and the iPhone app, and the
+  rest of `Sources/`, `Config/`, `Resources/`, `Models/` and
+  `scripts/build-app.sh` the Mac app. Tests, documentation, CI and the
+  other scripts reach none. A note may leave out an app the files reach,
+  when its users will not notice. A pull request that only reverts
+  others needs no note: one made by GitHub's Revert button, or whose
+  every commit is a `git revert` of a merged pull request.
+  `scripts/release-notes.py` holds these rules and writes the notes for
+  a range of `main`, one line per pull request, grouped by kind. A pull
+  request merged and reverted within the range leaves nothing; one
+  merged before the range and reverted within it is listed under
+  Reverted; a reverted revert puts its original back. A pull request
+  with no note is named at the end, as merged without one.
+- **Release note** checks each pull request's note when it is opened,
+  pushed to or reopened, and when its description is edited. It runs
+  apart from Check, on Linux, so that fixing a note costs no build.
 - **Package** is what Nightly and Release share. It builds only a commit
   that is on `main` and whose push to `main` passed the check. It builds
   the channel's app signed with the Developer ID, notarizes it into its
@@ -1597,8 +1624,10 @@ the model the app has downloaded, whether the app is running or not.
   are published. An app that has held an offer for longer than that is
   told the download failed, and its next check offers the newest. The `nightly` tag is moved to the commit the nightly was
   built from before anything is published, so a nightly is never
-  published on a tag that is on another commit. The release's notes,
-  which say what it was built from, are written last: if publishing
+  published on a tag that is on another commit. The release's notes
+  list, for the Mac app, the release notes of the pull requests merged
+  since the commit the last nightly was built from, and end by saying
+  what this one was built from. They are written last: if publishing
   fails part way, the next run builds and publishes again.
 - **Release** is started by hand, from `main`. It packages "Sorello" and
   leaves `Sorello.dmg` and `appcast.xml` in a draft release named for the
