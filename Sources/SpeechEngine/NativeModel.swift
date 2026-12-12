@@ -1,6 +1,10 @@
 import Accelerate
 import CoreML
+import Darwin
+import DictionaryKit
 import Foundation
+import os
+import Synchronization
 
 // The model's native parts: the vDSP feature front end, the FP32 Accelerate TDT decoder and the files they are read
 // from. Adapted from the native inference code of the upstream speech model work, MIT licensed (see the model's
@@ -448,13 +452,13 @@ final class NativeWeights {
         self.bias1 = b1
     }
 
-    fileprivate func withPointers<R>(_ body: (Pointers) -> R) -> R {
-        Self.withFloatBase(of: data) { floatBase in
+    fileprivate func withPointers<R>(_ body: (Pointers) throws -> R) rethrows -> R {
+        try Self.withFloatBase(of: data) { floatBase in
             guard let floatBase else { preconditionFailure("Non-empty weight blob has no base") }
             @inline(__always) func pointer(_ entry: NativeBlob.Entry) -> UnsafePointer<Float> {
                 floatBase.advanced(by: entry.offset / MemoryLayout<Float>.stride)
             }
-            return body(Pointers(
+            return try body(Pointers(
                 embed: pointer(embed), wih0: pointer(wih0), whh0: pointer(whh0),
                 wih1: pointer(wih1), whh1: pointer(whh1),
                 encW: pointer(encW), encB: pointer(encB),
@@ -466,13 +470,13 @@ final class NativeWeights {
 
     /// Scoped temporary `Float` rebind over the 4-byte-aligned prefix of `data` so backing `Data` storage is never
     /// permanently rebound across callers.
-    private static func withFloatBase<R>(of data: Data, _ body: (UnsafePointer<Float>?) -> R) -> R {
-        data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return body(nil) }
+    private static func withFloatBase<R>(of data: Data, _ body: (UnsafePointer<Float>?) throws -> R) rethrows -> R {
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return try body(nil) }
             let stride = MemoryLayout<Float>.stride
             let alignedCount = (raw.count / stride) * stride
-            return UnsafeRawBufferPointer(start: base, count: alignedCount).withMemoryRebound(to: Float.self) { floats in
-                body(floats.baseAddress)
+            return try UnsafeRawBufferPointer(start: base, count: alignedCount).withMemoryRebound(to: Float.self) { floats in
+                try body(floats.baseAddress)
             }
         }
     }
@@ -491,42 +495,584 @@ final class NativeWeights {
     }
 }
 
+/// Bounded, lazily allocated frequency-aware cache for `bias0 + W_ih0 * embed[token]` (10 KB per entry).
+/// Used within a single `NativeMath.decode` call (one isolation domain only): allocates at most `capacity` slots on
+/// first admission (no transient reallocation spike) and wipes/releases its buffer on exit so no spoken tokens ever
+/// persist between decode calls.
+private final class TokenProjectionCache {
+    static let gateCount = 4 * NativeWeights.hidden
+    static let vocabSize = NativeWeights.vocabPlusBlank - 1 // Blank (1024) has a zero embedding row.
+    private static let gateBytes = gateCount * MemoryLayout<Float>.size
+
+    let capacity: Int
+    private var storage: UnsafeMutablePointer<Float>?
+    private var count = 0
+    private var tokenToSlot: [Int16]
+    private var tokenFreq: [UInt16]
+    private var slotToToken: [Int16]
+
+    init(capacity: Int) {
+        let clamped = max(0, min(capacity, Self.vocabSize))
+        self.capacity = clamped
+        if clamped > 0 {
+            tokenToSlot = [Int16](repeating: -1, count: Self.vocabSize)
+            tokenFreq = [UInt16](repeating: 0, count: Self.vocabSize)
+            slotToToken = [Int16](repeating: -1, count: clamped)
+        } else {
+            tokenToSlot = []
+            tokenFreq = []
+            slotToToken = []
+        }
+    }
+
+    deinit {
+        clear()
+    }
+
+    /// Inspection snapshot for tests verifying both population and complete wipe/release.
+    func snapshot() -> (count: Int, hasStorage: Bool, anySlotMapped: Bool, anyFrequencyNonZero: Bool) {
+        let anyMapped = tokenToSlot.contains { $0 >= 0 } || slotToToken.contains { $0 >= 0 }
+        let anyFreq = tokenFreq.contains { $0 != 0 }
+        return (count, storage != nil, anyMapped, anyFreq)
+    }
+
+    /// Wipes all written projections and token frequency metadata, releasing the backing buffer so no spoken tokens
+    /// linger in memory after a decode call exits.
+    func clear() {
+        if let storage {
+            if count > 0 {
+                memset(storage, 0, count * Self.gateBytes)
+            }
+            storage.deallocate()
+            self.storage = nil
+        }
+        count = 0
+        if capacity > 0 {
+            tokenToSlot.withUnsafeMutableBufferPointer { buf in
+                for i in 0..<buf.count { buf[i] = -1 }
+            }
+            tokenFreq.withUnsafeMutableBufferPointer { buf in
+                for i in 0..<buf.count { buf[i] = 0 }
+            }
+            slotToToken.withUnsafeMutableBufferPointer { buf in
+                for i in 0..<buf.count { buf[i] = -1 }
+            }
+        }
+    }
+
+    private func ensureStorage() -> UnsafeMutablePointer<Float> {
+        if let storage { return storage }
+        let buffer = UnsafeMutablePointer<Float>.allocate(capacity: capacity * Self.gateCount)
+        storage = buffer
+        return buffer
+    }
+
+    private func recordAccess(_ token: Int) -> UInt16 {
+        let current = tokenFreq[token]
+        if current < UInt16.max - 1 {
+            let next = current &+ 1
+            tokenFreq[token] = next
+            return next
+        }
+        // Halve all counters on saturation so topic shifts adapt over long runs.
+        for i in 0..<Self.vocabSize { tokenFreq[i] >>= 1 }
+        let next = tokenFreq[token] &+ 1
+        tokenFreq[token] = next
+        return next
+    }
+
+    /// Returns the cached `bias0 + W_ih0 * embed[token]` vector if present, recording the access.
+    @inline(__always)
+    func lookup(_ token: Int) -> UnsafePointer<Float>? {
+        guard capacity > 0 else { return nil }
+        _ = recordAccess(token)
+        let slot = tokenToSlot[token]
+        guard slot >= 0, let base = storage else { return nil }
+        return UnsafePointer(base + Int(slot) * Self.gateCount)
+    }
+
+    /// Admits `token` into a free slot or replaces the least-frequent cached slot when `token`'s frequency strictly
+    /// exceeds the victim's (avoiding equal-frequency eviction churn). Returns nil if the cache is disabled or `token`
+    /// should not displace hotter entries.
+    func tryAdmit(_ token: Int, compute: (UnsafeMutablePointer<Float>) -> Void) -> UnsafePointer<Float>? {
+        guard capacity > 0 else { return nil }
+        let slot: Int
+        if count < capacity {
+            slot = count
+            count += 1
+        } else {
+            let incomingFreq = tokenFreq[token]
+            var victim = 0
+            var minFreq = tokenFreq[Int(slotToToken[0])]
+            if minFreq > 0 {
+                for s in 1..<capacity {
+                    let freq = tokenFreq[Int(slotToToken[s])]
+                    if freq < minFreq {
+                        minFreq = freq
+                        victim = s
+                        if minFreq == 0 { break }
+                    }
+                }
+            }
+            guard incomingFreq > minFreq else { return nil }
+            let evictedToken = Int(slotToToken[victim])
+            tokenToSlot[evictedToken] = -1
+            slot = victim
+        }
+        let base = ensureStorage()
+        let destination = base + slot * Self.gateCount
+        compute(destination)
+        slotToToken[slot] = Int16(token)
+        tokenToSlot[token] = Int16(slot)
+        return UnsafePointer(destination)
+    }
+}
+
+/// Read-only lifecycle counters for a worker pool instance so teardown tests can prove workers started and exited.
+final class DecoderWorkerStats: Sendable {
+    private let startedCount = Atomic<Int>(0)
+    private let exitedCount = Atomic<Int>(0)
+
+    var started: Int { startedCount.load(ordering: .acquiring) }
+    var exited: Int { exitedCount.load(ordering: .acquiring) }
+
+    func recordStart() { startedCount.add(1, ordering: .releasing) }
+    func recordExit() { exitedCount.add(1, ordering: .releasing) }
+}
+
+/// Shared worker synchronization state, held separately from `DecoderWorkerPool` so worker threads never retain their
+/// owning pool and `DecoderWorkerPool.deinit` always runs and joins every thread before `PoolState` deinitializes.
+/// Safe: `jobState` is guarded by `OSAllocatedUnfairLock`; condition-variable waits and lifecycle transitions are
+/// guarded by `waitLock`; `epoch`/`waitingWorkers` and `doneChunks`/`callerWaiting` use sequentially consistent Dekker
+/// pairs so fast-path dispatches avoid taking `waitLock` while stalled callers/workers block without lost wakeups.
+private final class PoolState: @unchecked Sendable {
+    struct Job {
+        var rows: Int32 = 0
+        var cols: Int32 = 0
+        var matA: UnsafePointer<Float>? = nil
+        var vecA: UnsafePointer<Float>? = nil
+        var matB: UnsafePointer<Float>? = nil
+        var vecB: UnsafePointer<Float>? = nil
+        var out: UnsafeMutablePointer<Float>? = nil
+    }
+
+    struct JobState {
+        var job = Job()
+        var nextChunk = 0
+        var totalChunks = 0
+    }
+
+    let jobState = OSAllocatedUnfairLock(uncheckedState: JobState())
+    let waitLock: UnsafeMutablePointer<pthread_mutex_t>
+    let workCond: UnsafeMutablePointer<pthread_cond_t>
+    let doneCond: UnsafeMutablePointer<pthread_cond_t>
+    // 0 = parked, 1 = active, 2 = stopping
+    let lifecycle = Atomic<UInt32>(0)
+    let epoch = Atomic<UInt64>(0)
+    let waitingWorkers = Atomic<Int>(0)
+    let doneChunks = Atomic<Int>(0)
+    let callerWaiting = Atomic<Bool>(false)
+    let stats = DecoderWorkerStats()
+
+    init() {
+        waitLock = .allocate(capacity: 1)
+        workCond = .allocate(capacity: 1)
+        doneCond = .allocate(capacity: 1)
+        waitLock.initialize(to: pthread_mutex_t())
+        workCond.initialize(to: pthread_cond_t())
+        doneCond.initialize(to: pthread_cond_t())
+        pthread_mutex_init(waitLock, nil)
+        pthread_cond_init(workCond, nil)
+        pthread_cond_init(doneCond, nil)
+    }
+
+    deinit {
+        pthread_cond_destroy(doneCond)
+        pthread_cond_destroy(workCond)
+        pthread_mutex_destroy(waitLock)
+        doneCond.deallocate()
+        workCond.deallocate()
+        waitLock.deallocate()
+    }
+
+    func wake() {
+        pthread_mutex_lock(waitLock)
+        lifecycle.store(1, ordering: .releasing)
+        pthread_cond_broadcast(workCond)
+        pthread_mutex_unlock(waitLock)
+    }
+
+    func park() {
+        jobState.withLockUnchecked { state in
+            state.job = Job()
+            state.nextChunk = 0
+            state.totalChunks = 0
+        }
+        pthread_mutex_lock(waitLock)
+        lifecycle.store(0, ordering: .releasing)
+        pthread_cond_broadcast(workCond)
+        pthread_mutex_unlock(waitLock)
+    }
+
+    func stop() {
+        jobState.withLockUnchecked { state in
+            state.job = Job()
+            state.nextChunk = 0
+            state.totalChunks = 0
+        }
+        pthread_mutex_lock(waitLock)
+        lifecycle.store(2, ordering: .releasing)
+        pthread_cond_broadcast(workCond)
+        pthread_mutex_unlock(waitLock)
+    }
+
+    @inline(__always)
+    func runChunks() {
+        while true {
+            let claimed: (idx: Int, total: Int, job: Job)? = jobState.withLockUnchecked { state in
+                guard state.nextChunk < state.totalChunks else { return nil }
+                let idx = state.nextChunk
+                state.nextChunk = idx + 1
+                return (idx, state.totalChunks, state.job)
+            }
+            guard let (idx, total, j) = claimed else { return }
+            let rows = Int(j.rows), cols = Int(j.cols)
+            let chunk = rows / total, rem = rows % total
+            let r0 = idx * chunk + min(idx, rem)
+            let cnt = chunk + (idx < rem ? 1 : 0)
+            if cnt > 0, let out = j.out {
+                if let matA = j.matA, let vecA = j.vecA {
+                    cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(cnt), Int32(cols),
+                                1.0, matA + r0 * cols, Int32(cols), vecA, 1, 1.0, out + r0, 1)
+                }
+                if let matB = j.matB, let vecB = j.vecB {
+                    cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(cnt), Int32(cols),
+                                1.0, matB + r0 * cols, Int32(cols), vecB, 1, 1.0, out + r0, 1)
+                }
+            }
+            let finished = doneChunks.add(1, ordering: .sequentiallyConsistent).newValue
+            if finished == total && callerWaiting.load(ordering: .sequentiallyConsistent) {
+                pthread_mutex_lock(waitLock)
+                pthread_cond_signal(doneCond)
+                pthread_mutex_unlock(waitLock)
+            }
+        }
+    }
+
+    func workerLoop() {
+        stats.recordStart()
+        defer { stats.recordExit() }
+        var seenEpoch: UInt64 = 0
+        while true {
+            let lc = lifecycle.load(ordering: .acquiring)
+            if lc == 2 { return }
+            if lc == 0 {
+                pthread_mutex_lock(waitLock)
+                while lifecycle.load(ordering: .acquiring) == 0 {
+                    pthread_cond_wait(workCond, waitLock)
+                }
+                let stopping = lifecycle.load(ordering: .acquiring) == 2
+                pthread_mutex_unlock(waitLock)
+                if stopping { return }
+            }
+            // Brief bounded spin (100 µs) covers the ~10–20 µs serial cell/joint gap between dispatches;
+            // if the caller stalls or is preempted, fall back to blocking on `workCond`.
+            var gotWork = false
+            let spinStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            spinLoop: while true {
+                for _ in 0..<512 {
+                    let current = epoch.load(ordering: .acquiring)
+                    if current != seenEpoch {
+                        seenEpoch = current
+                        gotWork = true
+                        break spinLoop
+                    }
+                    if lifecycle.load(ordering: .acquiring) != 1 { break spinLoop }
+                }
+                if clock_gettime_nsec_np(CLOCK_UPTIME_RAW) &- spinStart >= 100_000 { break }
+            }
+            if gotWork {
+                runChunks()
+                continue
+            }
+            if lifecycle.load(ordering: .acquiring) != 1 { continue }
+
+            pthread_mutex_lock(waitLock)
+            waitingWorkers.add(1, ordering: .sequentiallyConsistent)
+            while epoch.load(ordering: .sequentiallyConsistent) == seenEpoch
+                    && lifecycle.load(ordering: .acquiring) == 1 {
+                pthread_cond_wait(workCond, waitLock)
+            }
+            waitingWorkers.subtract(1, ordering: .relaxed)
+            let current = epoch.load(ordering: .acquiring)
+            let stopping = lifecycle.load(ordering: .acquiring) == 2
+            pthread_mutex_unlock(waitLock)
+            if stopping { return }
+            if current != seenEpoch {
+                seenEpoch = current
+                runChunks()
+            }
+        }
+    }
+
+    func dispatch(_ newJob: Job, maxThreads: Int) {
+        let rows = Int(newJob.rows)
+        guard rows > 0, newJob.out != nil else { return }
+        let total = min(maxThreads, rows)
+        // Reset doneChunks inside the lock before exposing nextChunk = 0 so a worker claiming a chunk
+        // immediately after unlock can never race with doneChunks initialization.
+        jobState.withLockUnchecked { state in
+            doneChunks.store(0, ordering: .relaxed)
+            state.job = newJob
+            state.nextChunk = 0
+            state.totalChunks = total
+        }
+        epoch.add(1, ordering: .sequentiallyConsistent)
+        if waitingWorkers.load(ordering: .sequentiallyConsistent) > 0 {
+            pthread_mutex_lock(waitLock)
+            pthread_cond_broadcast(workCond)
+            pthread_mutex_unlock(waitLock)
+        }
+        runChunks()
+        var done = false
+        let doneStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        doneSpin: while true {
+            for _ in 0..<256 {
+                if doneChunks.load(ordering: .acquiring) >= total {
+                    done = true
+                    break doneSpin
+                }
+            }
+            if clock_gettime_nsec_np(CLOCK_UPTIME_RAW) &- doneStart >= 100_000 { break }
+        }
+        if !done {
+            pthread_mutex_lock(waitLock)
+            callerWaiting.store(true, ordering: .sequentiallyConsistent)
+            while doneChunks.load(ordering: .sequentiallyConsistent) < total {
+                pthread_cond_wait(doneCond, waitLock)
+            }
+            callerWaiting.store(false, ordering: .relaxed)
+            pthread_mutex_unlock(waitLock)
+        }
+    }
+}
+
+/// Work-stealing row-sharded BLAS worker pool, active only during a decode call and parked on a condition variable
+/// between calls (0% idle CPU). Inherits the QoS of the decoding executor that creates it.
+private final class DecoderWorkerPool {
+    typealias Job = PoolState.Job
+
+    var maxThreads: Int { threads.count + 1 }
+    var stats: DecoderWorkerStats { state.stats }
+    private let state = PoolState()
+    private var threads: [pthread_t] = []
+
+    init(workers: Int) {
+        let callerQoS = qos_class_self()
+        threads.reserveCapacity(max(workers, 0))
+        for _ in 0..<max(workers, 0) {
+            let retained = Unmanaged.passRetained(state)
+            var attr = pthread_attr_t()
+            pthread_attr_init(&attr)
+            pthread_attr_set_qos_class_np(&attr, callerQoS, 0)
+            var thread: pthread_t?
+            let rc = pthread_create(&thread, &attr, { raw in
+                let state = Unmanaged<PoolState>.fromOpaque(raw).takeRetainedValue()
+                state.workerLoop()
+                return nil
+            }, retained.toOpaque())
+            pthread_attr_destroy(&attr)
+            if rc == 0, let thread {
+                threads.append(thread)
+            } else {
+                retained.release()
+            }
+        }
+    }
+
+    deinit {
+        state.stop()
+        for thread in threads { pthread_join(thread, nil) }
+    }
+
+    func wake() {
+        guard !threads.isEmpty else { return }
+        state.wake()
+    }
+
+    func park() {
+        guard !threads.isEmpty else { return }
+        state.park()
+    }
+
+    func dispatch(_ newJob: Job) {
+        guard !threads.isEmpty else {
+            guard newJob.rows > 0, let out = newJob.out else { return }
+            if let matA = newJob.matA, let vecA = newJob.vecA {
+                cblas_sgemv(CblasRowMajor, CblasNoTrans, newJob.rows, newJob.cols,
+                            1.0, matA, newJob.cols, vecA, 1, 1.0, out, 1)
+            }
+            if let matB = newJob.matB, let vecB = newJob.vecB {
+                cblas_sgemv(CblasRowMajor, CblasNoTrans, newJob.rows, newJob.cols,
+                            1.0, matB, newJob.cols, vecB, 1, 1.0, out, 1)
+            }
+            return
+        }
+        state.dispatch(newJob, maxThreads: maxThreads)
+    }
+}
+
 /// The decoder's math: the 2-layer LSTM step (PyTorch gate order i, f, g, o), the prediction projection and the
-/// joint. Holds scratch buffers, so it is used from one isolation domain only.
+/// joint. Holds scratch buffers and a small bounded token-projection cache, so it is used from one isolation domain
+/// only.
 final class NativeMath {
+    /// Bounded cache capacity for `bias0 + W_ih0 * embed[token]` (96 × 10 KB = 960 KB worst case, lazily allocated).
+    static let defaultCacheCapacity = 96
+
+    /// Platform ceiling on decoder threads: 2 on iPhone (caller + 1 worker), 4 on Mac (caller + up to 3 workers).
+    static let defaultThreadLimit: Int = {
+        #if os(iOS)
+        return 2
+        #else
+        return 4
+        #endif
+    }()
+
+    /// Resolves the decoder thread count from performance-core count with safe fallbacks, always enforcing the
+    /// platform ceiling (`2` on iPhone, `4` on Mac) so unavailable sysctl queries never over-provision workers.
+    static func resolveThreadCount(perfCores: Int?, physicalCPUs: Int?, activeProcessors: Int,
+                                   platformLimit: Int = defaultThreadLimit) -> Int {
+        let detected: Int
+        if let perfCores, perfCores > 0 {
+            detected = perfCores
+        } else if let physicalCPUs, physicalCPUs > 0 {
+            detected = physicalCPUs
+        } else {
+            detected = activeProcessors
+        }
+        return max(1, min(detected, max(1, platformLimit)))
+    }
+
+    /// Performance-core count bounded by `defaultThreadLimit` (2 on iPhone, up to 4 on Mac) so row-sharded
+    /// `cblas_sgemv` saturates SLC bandwidth without E-core stragglers.
+    static let defaultThreadCount: Int = {
+        func sysctlInt(_ name: String) -> Int? {
+            var count: Int32 = 0
+            var size = MemoryLayout<Int32>.size
+            guard sysctlbyname(name, &count, &size, nil, 0) == 0, count > 0 else { return nil }
+            return Int(count)
+        }
+        return resolveThreadCount(
+            perfCores: sysctlInt("hw.perflevel0.physicalcpu"),
+            physicalCPUs: sysctlInt("hw.physicalcpu"),
+            activeProcessors: ProcessInfo.processInfo.activeProcessorCount
+        )
+    }()
+
     let w: NativeWeights
     let h = NativeWeights.hidden
+    private let maxThreads: Int
+    private let tokenCache: TokenProjectionCache
+    private var workerPool: DecoderWorkerPool?
     var gates = [Float](repeating: 0, count: 2560)
     /// Encoder frames copied time-major and contiguous only when Core ML lays them out with non-unit strides in both axes.
     private var frameScratch: [Float] = []
+    /// Reusable decode scratch buffers (one isolation domain only).
+    private let decodeH = FloatBuffer(count: 2 * NativeWeights.hidden)
+    private let decodeC = FloatBuffer(count: 2 * NativeWeights.hidden)
+    private let decodeG = FloatBuffer(count: NativeWeights.hidden)
+    private let decodeZ = FloatBuffer(count: NativeWeights.hidden)
+    private let decodeLogits = FloatBuffer(count: NativeWeights.outputs)
+    /// Lazily cached `(h, c, g)` after `predict(blank)` from zero `(h, c)` (12.8 KB).
+    private var initialBlankState: FloatBuffer?
 
-    init(_ w: NativeWeights) {
+    init(_ w: NativeWeights, cacheCapacity: Int = NativeMath.defaultCacheCapacity,
+         maxThreads: Int = NativeMath.defaultThreadCount) {
         self.w = w
+        self.maxThreads = max(1, maxThreads)
+        self.tokenCache = TokenProjectionCache(capacity: cacheCapacity)
+    }
+
+    /// Wipes and releases the token-projection cache (keeping the weight-only `initialBlankState`).
+    func clearTokenCache() {
+        tokenCache.clear()
+    }
+
+    /// Inspection snapshot of the token-projection cache for privacy/cleanup tests.
+    var tokenCacheSnapshot: (count: Int, hasStorage: Bool, anySlotMapped: Bool, anyFrequencyNonZero: Bool) {
+        tokenCache.snapshot()
+    }
+
+    /// Lifecycle counters for the lazily created worker pool, exposed internally for teardown verification.
+    var workerPoolStats: DecoderWorkerStats? { workerPool?.stats }
+
+    /// Whether all content-dependent reusable decode scratch buffers are zeroed (for privacy cleanup tests).
+    var decodeScratchIsZeroed: Bool {
+        func allZero(_ ptr: UnsafePointer<Float>, _ count: Int) -> Bool {
+            UnsafeBufferPointer(start: ptr, count: count).allSatisfy { $0.bitPattern == 0 }
+        }
+        return allZero(decodeH.pointer, 2 * h)
+            && allZero(decodeC.pointer, 2 * h)
+            && allZero(decodeG.pointer, h)
+            && allZero(decodeZ.pointer, h)
+            && allZero(decodeLogits.pointer, NativeWeights.outputs)
+            && gates.allSatisfy { $0.bitPattern == 0 }
+    }
+
+    @inline(__always)
+    private static func loadSIMD4(_ pointer: UnsafePointer<Float>, _ offset: Int) -> SIMD4<Float> {
+        SIMD4<Float>(pointer[offset], pointer[offset + 1], pointer[offset + 2], pointer[offset + 3])
+    }
+
+    @inline(__always)
+    private static func storeSIMD4(_ value: SIMD4<Float>, to pointer: UnsafeMutablePointer<Float>, _ offset: Int) {
+        pointer[offset] = value[0]
+        pointer[offset + 1] = value[1]
+        pointer[offset + 2] = value[2]
+        pointer[offset + 3] = value[3]
     }
 
     /// One LSTM cell update in place: h, c [640] with gates [2560] (already holding the input and bias part).
+    /// Computes exact `sigmoid(x) = 1 / (1 + exp(-x))` on `i`, `f`, and `o` (preserving small negative-tail outputs
+    /// like `sigmoid(-20) ≈ 2.06e-9`) via `vvexpf`, `tanh` on `g` via `vvtanhf`, and fused SIMD4 state updates.
     func cell(_ gates: UnsafeMutablePointer<Float>, h hidden: UnsafeMutablePointer<Float>, c: UnsafeMutablePointer<Float>) {
+        let one = SIMD4<Float>(repeating: 1.0)
+        let twoH = 2 * h
+        let threeH = 3 * h
+        let fourH = 4 * h
+        var k = 0
+        while k < twoH {
+            Self.storeSIMD4(-Self.loadSIMD4(gates, k), to: gates, k)
+            k += 4
+        }
+        k = threeH
+        while k < fourH {
+            Self.storeSIMD4(-Self.loadSIMD4(gates, k), to: gates, k)
+            k += 4
+        }
+        var n2h = Int32(twoH)
         var nh = Int32(h)
-        var n2h = Int32(2 * h)
-        var one: Float = 1
-        // i and f gates: sigmoid(x) = 1 / (1 + exp(-x)) over gates[0..<2*h].
-        vDSP_vneg(gates, 1, gates, 1, vDSP_Length(2 * h))
         vvexpf(gates, gates, &n2h)
-        vDSP_vsadd(gates, 1, &one, gates, 1, vDSP_Length(2 * h))
-        vDSP_svdiv(&one, gates, 1, gates, 1, vDSP_Length(2 * h))
-        // g gate: tanh over gates[2*h..<3*h].
-        vvtanhf(gates + 2 * h, gates + 2 * h, &nh)
-        // o gate: sigmoid over gates[3*h..<4*h].
-        vDSP_vneg(gates + 3 * h, 1, gates + 3 * h, 1, vDSP_Length(h))
-        vvexpf(gates + 3 * h, gates + 3 * h, &nh)
-        vDSP_vsadd(gates + 3 * h, 1, &one, gates + 3 * h, 1, vDSP_Length(h))
-        vDSP_svdiv(&one, gates + 3 * h, 1, gates + 3 * h, 1, vDSP_Length(h))
-        // c = f * c + i * g.
-        vDSP_vmul(gates + h, 1, c, 1, c, 1, vDSP_Length(h))
-        vDSP_vma(gates, 1, gates + 2 * h, 1, c, 1, c, 1, vDSP_Length(h))
-        // h = o * tanh(c).
+        vvtanhf(gates + twoH, gates + twoH, &nh)
+        vvexpf(gates + threeH, gates + threeH, &nh)
+
+        k = 0
+        while k < h {
+            let i = one / (one + Self.loadSIMD4(gates, k))
+            let f = one / (one + Self.loadSIMD4(gates, h + k))
+            let g = Self.loadSIMD4(gates, twoH + k)
+            let cPrev = Self.loadSIMD4(c, k)
+            Self.storeSIMD4(f * cPrev + i * g, to: c, k)
+            k += 4
+        }
         vvtanhf(hidden, c, &nh)
-        vDSP_vmul(gates + 3 * h, 1, hidden, 1, hidden, 1, vDSP_Length(h))
+        k = 0
+        while k < h {
+            let o = one / (one + Self.loadSIMD4(gates, threeH + k))
+            let tanhC = Self.loadSIMD4(hidden, k)
+            Self.storeSIMD4(o * tanhC, to: hidden, k)
+            k += 4
+        }
     }
 
     /// The prediction network on `token` from state (h, c) [2, 640] each, updated in place; writes the projected
@@ -534,34 +1080,93 @@ final class NativeMath {
     func predict(_ token: Int, h hidden: UnsafeMutablePointer<Float>, c: UnsafeMutablePointer<Float>,
                  g output: UnsafeMutablePointer<Float>) {
         precondition(token >= 0 && token < NativeWeights.vocabPlusBlank, "Token index out of range")
+        w.withPointers { p in
+            w.bias0.withUnsafeBufferPointer { b0 in
+                w.bias1.withUnsafeBufferPointer { b1 in
+                    gates.withUnsafeMutableBufferPointer { gp in
+                        guard let gatesPtr = gp.baseAddress, let bias0Ptr = b0.baseAddress,
+                              let bias1Ptr = b1.baseAddress else { return }
+                        predictCore(token, h: hidden, c: c, g: output, gates: gatesPtr,
+                                    pointers: p, bias0: bias0Ptr, bias1: bias1Ptr, pool: nil)
+                    }
+                }
+            }
+        }
+    }
+
+    @inline(__always)
+    private func predictCore(_ token: Int, h hidden: UnsafeMutablePointer<Float>, c: UnsafeMutablePointer<Float>,
+                             g output: UnsafeMutablePointer<Float>, gates: UnsafeMutablePointer<Float>,
+                             pointers p: NativeWeights.Pointers, bias0: UnsafePointer<Float>,
+                             bias1: UnsafePointer<Float>, pool: DecoderWorkerPool?) {
         let g = 4 * h
         let gateBytes = g * MemoryLayout<Float>.size
-        w.withPointers { p in
-            gates.withUnsafeMutableBufferPointer { gp in
-                guard let gates = gp.baseAddress else { return }
-                // Layer 0: gates = bias0 + W_ih0 embed[token] + W_hh0 h0.
-                w.bias0.withUnsafeBufferPointer { b0 in
-                    if let base = b0.baseAddress { memcpy(gates, base, gateBytes) }
-                }
+        let hBytes = h * MemoryLayout<Float>.size
+
+        // Layer 0: gates = bias0 + W_ih0 embed[token] + W_hh0 h0.
+        // Blank's embedding row is verified all-zero at load time, and hot tokens reuse their memoized projection.
+        var computeWih0 = false
+        if token == SpeechCore.blank {
+            memcpy(gates, bias0, gateBytes)
+        } else if let cached = tokenCache.lookup(token) {
+            memcpy(gates, cached, gateBytes)
+        } else if let admitted = tokenCache.tryAdmit(token, compute: { slotPtr in
+            memcpy(slotPtr, bias0, gateBytes)
+            if let pool {
+                pool.dispatch(.init(rows: Int32(g), cols: Int32(h),
+                                    matA: p.wih0, vecA: p.embed + token * h, out: slotPtr))
+            } else {
+                cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(g), Int32(h),
+                            1.0, p.wih0, Int32(h), p.embed + token * h, 1, 1.0, slotPtr, 1)
+            }
+        }) {
+            memcpy(gates, admitted, gateBytes)
+        } else {
+            memcpy(gates, bias0, gateBytes)
+            computeWih0 = true
+        }
+
+        if let pool {
+            if computeWih0 {
+                pool.dispatch(.init(rows: Int32(g), cols: Int32(h),
+                                    matA: p.wih0, vecA: p.embed + token * h,
+                                    matB: p.whh0, vecB: hidden, out: gates))
+            } else {
+                pool.dispatch(.init(rows: Int32(g), cols: Int32(h),
+                                    matA: p.whh0, vecA: hidden, out: gates))
+            }
+        } else {
+            if computeWih0 {
                 cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(g), Int32(h),
                             1.0, p.wih0, Int32(h), p.embed + token * h, 1, 1.0, gates, 1)
-                cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(g), Int32(h),
-                            1.0, p.whh0, Int32(h), hidden, 1, 1.0, gates, 1)
-                cell(gates, h: hidden, c: c)
-                // Layer 1: gates = bias1 + W_ih1 h0' + W_hh1 h1.
-                w.bias1.withUnsafeBufferPointer { b1 in
-                    if let base = b1.baseAddress { memcpy(gates, base, gateBytes) }
-                }
-                cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(g), Int32(h),
-                            1.0, p.wih1, Int32(h), hidden, 1, 1.0, gates, 1)
-                cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(g), Int32(h),
-                            1.0, p.whh1, Int32(h), hidden + h, 1, 1.0, gates, 1)
-                cell(gates, h: hidden + h, c: c + h)
-                // g = W_pred h_top + b_pred.
-                memcpy(output, p.predB, h * MemoryLayout<Float>.size)
-                cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(h), Int32(h),
-                            1.0, p.predW, Int32(h), hidden + h, 1, 1.0, output, 1)
             }
+            cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(g), Int32(h),
+                        1.0, p.whh0, Int32(h), hidden, 1, 1.0, gates, 1)
+        }
+        cell(gates, h: hidden, c: c)
+
+        // Layer 1: gates = bias1 + W_ih1 h0' + W_hh1 h1.
+        memcpy(gates, bias1, gateBytes)
+        if let pool {
+            pool.dispatch(.init(rows: Int32(g), cols: Int32(h),
+                                matA: p.wih1, vecA: hidden,
+                                matB: p.whh1, vecB: hidden + h, out: gates))
+        } else {
+            cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(g), Int32(h),
+                        1.0, p.wih1, Int32(h), hidden, 1, 1.0, gates, 1)
+            cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(g), Int32(h),
+                        1.0, p.whh1, Int32(h), hidden + h, 1, 1.0, gates, 1)
+        }
+        cell(gates, h: hidden + h, c: c + h)
+
+        // g = W_pred h_top + b_pred.
+        memcpy(output, p.predB, hBytes)
+        if let pool {
+            pool.dispatch(.init(rows: Int32(h), cols: Int32(h),
+                                matA: p.predW, vecA: hidden + h, out: output))
+        } else {
+            cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(h), Int32(h),
+                        1.0, p.predW, Int32(h), hidden + h, 1, 1.0, output, 1)
         }
     }
 
@@ -608,22 +1213,186 @@ final class NativeMath {
     /// Joint logits [1030] = W_out relu(f_t + g) + b_out; returns (argmax token over 1025, argmax duration bin).
     func joint(f: UnsafePointer<Float>, g: UnsafePointer<Float>, z: UnsafeMutablePointer<Float>,
                logits: UnsafeMutablePointer<Float>) -> (Int, Int) {
-        vDSP_vadd(f, 1, g, 1, z, 1, vDSP_Length(h))
-        var zero: Float = 0
-        vDSP_vthr(z, 1, &zero, z, 1, vDSP_Length(h))
         w.withPointers { p in
-            memcpy(logits, p.outB, NativeWeights.outputs * MemoryLayout<Float>.size)
-            cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(NativeWeights.outputs), Int32(h),
-                        1.0, p.outW, Int32(h), z, 1, 1.0, logits, 1)
+            let result = jointCore(f: f, g: g, z: z, logits: logits, outW: p.outW, outB: p.outB, pool: nil)
+            return (result.token, result.duration)
         }
-        return (argmax(logits, 1025), argmax(logits + 1025, 5))
     }
 
-    /// The first maximum, as torch.max picks it.
-    @inline(__always) func argmax(_ p: UnsafePointer<Float>, _ n: Int) -> Int {
-        var best = 0
-        for i in 1..<n where p[i] > p[best] { best = i }
-        return best
+    /// Fused ReLU (`z = max(0, f + g)`, preserving NaN so invalid encoder/prediction values fail finiteness),
+    /// output projection, first-maximum argmax over tokens `0...1024` and duration bins `0..<5`, and IEEE-754
+    /// finiteness check over all 1,030 logits in a single SIMD4 pass.
+    @inline(__always)
+    private func jointCore(f: UnsafePointer<Float>, g: UnsafePointer<Float>, z: UnsafeMutablePointer<Float>,
+                           logits: UnsafeMutablePointer<Float>, outW: UnsafePointer<Float>,
+                           outB: UnsafePointer<Float>, pool: DecoderWorkerPool?)
+        -> (token: Int, duration: Int, allFinite: Bool) {
+        let zero = SIMD4<Float>.zero
+        var k = 0
+        while k < h {
+            var sum = Self.loadSIMD4(f, k) + Self.loadSIMD4(g, k)
+            // `NaN .<= 0` is false, so NaN propagates to `logits` and fails `allFinite` just as `vDSP_vthr` did.
+            sum.replace(with: zero, where: sum .<= zero)
+            Self.storeSIMD4(sum, to: z, k)
+            k += 4
+        }
+        memcpy(logits, outB, NativeWeights.outputs * MemoryLayout<Float>.size)
+        if let pool {
+            pool.dispatch(.init(rows: Int32(NativeWeights.outputs), cols: Int32(h),
+                                matA: outW, vecA: z, out: logits))
+        } else {
+            cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(NativeWeights.outputs), Int32(h),
+                        1.0, outW, Int32(h), z, 1, 1.0, logits, 1)
+        }
+
+        let expMask = SIMD4<UInt32>(repeating: 0x7F80_0000)
+        @inline(__always) func nonFiniteMask(_ v: SIMD4<Float>) -> SIMDMask<SIMD4<UInt32.SIMDMaskScalar>> {
+            let bits = unsafeBitCast(v, to: SIMD4<UInt32>.self)
+            return (bits & expMask) .== expMask
+        }
+
+        let v0 = Self.loadSIMD4(logits, 0)
+        var nonFinite = nonFiniteMask(v0)
+        var bestVal = v0
+        var bestIdx = SIMD4<Int32>(0, 1, 2, 3)
+        var curIdx = SIMD4<Int32>(4, 5, 6, 7)
+        let step = SIMD4<Int32>(repeating: 4)
+        var offset = 4
+        while offset < 1024 {
+            let v = Self.loadSIMD4(logits, offset)
+            nonFinite .|= nonFiniteMask(v)
+            let greater = v .> bestVal
+            bestVal.replace(with: v, where: greater)
+            bestIdx.replace(with: curIdx, where: greater)
+            curIdx &+= step
+            offset += 4
+        }
+
+        // First-maximum tie-breaking across the 4 SIMD lanes.
+        var token = Int(bestIdx[0])
+        var tokenVal = bestVal[0]
+        for lane in 1..<4 {
+            let val = bestVal[lane]
+            let idx = Int(bestIdx[lane])
+            if val > tokenVal || (val == tokenVal && idx < token) {
+                tokenVal = val
+                token = idx
+            }
+        }
+        let blankVal = logits[1024]
+        var allFinite = !any(nonFinite) && blankVal.isFinite
+        if blankVal > tokenVal { token = 1024 }
+
+        var duration = 0
+        var durationVal = logits[1025]
+        allFinite = allFinite && durationVal.isFinite
+        for bin in 1..<5 {
+            let val = logits[1025 + bin]
+            allFinite = allFinite && val.isFinite
+            if val > durationVal {
+                durationVal = val
+                duration = bin
+            }
+        }
+        return (token, duration, allFinite)
+    }
+
+    /// Runs greedy TDT decoding over `frames` projected encoder frames `[frames, 640]`, reusing scratch buffers, a
+    /// single weight-pointer scope, the cached initial blank state, bounded token-projection memoization, and
+    /// row-sharded parallel workers when available.
+    func decode(frames: Int, projection: UnsafePointer<Float>, bias: BiasGraph?,
+                check: () throws -> Void) throws -> [DecodedToken] {
+        let pool: DecoderWorkerPool?
+        if maxThreads > 1, frames > 0 {
+            if let existing = workerPool {
+                pool = existing
+            } else {
+                let created = DecoderWorkerPool(workers: maxThreads - 1)
+                workerPool = created
+                pool = created
+            }
+        } else {
+            pool = nil
+        }
+
+        let hPtr = decodeH.pointer
+        let cPtr = decodeC.pointer
+        let gPtr = decodeG.pointer
+        let zPtr = decodeZ.pointer
+        let logitsPtr = decodeLogits.pointer
+        let hBytes = h * MemoryLayout<Float>.size
+        let twoHBytes = 2 * hBytes
+
+        return try w.withPointers { p in
+            try w.bias0.withUnsafeBufferPointer { b0 in
+                try w.bias1.withUnsafeBufferPointer { b1 in
+                    try gates.withUnsafeMutableBufferPointer { gp in
+                        guard let gatesPtr = gp.baseAddress, let bias0Ptr = b0.baseAddress,
+                              let bias1Ptr = b1.baseAddress else { return [] }
+
+                        try check()
+                        pool?.wake()
+                        defer {
+                            pool?.park()
+                            // Wipe content-dependent recurrent state, gates, logits, and token-projection cache
+                            // before returning or throwing so no spoken token information ever persists between calls.
+                            memset(hPtr, 0, twoHBytes)
+                            memset(cPtr, 0, twoHBytes)
+                            memset(gPtr, 0, hBytes)
+                            memset(zPtr, 0, hBytes)
+                            memset(logitsPtr, 0, NativeWeights.outputs * MemoryLayout<Float>.size)
+                            memset(gatesPtr, 0, 4 * h * MemoryLayout<Float>.size)
+                            tokenCache.clear()
+                        }
+
+                        var awaitingInitialBlank = true
+                        let predictStep: (Int) -> Void = { [self] token in
+                            if awaitingInitialBlank {
+                                awaitingInitialBlank = false
+                                if token == SpeechCore.blank {
+                                    if let cached = initialBlankState {
+                                        memcpy(hPtr, cached.pointer, twoHBytes)
+                                        memcpy(cPtr, cached.pointer + 2 * h, twoHBytes)
+                                        memcpy(gPtr, cached.pointer + 4 * h, hBytes)
+                                    } else {
+                                        memset(hPtr, 0, twoHBytes)
+                                        memset(cPtr, 0, twoHBytes)
+                                        predictCore(SpeechCore.blank, h: hPtr, c: cPtr, g: gPtr, gates: gatesPtr,
+                                                    pointers: p, bias0: bias0Ptr, bias1: bias1Ptr, pool: pool)
+                                        let saved = FloatBuffer(count: 5 * h)
+                                        memcpy(saved.pointer, hPtr, twoHBytes)
+                                        memcpy(saved.pointer + 2 * h, cPtr, twoHBytes)
+                                        memcpy(saved.pointer + 4 * h, gPtr, hBytes)
+                                        initialBlankState = saved
+                                    }
+                                    return
+                                }
+                                memset(hPtr, 0, twoHBytes)
+                                memset(cPtr, 0, twoHBytes)
+                            }
+                            predictCore(token, h: hPtr, c: cPtr, g: gPtr, gates: gatesPtr,
+                                        pointers: p, bias0: bias0Ptr, bias1: bias1Ptr, pool: pool)
+                        }
+
+                        if let bias {
+                            return try SpeechCore.decode(length: frames, bias: bias, predict: predictStep, joint: { frame in
+                                let decision = jointCore(f: projection + frame * h, g: gPtr, z: zPtr, logits: logitsPtr,
+                                                         outW: p.outW, outB: p.outB, pool: pool)
+                                guard decision.allFinite else { throw TranscriptionError.invalidModelOutput }
+                                return (UnsafePointer(logitsPtr), decision.token, decision.duration)
+                            }, check: check)
+                        } else {
+                            return try SpeechCore.decode(length: frames, predict: predictStep, joint: { frame in
+                                let decision = jointCore(f: projection + frame * h, g: gPtr, z: zPtr, logits: logitsPtr,
+                                                         outW: p.outW, outB: p.outB, pool: pool)
+                                guard decision.allFinite else { throw TranscriptionError.invalidModelOutput }
+                                return (decision.token, decision.duration)
+                            }, check: check)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
