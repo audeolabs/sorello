@@ -49,6 +49,11 @@ struct GraphTests {
                 try BiasGraph(phrases: invalid.map { (tokens: $0.0, strength: $0.1) }, tokens: 1024)
             }
         }
+        // Token-count Int32 bounds and out-of-range step lookups.
+        #expect(throws: BiasGraphError.self) { try BiasGraph(phrases: [], tokens: -1) }
+        #expect(throws: BiasGraphError.self) { try BiasGraph(phrases: [], tokens: Int(Int32.max) + 1) }
+        #expect(g4.step(afterOne, -1).state == BiasGraph.root)
+        #expect(g4.step(afterOne, Int.max).state == BiasGraph.root)
         #expect(try BiasGraph(phrases: [], tokens: 1024).isEmpty, "No phrases is empty")
     }
 
