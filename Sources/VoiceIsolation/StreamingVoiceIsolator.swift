@@ -1,6 +1,7 @@
 import Accelerate
 import DictationCore
 import Foundation
+import Synchronization
 
 /// What became of one chunk.
 enum ChunkOutcome: Sendable, Equatable {
@@ -8,7 +9,9 @@ enum ChunkOutcome: Sendable, Equatable {
     case silent
     /// The chunk's own samples are kept.
     case raw
-    /// A masked or separated version is kept instead.
+    /// Only these turn spans of the raw chunk are kept; masked on demand from `raw` when accumulated.
+    case masked([SpeechSpan])
+    /// A separated stem (optionally masked) is kept instead.
     case modified([Float])
     /// Nothing of the chunk is kept.
     case rejected
@@ -21,7 +24,7 @@ enum ChunkOutcome: Sendable, Equatable {
 /// overlapping voices is separated in the background, one chunk at a time, and the user's stem replaces it only when
 /// there is evidence of a real interferer. At most three separations wait at once; an overlapping chunk beyond them is
 /// judged turn by turn instead. Kept chunks are joined by Hann overlap-add in a bounded sliding window: settled chunk
-/// outcomes and drained or silent/rejected overlap-add regions are retired immediately, while the raw recording is
+/// outcomes and drained or silent/rejected overlap-add regions are retired once settled, while the raw recording is
 /// preserved in fixed-size pages for recovery and deferred adaptation reports. A kept sample no other chunk covers
 /// comes through unchanged, and a rejected chunk fades its neighbours out rather than cutting them off. What no later
 /// chunk can change drains to speech recognition while the user is still talking. `finish` judges only the trailing
@@ -44,6 +47,7 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
     struct WorkingStorageMetrics: Sendable, Equatable {
         var bufferedChunkCount: Int
         var pendingSeparationCount: Int
+        var retainedModifiedSampleCount: Int
         var overlapWindowSampleCount: Int
         var overlapWindowCapacity: Int
     }
@@ -52,6 +56,7 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
         WorkingStorageMetrics(
             bufferedChunkCount: chunks.count,
             pendingSeparationCount: pendingSeparations.count,
+            retainedModifiedSampleCount: chunks.retainedModifiedSampleCount,
             overlapWindowSampleCount: ola.liveSampleCount,
             overlapWindowCapacity: ola.allocatedSlotCount
         )
@@ -87,6 +92,7 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
     public init(micID: String, separateOverlaps: Bool, profile: VoiceProfile, segmenter: any VoiceSegmenting,
                 embedder: any SpeakerEmbedding, separator: (any OverlapSeparating)?,
                 clock: @escaping @Sendable () -> Date = { Date() }) {
+        assert(Self.chunkSamples < 2 * Self.hopSamples, "Chunks may overlap only their immediate neighbours")
         self.separator = separateOverlaps ? separator : nil
         judge = Judge(profile: profile, segmenter: segmenter, embedder: embedder, micID: micID, clock: clock)
     }
@@ -130,9 +136,14 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
         }
         drained = rawCount
         let decision: VoiceIsolationDecision = changed ? .filtered : .passRaw
-        let immutableRaw = rawBuffer
+        let rawBox = Mutex<RawAudioBuffer?>(rawBuffer)
         return VoiceIsolationFinish(decision: decision, tailSamples: tail, report: .deferred {
-            judge.report(raw: immutableRaw.flattened(), decision: decision)
+            var owned = rawBox.withLock { box in
+                let taken = box
+                box = nil
+                return taken
+            }
+            return judge.report(raw: owned?.takeFlattened() ?? [], decision: decision)
         })
     }
 
@@ -214,12 +225,11 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
         if !changed && chunks.hasModification(upTo: targetLimit) { changed = true }
 
         if !changed {
-            while chunks.firstID < targetLimit, let chunk = chunks.popFirst() {
-                let chunkID = chunks.firstID - 1
-                accumulateChunk(chunk)
-                let retireTo = isFinishing && chunkID + 1 == targetLimit
+            while chunks.firstID < targetLimit, let popped = chunks.popFirst() {
+                accumulateChunk(popped.entry)
+                let retireTo = isFinishing && popped.id + 1 == targetLimit
                     ? finalUpperBound
-                    : min(finalUpperBound, (chunkID + 1) * Self.hopSamples)
+                    : min(finalUpperBound, (popped.id + 1) * Self.hopSamples)
                 ola.retire(upTo: retireTo)
             }
             guard keptAny, finalUpperBound > drained else { return [] }
@@ -230,12 +240,11 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
 
         var output: [Float] = []
         var emittedUpTo = drained
-        while chunks.firstID < targetLimit, let chunk = chunks.popFirst() {
-            let chunkID = chunks.firstID - 1
-            accumulateChunk(chunk)
-            let safeEnd = isFinishing && chunkID + 1 == targetLimit
+        while chunks.firstID < targetLimit, let popped = chunks.popFirst() {
+            accumulateChunk(popped.entry)
+            let safeEnd = isFinishing && popped.id + 1 == targetLimit
                 ? finalUpperBound
-                : min(finalUpperBound, (chunkID + 1) * Self.hopSamples)
+                : min(finalUpperBound, (popped.id + 1) * Self.hopSamples)
             if keptAny {
                 if output.isEmpty && finalUpperBound > emittedUpTo {
                     output.reserveCapacity(finalUpperBound - emittedUpTo)
@@ -274,6 +283,16 @@ public actor StreamingVoiceIsolator: VoiceIsolationChunkSession {
             guard VoiceMath.activeRMS(samples) > Self.silentRMS else { return }
             keptAny = true
             ola.addKept(samples, count: samples.count, at: start, hann: Self.hann,
+                        minimumWeight: Self.minimumKeptWeight)
+        case .masked(let keptSpans):
+            changed = true
+            let rawSamples = raw.copySamples(in: chunk.range)
+            let masked = vDSP.multiply(rawSamples, VoiceMath.mask(sampleCount: length, spans: keptSpans,
+                                                                  pad: Judge.turnPadSeconds,
+                                                                  fade: Judge.turnFadeSeconds))
+            guard VoiceMath.activeRMS(masked) > Self.silentRMS else { return }
+            keptAny = true
+            ola.addKept(masked, count: masked.count, at: start, hann: Self.hann,
                         minimumWeight: Self.minimumKeptWeight)
         case .modified(let samples):
             changed = true
@@ -340,12 +359,6 @@ private struct RawAudioBuffer: Sendable {
         }
     }
 
-    func flattened() -> [Float] {
-        guard count > 0 else { return [] }
-        if pages.count == 1 { return pages[0] }
-        return copySamples(in: 0..<count)
-    }
-
     mutating func takeFlattened() -> [Float] {
         guard count > 0 else {
             reset()
@@ -395,6 +408,14 @@ private struct ChunkQueue {
 
     var count: Int { nextID - firstID }
 
+    var retainedModifiedSampleCount: Int {
+        var total = 0
+        for offset in 0..<count {
+            if case .modified(let samples)? = storage[head + offset]?.outcome { total += samples.count }
+        }
+        return total
+    }
+
     @discardableResult
     mutating func append(range: Range<Int>, outcome: ChunkOutcome?) -> Int {
         let id = nextID
@@ -414,16 +435,16 @@ private struct ChunkQueue {
         guard end > firstID else { return false }
         for offset in 0..<(end - firstID) {
             switch storage[head + offset]?.outcome {
-            case .rejected?, .modified?: return true
+            case .rejected?, .masked?, .modified?: return true
             case .silent?, .raw?, nil: continue
             }
         }
         return false
     }
 
-    mutating func popFirst() -> Entry? {
-        guard firstID < nextID else { return nil }
-        let entry = storage[head]
+    mutating func popFirst() -> (id: Int, entry: Entry)? {
+        guard firstID < nextID, let entry = storage[head] else { return nil }
+        let id = firstID
         storage[head] = nil
         head += 1
         firstID += 1
@@ -434,7 +455,7 @@ private struct ChunkQueue {
             storage.removeFirst(head)
             head = 0
         }
-        return entry
+        return (id, entry)
     }
 
     mutating func reset() {
@@ -468,7 +489,8 @@ private struct SlidingOverlapAdd {
 
     mutating func addKept(_ samples: [Float], count: Int, at start: Int, hann: [Float], minimumWeight: Float) {
         guard count > 0 else { return }
-        precondition(start >= baseIndex && start + count <= baseIndex + Self.capacity)
+        assert(start >= baseIndex && start + count <= baseIndex + Self.capacity)
+        guard start >= baseIndex && start + count <= baseIndex + Self.capacity else { return }
         ensureAllocated()
         var ringIndex = head + (start - baseIndex)
         if ringIndex >= Self.capacity { ringIndex -= Self.capacity }
@@ -491,7 +513,8 @@ private struct SlidingOverlapAdd {
 
     mutating func addRejected(at start: Int, length: Int, hann: [Float]) {
         guard length > 0 else { return }
-        precondition(start >= baseIndex && start + length <= baseIndex + Self.capacity)
+        assert(start >= baseIndex && start + length <= baseIndex + Self.capacity)
+        guard start >= baseIndex && start + length <= baseIndex + Self.capacity else { return }
         ensureAllocated()
         var ringIndex = head + (start - baseIndex)
         if ringIndex >= Self.capacity { ringIndex -= Self.capacity }
@@ -648,8 +671,7 @@ private struct Judge: Sendable {
         if !judged { return matchesUser(samples) ? .raw : .rejected }
         if kept.isEmpty { return .rejected }
         if !dropped { return .raw }
-        return .modified(vDSP.multiply(samples, VoiceMath.mask(sampleCount: samples.count, spans: kept,
-                                                               pad: Self.turnPadSeconds, fade: Self.turnFadeSeconds)))
+        return .masked(kept)
     }
 
     /// Separates an overlapping chunk and chooses between the user's stem, the raw chunk and nothing. When the

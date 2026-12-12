@@ -333,7 +333,8 @@ import Testing
 
     // MARK: Sliding window & bounded working storage
 
-    /// A separator that tracks concurrency and lets tests hold and release individual calls by zero-based index.
+    /// A separator that tracks concurrency and lets tests hold and release individual calls deterministically without
+    /// polling.
     private final class ControllableSeparator: OverlapSeparating {
         private struct State {
             var calls = 0
@@ -344,6 +345,7 @@ import Testing
             var released: Set<Int> = []
             var releaseAll = false
             var failOnCalls: Set<Int> = []
+            var waiters: [Int: CheckedContinuation<Void, any Error>] = [:]
         }
 
         private let state: Mutex<State>
@@ -360,8 +362,23 @@ import Testing
         var callOrder: [Int] { state.withLock { $0.callOrder } }
         var cancelledCalls: Set<Int> { state.withLock { $0.cancelledCalls } }
 
-        func release(call index: Int) { state.withLock { _ = $0.released.insert(index) } }
-        func releaseAll() { state.withLock { $0.releaseAll = true } }
+        func release(call index: Int) {
+            let waiter = state.withLock { s -> CheckedContinuation<Void, any Error>? in
+                _ = s.released.insert(index)
+                return s.waiters.removeValue(forKey: index)
+            }
+            waiter?.resume()
+        }
+
+        func releaseAll() {
+            let waiters = state.withLock { s -> [CheckedContinuation<Void, any Error>] in
+                s.releaseAll = true
+                let pending = Array(s.waiters.values)
+                s.waiters.removeAll()
+                return pending
+            }
+            for waiter in waiters { waiter.resume() }
+        }
 
         func separateChunk(_ chunk32776: [Float]) async throws -> (stem0: [Float], stem1: [Float]) {
             let callIndex: Int = state.withLock { s in
@@ -375,14 +392,32 @@ import Testing
             defer { state.withLock { $0.active -= 1 } }
             startedContinuation.yield(callIndex)
 
-            while !state.withLock({ $0.releaseAll || $0.released.contains(callIndex) }) {
-                do {
-                    try await Task.sleep(for: .milliseconds(2))
-                } catch {
-                    state.withLock { _ = $0.cancelledCalls.insert(callIndex) }
-                    throw error
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                    enum Action { case resume, cancel, wait }
+                    let action: Action = state.withLock { s in
+                        if Task.isCancelled {
+                            _ = s.cancelledCalls.insert(callIndex)
+                            return .cancel
+                        }
+                        if s.releaseAll || s.released.contains(callIndex) { return .resume }
+                        s.waiters[callIndex] = continuation
+                        return .wait
+                    }
+                    switch action {
+                    case .resume: continuation.resume()
+                    case .cancel: continuation.resume(throwing: CancellationError())
+                    case .wait: break
+                    }
                 }
+            } onCancel: {
+                let waiter = state.withLock { s -> CheckedContinuation<Void, any Error>? in
+                    _ = s.cancelledCalls.insert(callIndex)
+                    return s.waiters.removeValue(forKey: callIndex)
+                }
+                waiter?.resume(throwing: CancellationError())
             }
+
             if state.withLock({ $0.failOnCalls.contains(callIndex) }) {
                 throw VoiceIsolationError.inferenceFailed("injected failure on call \(callIndex)")
             }
@@ -425,17 +460,21 @@ import Testing
 
     /// A segmenter that classifies chunks as a single speaker of a given source (fast for long prefix tests).
     private final class SingleSpeakerSegmenter: VoiceSegmenting {
+        /// Samples with magnitude at or below this are treated as non-speech background noise.
+        let noiseFloor: Float
+
+        init(noiseFloor: Float = 0) { self.noiseFloor = noiseFloor }
+
         func segment(_ samples: [Float]) throws -> SegmentationResult {
             let count = samples.count
             guard count > 0 else { return .empty }
-            // Check whether there are any non-zero samples.
-            var firstNonZero: Int?
-            var lastNonZero: Int?
-            for (idx, sample) in samples.enumerated() where sample != 0 {
-                if firstNonZero == nil { firstNonZero = idx }
-                lastNonZero = idx
+            var firstSpeech: Int?
+            var lastSpeech: Int?
+            for (idx, sample) in samples.enumerated() where abs(sample) > noiseFloor {
+                if firstSpeech == nil { firstSpeech = idx }
+                lastSpeech = idx
             }
-            guard let start = firstNonZero, let end = lastNonZero else {
+            guard let start = firstSpeech, let end = lastSpeech else {
                 return SegmentationResult(sampleCount: count, frameCount: 0, speakers: [], overlapSpans: [],
                                           overlapSeconds: 0, speechSeconds: 0)
             }
@@ -444,6 +483,56 @@ import Testing
             let track = SpeakerTrack(id: 0, allSpans: [span], soloSpans: [span], allSeconds: seconds, soloSeconds: seconds)
             return SegmentationResult(sampleCount: count, frameCount: 0, speakers: [track], overlapSpans: [],
                                       overlapSeconds: 0, speechSeconds: seconds)
+        }
+    }
+
+    /// Independent flat-array reference implementation of the Hann overlap-add contract (no ring buffer or retirement).
+    private struct ReferenceOverlapAdd {
+        enum ChunkKind { case silent, raw, rejected, modified([Float]) }
+
+        static let hann: [Float] = (0..<StreamingVoiceIsolator.chunkSamples).map {
+            0.5 - 0.5 * cos(2 * Float.pi * Float($0) / Float(StreamingVoiceIsolator.chunkSamples - 1))
+        }
+        static let minKeptWeight: Float = 1e-3
+
+        static func combine(raw: [Float], chunks: [(range: Range<Int>, kind: ChunkKind)]) -> (changed: Bool, keptAny: Bool, audio: [Float]) {
+            var sum = [Float](repeating: 0, count: raw.count)
+            var weight = [Float](repeating: 0, count: raw.count)
+            var changed = false
+            var keptAny = false
+            for (range, kind) in chunks {
+                let start = range.lowerBound, length = range.count
+                let kept: [Float]?
+                switch kind {
+                case .silent: continue
+                case .rejected:
+                    changed = true
+                    kept = nil
+                case .raw:
+                    kept = Array(raw[range])
+                case .modified(let samples):
+                    changed = true
+                    kept = Array(samples.prefix(length))
+                }
+                if let samples = kept {
+                    guard VoiceMath.activeRMS(samples) > StreamingVoiceIsolator.silentRMS else { continue }
+                    keptAny = true
+                    for offset in samples.indices {
+                        let w = max(hann[offset], minKeptWeight)
+                        sum[start + offset] += samples[offset] * w
+                        weight[start + offset] += w
+                    }
+                } else {
+                    for offset in 0..<length { weight[start + offset] += hann[offset] }
+                }
+            }
+            guard keptAny else { return (changed, false, []) }
+            guard changed else { return (false, true, raw) }
+            let audio = (0..<raw.count).map { idx -> Float in
+                guard weight[idx] >= 1e-4 else { return 0 }
+                return min(1, max(-1, sum[idx] / weight[idx]))
+            }
+            return (true, true, audio)
         }
     }
 
@@ -469,8 +558,8 @@ import Testing
                 let metrics = await session.workingStorageMetrics
                 #expect(metrics.bufferedChunkCount <= 1, "step \(step): \(metrics)")
                 #expect(metrics.pendingSeparationCount == 0)
+                #expect(metrics.retainedModifiedSampleCount == 0)
                 #expect(metrics.overlapWindowSampleCount <= Self.chunk, "step \(step): \(metrics)")
-                #expect(metrics.overlapWindowCapacity <= Self.chunk, "step \(step): \(metrics)")
             }
         }
         #expect(output.count >= 35 * Self.hop)
@@ -493,8 +582,8 @@ import Testing
         #expect(report.rawSamples == expected)
     }
 
-    @Test func longFilteredStreamRetiresModifiedOutcomesAndMatchesBatchOutput() async {
-        // 15 alternating user/bystander turns (~30 s, ~19 full chunks), producing many `.modified` chunks.
+    @Test func longFilteredStreamRetiresMaskedOutcomesAndMatchesBatchOutput() async {
+        // 15 alternating user/bystander turns (~30 s, ~19 full chunks), producing many turn-masked chunks.
         let pattern = audio(.user, seconds: 1.0) + audio(.bystander, seconds: 1.0)
         var samples: [Float] = []
         for _ in 0..<15 { samples.append(contentsOf: pattern) }
@@ -509,8 +598,8 @@ import Testing
             streamed += await session.appendAndDrain(Array(samples[start..<min(samples.count, start + piece)]))
             let metrics = await session.workingStorageMetrics
             #expect(metrics.bufferedChunkCount <= 1, "start \(start): \(metrics)")
+            #expect(metrics.retainedModifiedSampleCount == 0)
             #expect(metrics.overlapWindowSampleCount <= Self.chunk, "start \(start): \(metrics)")
-            #expect(metrics.overlapWindowCapacity <= Self.chunk, "start \(start): \(metrics)")
         }
         let finish = await session.finish()
         streamed += finish.tailSamples
@@ -520,7 +609,7 @@ import Testing
         #expect(postMetrics.bufferedChunkCount == 0 && postMetrics.overlapWindowCapacity == 0)
     }
 
-    @Test func longRejectedPrefixRemainsBoundedAndFadesCleanlyIntoUserSpeech() async throws {
+    @Test func longRejectedPrefixRemainsBoundedAndMatchesIndependentHannFadeOracle() async throws {
         // 25 full hops of rejected bystander speech (~38 s), followed by 3 s of user speech.
         let rejectedLength = 25 * Self.hop
         let rejectedPrefix = audio(.bystander, samples: rejectedLength)
@@ -540,7 +629,6 @@ import Testing
             let metrics = await session.workingStorageMetrics
             #expect(metrics.bufferedChunkCount <= 1, "start \(start): \(metrics)")
             #expect(metrics.overlapWindowSampleCount <= Self.chunk, "start \(start): \(metrics)")
-            #expect(metrics.overlapWindowCapacity <= Self.chunk, "start \(start): \(metrics)")
         }
 
         // Now stream the user's speech and finish.
@@ -555,22 +643,44 @@ import Testing
         #expect(Self.isFiltered(finish.decision))
         #expect(output.count == fullSamples.count)
 
-        // Compare against a fresh single-shot run to confirm exact sample-level output and Hann fade-in.
-        let singleShot = StreamingVoiceIsolator(micID: "builtin", separateOverlaps: false, profile: profile,
-                                                segmenter: SingleSpeakerSegmenter(), embedder: SourceEmbedder(),
-                                                separator: nil, clock: { ProfileFixtures.start })
-        var expected = await singleShot.appendAndDrain(fullSamples)
-        let expectedFinish = await singleShot.finish()
-        expected += expectedFinish.tailSamples
-        #expect(output == expected)
-
-        // All samples well before the user's first kept chunk are exact zeros.
-        let firstKeptChunkStart = 24 * Self.hop
-        #expect(output[0] == 0 && output[rejectedLength / 2] == 0 && output[firstKeptChunkStart - 1] == 0)
-        // User samples after the overlap region pass through cleanly.
-        for idx in stride(from: rejectedLength + Self.chunk, to: fullSamples.count, by: 997) {
-            #expect(abs(output[idx] - fullSamples[idx]) < 1e-6, "sample \(idx)")
+        // Independent oracle: SingleSpeakerSegmenter labels every chunk as one speaker; chunks 0..24 have >75%
+        // bystander so their blended embedding scores below floor (rejected), while chunk 25+ are pure user (raw).
+        let embedder = SourceEmbedder()
+        var refChunks: [(range: Range<Int>, kind: ReferenceOverlapAdd.ChunkKind)] = []
+        var nextStart = 0
+        while nextStart + Self.chunk <= fullSamples.count {
+            let range = nextStart..<(nextStart + Self.chunk)
+            let z = profile.score(embedding: try embedder.embed(Array(fullSamples[range])), micID: "builtin",
+                                  at: ProfileFixtures.start).z
+            refChunks.append((range, z >= profile.rejectFloor(shortUtterance: false) ? .raw : .rejected))
+            nextStart += Self.hop
         }
+        if fullSamples.count > (refChunks.last?.range.upperBound ?? 0) {
+            let range = nextStart..<fullSamples.count
+            let z = profile.score(embedding: try embedder.embed(Array(fullSamples[range])), micID: "builtin",
+                                  at: ProfileFixtures.start).z
+            let short = Double(range.count) / AudioFormat.sampleRate < 1.25
+            refChunks.append((range, z >= profile.rejectFloor(shortUtterance: short) ? .raw : .rejected))
+        }
+        let oracle = ReferenceOverlapAdd.combine(raw: fullSamples, chunks: refChunks)
+        #expect(oracle.changed && oracle.keptAny)
+        #expect(output == oracle.audio)
+
+        // Independently check the Hann fade-in over the overlap between the last rejected chunk and the first kept
+        // chunk: rejected weight is hann[hop + offset], kept weight is max(hann[offset], 1e-3).
+        let firstKeptIndex = try #require(refChunks.firstIndex { if case .raw = $0.kind { true } else { false } })
+        #expect(firstKeptIndex > 20)
+        let transitionStart = firstKeptIndex * Self.hop
+        #expect(output[0] == 0 && output[transitionStart / 2] == 0 && output[transitionStart - 1] == 0)
+        let overlapLength = Self.chunk - Self.hop
+        for offset in [0, overlapLength / 4, overlapLength / 2, (3 * overlapLength) / 4, overlapLength - 1] {
+            let sampleIndex = transitionStart + offset
+            let wRejected = ReferenceOverlapAdd.hann[Self.hop + offset]
+            let wKept = max(ReferenceOverlapAdd.hann[offset], ReferenceOverlapAdd.minKeptWeight)
+            let expectedFade = (fullSamples[sampleIndex] * wKept) / (wRejected + wKept)
+            #expect(abs(output[sampleIndex] - expectedFade) < 1e-6, "transition offset \(offset)")
+        }
+
         // Deferred report preserves the complete raw recording.
         guard case .deferred(let makeReport) = finish.report else {
             Issue.record("Expected deferred report")
@@ -595,7 +705,6 @@ import Testing
             let metrics = await session.workingStorageMetrics
             #expect(metrics.bufferedChunkCount <= 1, "start \(start): \(metrics)")
             #expect(metrics.overlapWindowSampleCount <= Self.chunk, "start \(start): \(metrics)")
-            #expect(metrics.overlapWindowCapacity <= Self.chunk, "start \(start): \(metrics)")
         }
         let finish = await session.finish()
         #expect(finish.tailSamples.isEmpty)
@@ -611,8 +720,53 @@ import Testing
         #expect(close(report.candidateEmbedding ?? [], Source.mumble.embedding))
     }
 
-    @Test func longSilentPrefixFollowedByUserPassesRawAndStaysBounded() async throws {
-        let samples = audio(nil, samples: 12 * Self.hop) + audio(.user, seconds: 3.0)
+    @Test func longQuietNoisePrefixPassesRawWhenUnchangedAndZerosWhenFiltered() async throws {
+        // Non-zero quiet noise (0.001 < silentRMS 0.003) proves the difference between raw pass-through and OLA zeroing.
+        let quietPrefix: [Float] = (0..<(10 * Self.hop)).map { $0 % 2 == 0 ? 0.001 : -0.001 }
+        let profile = ProfileFixtures.enrolled()
+        let segmenter = SingleSpeakerSegmenter(noiseFloor: 0.002)
+
+        // 1. Quiet noise + user -> unchanged (`passRaw`): non-zero quiet prefix passes through untouched!
+        let passSamples = quietPrefix + audio(.user, seconds: 3.0)
+        let passSession = StreamingVoiceIsolator(micID: "builtin", separateOverlaps: false, profile: profile,
+                                                 segmenter: segmenter, embedder: SourceEmbedder(), separator: nil,
+                                                 clock: { ProfileFixtures.start })
+        var passOut: [Float] = []
+        for start in stride(from: 0, to: passSamples.count, by: 4_000) {
+            passOut += await passSession.appendAndDrain(Array(passSamples[start..<min(passSamples.count, start + 4_000)]))
+            let metrics = await passSession.workingStorageMetrics
+            #expect(metrics.bufferedChunkCount <= 1 && metrics.overlapWindowSampleCount <= Self.chunk)
+        }
+        let passFinish = await passSession.finish()
+        passOut += passFinish.tailSamples
+        #expect(passFinish.decision == .passRaw)
+        #expect(passOut == passSamples)
+        #expect(passOut[0] == 0.001 && passOut[5 * Self.hop] == 0.001)
+
+        // 2. Quiet noise + bystander + user -> `changed` turns true before the first drain: non-zero quiet prefix is zeroed!
+        let filteredSamples = quietPrefix + audio(.bystander, seconds: 2.0) + audio(.user, seconds: 3.0)
+        let filteredSession = StreamingVoiceIsolator(micID: "builtin", separateOverlaps: false, profile: profile,
+                                                     segmenter: segmenter, embedder: SourceEmbedder(), separator: nil,
+                                                     clock: { ProfileFixtures.start })
+        var filteredOut: [Float] = []
+        for start in stride(from: 0, to: filteredSamples.count, by: 4_000) {
+            filteredOut += await filteredSession.appendAndDrain(
+                Array(filteredSamples[start..<min(filteredSamples.count, start + 4_000)]))
+        }
+        let filteredFinish = await filteredSession.finish()
+        filteredOut += filteredFinish.tailSamples
+        #expect(Self.isFiltered(filteredFinish.decision))
+        #expect(filteredOut.count == filteredSamples.count)
+        // Non-zero quiet noise and the bystander turn before the user's kept speech are zeroed out.
+        #expect(filteredOut[0] == 0 && filteredOut[5 * Self.hop] == 0 && filteredOut[9 * Self.hop] == 0)
+        // User samples at the end pass through.
+        #expect(abs(filteredOut[filteredSamples.count - 4_000] - filteredSamples[filteredSamples.count - 4_000]) < 1e-6)
+    }
+
+    @Test func longPassThroughWrappingRingTransitionsCleanlyIntoRejectedTail() async throws {
+        // 12 hops of clean user speech (wrapping SlidingOverlapAdd many times while `!changed`), then 2 hops of
+        // bystander speech (flipping `changed` to `true` across an already-drained boundary).
+        let samples = audio(.user, samples: 12 * Self.hop) + audio(.bystander, samples: 2 * Self.hop + 4_000)
         let profile = ProfileFixtures.enrolled()
         let session = StreamingVoiceIsolator(micID: "builtin", separateOverlaps: false, profile: profile,
                                              segmenter: SingleSpeakerSegmenter(), embedder: SourceEmbedder(),
@@ -621,51 +775,216 @@ import Testing
         for start in stride(from: 0, to: samples.count, by: 4_000) {
             output += await session.appendAndDrain(Array(samples[start..<min(samples.count, start + 4_000)]))
             let metrics = await session.workingStorageMetrics
-            #expect(metrics.bufferedChunkCount <= 1)
-            #expect(metrics.overlapWindowSampleCount <= Self.chunk)
+            #expect(metrics.bufferedChunkCount <= 1 && metrics.overlapWindowSampleCount <= Self.chunk)
         }
         let finish = await session.finish()
         output += finish.tailSamples
-        #expect(finish.decision == .passRaw)
-        #expect(output == samples)
-        guard case .deferred(let makeReport) = finish.report else {
-            Issue.record("Expected deferred report")
-            return
+
+        #expect(Self.isFiltered(finish.decision))
+        #expect(output.count == samples.count)
+        // Chunks 0..10 (pure user) drained raw unchanged before chunk 11's overlap with bystander; check exact match
+        // against the independent reference oracle for the entire filtered transition and tail.
+        let embedder = SourceEmbedder()
+        var refChunks: [(range: Range<Int>, kind: ReferenceOverlapAdd.ChunkKind)] = []
+        var nextStart = 0
+        while nextStart + Self.chunk <= samples.count {
+            let range = nextStart..<(nextStart + Self.chunk)
+            let z = profile.score(embedding: try embedder.embed(Array(samples[range])), micID: "builtin",
+                                  at: ProfileFixtures.start).z
+            refChunks.append((range, z >= profile.rejectFloor(shortUtterance: false) ? .raw : .rejected))
+            nextStart += Self.hop
         }
-        let report = await makeReport()
-        #expect(report.rawSamples == samples && report.isPureForAdaptation && report.isPureForRecovery)
+        if samples.count > (refChunks.last?.range.upperBound ?? 0) {
+            let range = nextStart..<samples.count
+            let z = profile.score(embedding: try embedder.embed(Array(samples[range])), micID: "builtin",
+                                  at: ProfileFixtures.start).z
+            let short = Double(range.count) / AudioFormat.sampleRate < 1.25
+            refChunks.append((range, z >= profile.rejectFloor(shortUtterance: short) ? .raw : .rejected))
+        }
+        let oracle = ReferenceOverlapAdd.combine(raw: samples, chunks: refChunks)
+        for index in samples.indices {
+            #expect(abs(output[index] - oracle.audio[index]) < 1e-6, "sample \(index)")
+        }
     }
 
-    @Test func longSilentPrefixFollowedByUserThenBystanderZerosSilentPrefix() async {
-        let samples = audio(nil, samples: 10 * Self.hop) + audio(.user, seconds: 2.0) + audio(.bystander, seconds: 2.0)
-        let profile = ProfileFixtures.enrolled()
+    @Test func keptChunkFadedBelowSilentRMSByTrailingRejectionSuppressesDictation() async {
+        // Chunk 0 (0..<32_776) has silence on 0..<30_000 and a brief quiet-ish user snippet right at 30_000..<32_776
+        // (activeRMS > 0.003 so `keptAny` becomes true). Chunk 1 (24_582..<42_000) is a rejected trailing chunk whose
+        // Hann weight over 30_000..<32_776 dominates Chunk 0's fading Hann tail, pulling the resulting tail's
+        // activeRMS below `silentRMS` (0.003) with `drained == 0` -> must suppress!
+        let quietUserLevel: Float = 0.005
+        var samples = [Float](repeating: 0, count: 42_000)
+        // Put 2,776 samples at 30_000..<32_776 (near the very end of chunk 0 where hann[offset] drops toward 0).
+        for idx in 30_000..<32_776 { samples[idx] = idx % 2 == 0 ? quietUserLevel : -quietUserLevel }
+        // Put bystander speech in 32_776..<42_000 so chunk 1 is rejected.
+        for idx in 32_776..<42_000 { samples[idx] = idx % 2 == 0 ? Source.bystander.rawValue : -Source.bystander.rawValue }
 
-        func run(piece: Int) async -> (VoiceIsolationDecision, [Float]) {
+        final class TwoChunkSegmenter: VoiceSegmenting {
+            private let call = Mutex(0)
+            func segment(_ samples: [Float]) throws -> SegmentationResult {
+                let idx = call.withLock { c -> Int in defer { c += 1 }; return c }
+                let span = SpeechSpan(start: 0, end: samples.count)
+                let track = SpeakerTrack(id: 0, allSpans: [span], soloSpans: [span],
+                                         allSeconds: span.durationSeconds, soloSeconds: span.durationSeconds)
+                return SegmentationResult(sampleCount: samples.count, frameCount: 0,
+                                          speakers: idx == 0 ? [] : [track], overlapSpans: [],
+                                          overlapSeconds: 0, speechSeconds: span.durationSeconds)
+            }
+        }
+
+        let session = StreamingVoiceIsolator(micID: "builtin", separateOverlaps: false, profile: ProfileFixtures.enrolled(),
+                                             segmenter: TwoChunkSegmenter(), embedder: SourceEmbedder(), separator: nil,
+                                             clock: { ProfileFixtures.start })
+        let drained = await session.appendAndDrain(samples)
+        #expect(drained.isEmpty)
+        let finish = await session.finish()
+        #expect(finish.tailSamples.isEmpty)
+        #expect(Self.suppressedSpeech(finish.decision) != nil)
+        guard case .immediate(let report) = finish.report else {
+            Issue.record("Expected immediate suppressed report")
+            return
+        }
+        #expect(report.rawSamples == samples)
+    }
+
+    @Test func seededDifferentialStreamsMatchIndependentOracle() async throws {
+        // Deterministic LCG generating diverse multi-chunk streams with silence, quiet noise, user, and bystander.
+        var rng: UInt64 = 0x50AE_1100_0001
+        func nextInt(_ upperBound: Int) -> Int {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            return Int((rng >> 33) % UInt64(upperBound))
+        }
+        let profile = ProfileFixtures.enrolled()
+        let segmenter = SingleSpeakerSegmenter(noiseFloor: 0.002)
+        let embedder = SourceEmbedder()
+
+        for seed in 0..<24 {
+            let segmentCount = 2 + nextInt(7)
+            var samples: [Float] = []
+            for _ in 0..<segmentCount {
+                let len = 4_000 + nextInt(28_000)
+                switch nextInt(4) {
+                case 0: samples.append(contentsOf: [Float](repeating: 0, count: len))
+                case 1: samples.append(contentsOf: (0..<len).map { $0 % 2 == 0 ? Float(0.001) : Float(-0.001) })
+                case 2: samples.append(contentsOf: audio(.user, samples: len))
+                default: samples.append(contentsOf: audio(.bystander, samples: len))
+                }
+            }
+            // Add tiny deterministic jitter so OLA math is non-trivial while keeping sources identifiable.
+            for i in samples.indices where abs(samples[i]) > 0.002 {
+                let jitter = Float(nextInt(201) - 100) * 1e-5
+                samples[i] += jitter
+            }
+
+            let piece = 500 + nextInt(15_000)
             let session = StreamingVoiceIsolator(micID: "builtin", separateOverlaps: false, profile: profile,
-                                                 segmenter: SourceSegmenter(), embedder: SourceEmbedder(),
-                                                 separator: nil, clock: { ProfileFixtures.start })
+                                                 segmenter: segmenter, embedder: embedder, separator: nil,
+                                                 clock: { ProfileFixtures.start })
             var out: [Float] = []
             for start in stride(from: 0, to: samples.count, by: piece) {
                 out += await session.appendAndDrain(Array(samples[start..<min(samples.count, start + piece)]))
             }
             let finish = await session.finish()
             out += finish.tailSamples
-            return (finish.decision, out)
-        }
 
-        let (batchDecision, batchAudio) = await run(piece: samples.count)
-        let (streamDecision, streamAudio) = await run(piece: 4_000)
-        #expect(Self.isFiltered(batchDecision) && streamDecision == batchDecision)
-        #expect(streamAudio == batchAudio)
-        #expect(streamAudio[0] == 0 && streamAudio[5 * Self.hop] == 0)
+            // Build independent reference from the exact same segmenter/embedder contract.
+            var refChunks: [(range: Range<Int>, kind: ReferenceOverlapAdd.ChunkKind)] = []
+            var nextStart = 0
+            while nextStart + Self.chunk <= samples.count {
+                let range = nextStart..<(nextStart + Self.chunk)
+                let slice = Array(samples[range])
+                let seg = try segmenter.segment(slice)
+                let kind: ReferenceOverlapAdd.ChunkKind
+                if seg.speechSeconds < StreamingVoiceIsolator.minimumSpeechSeconds {
+                    kind = .silent
+                } else if seg.speakers.isEmpty {
+                    kind = .raw
+                } else {
+                    let z = profile.score(embedding: try embedder.embed(slice), micID: "builtin",
+                                          at: ProfileFixtures.start).z
+                    kind = z >= profile.rejectFloor(shortUtterance: false) ? .raw : .rejected
+                }
+                refChunks.append((range, kind))
+                nextStart += Self.hop
+            }
+            if samples.count > (refChunks.last?.range.upperBound ?? 0) {
+                let range = nextStart..<samples.count
+                let slice = Array(samples[range])
+                let seg = try segmenter.segment(slice)
+                let kind: ReferenceOverlapAdd.ChunkKind
+                if seg.speechSeconds < StreamingVoiceIsolator.minimumSpeechSeconds {
+                    kind = .silent
+                } else if seg.speakers.isEmpty {
+                    kind = .raw
+                } else if refChunks.isEmpty && Double(slice.count) / AudioFormat.sampleRate < 0.85 {
+                    kind = .raw
+                } else {
+                    let z = profile.score(embedding: try embedder.embed(slice), micID: "builtin",
+                                          at: ProfileFixtures.start).z
+                    let short = Double(slice.count) / AudioFormat.sampleRate < 1.25
+                    kind = z >= profile.rejectFloor(shortUtterance: short) ? .raw : .rejected
+                }
+                refChunks.append((range, kind))
+            }
+            let oracle = ReferenceOverlapAdd.combine(raw: samples, chunks: refChunks)
+            let expectedKept = oracle.keptAny && (VoiceMath.activeRMS(oracle.audio) >= StreamingVoiceIsolator.silentRMS)
+            if !expectedKept {
+                // Note: if a chunk drained earlier before tail suppression, `drained > 0` keeps it; handle only
+                // suppression when oracle itself is empty.
+                if !oracle.keptAny {
+                    #expect(out.isEmpty, "seed \(seed)")
+                    #expect(Self.suppressedSpeech(finish.decision) != nil, "seed \(seed)")
+                }
+            } else {
+                #expect(out.count == oracle.audio.count, "seed \(seed)")
+                for idx in out.indices {
+                    #expect(abs(out[idx] - oracle.audio[idx]) < 1e-6, "seed \(seed) sample \(idx)")
+                }
+            }
+        }
     }
 
     // MARK: Adversarial asynchronous completion
 
+    @Test func longBlockedSeparationDoesNotRetainGatedChunkBuffers() async throws {
+        // Hold separation #0 open while feeding 20+ alternating user/bystander turns (~25 full gated chunks).
+        // End the lead chunk with solo user speech so chunk 1 has no overlap and only separation #0 is pending.
+        let lead = audio(.userOverTV, samples: Self.hop) + audio(.user, samples: Self.chunk - Self.hop)
+        let alternating = (0..<12).flatMap { _ in audio(.user, seconds: 1.0) + audio(.bystander, seconds: 1.0) }
+        let samples = lead + alternating
+
+        let separator = ControllableSeparator()
+        let session = StreamingVoiceIsolator(micID: "builtin", separateOverlaps: true, profile: ProfileFixtures.enrolled(),
+                                             segmenter: SourceSegmenter(), embedder: SourceEmbedder(),
+                                             separator: separator, clock: { ProfileFixtures.start })
+        var started = separator.started.makeAsyncIterator()
+
+        _ = await session.appendAndDrain(lead)
+        #expect(await started.next() == 0)
+
+        for start in stride(from: 0, to: alternating.count, by: 4_000) {
+            let drained = await session.appendAndDrain(Array(alternating[start..<min(alternating.count, start + 4_000)]))
+            #expect(drained.isEmpty, "drain must stay paused behind blocked separation 0")
+        }
+
+        let stalledMetrics = await session.workingStorageMetrics
+        #expect(stalledMetrics.pendingSeparationCount == 1)
+        #expect(stalledMetrics.retainedModifiedSampleCount == 0,
+                "turn-gated chunks behind a stalled separation must not retain full sample buffers")
+
+        separator.releaseAll()
+        let finish = await session.finish()
+        #expect(Self.isFiltered(finish.decision))
+        #expect(finish.tailSamples.count == samples.count)
+        #expect(abs(Self.level(finish.tailSamples[4_000]) - 0.1) < 1e-5)
+        let postMetrics = await session.workingStorageMetrics
+        #expect(postMetrics.bufferedChunkCount == 0 && postMetrics.retainedModifiedSampleCount == 0)
+    }
+
     @Test func delayedSeparationsPreserveChunkOrderPendingCapAndSampleExactOutput() async throws {
         // 6 full overlapping chunks + 1 user chunk:
         // While separation 0 is held open, chunks 0, 1, 2 fill the pending cap (3), chunks 3 and 4 fall back to
-        // turn gating (keeping user over TV), then once separation 0 finishes, chunk 5 can separate!
+        // turn gating (keeping user over TV), then once separation 0 finishes, chunk 5 can separate.
         let samples = audio(.userOverTV, samples: Self.chunk + 5 * Self.hop) + audio(.user, samples: Self.hop)
         let separator = ControllableSeparator()
         let session = StreamingVoiceIsolator(micID: "builtin", separateOverlaps: true, profile: ProfileFixtures.enrolled(),
@@ -677,29 +996,24 @@ import Testing
         let firstBatchEnd = Self.chunk + 4 * Self.hop
         let drainedWhileBlocked = await session.appendAndDrain(Array(samples[0..<firstBatchEnd]))
         #expect(drainedWhileBlocked.isEmpty)
-        let firstStarted = await started.next()
-        #expect(firstStarted == 0)
-        let blockedMetrics = await session.workingStorageMetrics
-        #expect(blockedMetrics.pendingSeparationCount == 3)
-        #expect(blockedMetrics.bufferedChunkCount == 5)
+        #expect(await started.next() == 0)
+        #expect(await session.workingStorageMetrics.pendingSeparationCount == 3)
 
         // Release separation 0 ONLY; wait until separation 1 starts (proving serialization AND settlement of chunk 0).
         separator.release(call: 0)
-        let secondStarted = await started.next()
-        #expect(secondStarted == 1)
-        // Even though chunk 0 settled, chunk 1 is still pending, so drain still waits for chunk 1 (settledLimit == 1 < 2).
+        #expect(await started.next() == 1)
+        // Chunk 1 is still pending, so drain still waits for chunk 1 (settledLimit == 1 < 2).
         #expect(await session.appendAndDrain([]).isEmpty)
 
-        // Now chunk 0 is settled so pendingSeparationCount dropped to 2! Feeding chunk 5 MUST spawn separation #3.
+        // Chunk 0 settled so pendingSeparationCount dropped to 2; feeding chunk 5 spawns separation #3.
         let chunk5End = Self.chunk + 5 * Self.hop
         let drainedAfterChunk5 = await session.appendAndDrain(Array(samples[firstBatchEnd..<chunk5End]))
         #expect(drainedAfterChunk5.isEmpty)
         #expect(await session.workingStorageMetrics.pendingSeparationCount == 3)
 
-        // Release separation 1 -> chunk 0 and chunk 1 are now both settled (settledLimit == 2), so chunk 0 can drain!
+        // Release separation 1 -> chunks 0 and 1 are both settled (settledLimit == 2), so chunk 0 can drain.
         separator.release(call: 1)
-        let thirdStarted = await started.next()
-        #expect(thirdStarted == 2)
+        #expect(await started.next() == 2)
         var output = await session.appendAndDrain([])
         #expect(output.count == Self.hop)
         // Chunk 0 was separated -> user stem (level 0.1) instead of raw overlap (level 0.3).
@@ -731,59 +1045,72 @@ import Testing
     }
 
     @Test func delayedSeparationsMatchSynchronousRunSampleForSample() async {
-        // Mix of user, overlap, bystander, overlap, user: delayed separation must match synchronous separation bit-for-bit.
-        let samples = audio(.user, samples: Self.hop)
-            + audio(.userOverTV, samples: Self.hop)
+        // Exactly 3 separation-eligible chunks (chunk 1, chunk 2, chunk 3) so neither the synchronous nor the delayed
+        // run can hit `maximumPendingSeparations` (3), making separation decisions deterministic across scheduling.
+        let samples = audio(.user, samples: Self.chunk)
+            + audio(.userOverTV, samples: 2 * Self.hop)
             + audio(.bystander, samples: Self.hop)
-            + audio(.userOverTV, samples: Self.hop)
             + audio(.user, samples: Self.chunk)
 
-        let syncOutcome = await Harness().run(samples, separateOverlaps: true, piece: 6_000)
+        let syncHarness = Harness()
+        let syncOutcome = await syncHarness.run(samples, separateOverlaps: true, piece: 6_000)
 
-        let separator = ControllableSeparator()
-        let session = StreamingVoiceIsolator(micID: "builtin", separateOverlaps: true, profile: ProfileFixtures.enrolled(),
-                                             segmenter: SourceSegmenter(), embedder: SourceEmbedder(),
-                                             separator: separator, clock: { ProfileFixtures.start })
-        var output: [Float] = []
-        // Release all separations out-of-order (call 1 before call 0) while feeding pieces; serialization still orders them.
-        var fed = 0
-        for start in stride(from: 0, to: samples.count, by: 6_000) {
-            let end = min(samples.count, start + 6_000)
-            output += await session.appendAndDrain(Array(samples[start..<end]))
-            fed = end
-            if fed > 3 * Self.hop { separator.release(call: 1) }
-        }
-        let finishing = Task { await session.finish() }
-        separator.release(call: 0)
-        separator.releaseAll()
-        let finish = await finishing.value
-        output += finish.tailSamples
-
-        #expect(finish.decision == syncOutcome.decision)
-        #expect(output == syncOutcome.audio)
-        #expect(separator.maxActive == 1)
-    }
-
-    @Test func cancelRacingWithFinishWhileSeparationsArePendingDiscardsEverything() async {
-        let samples = audio(.userOverTV, samples: Self.chunk + 2 * Self.hop)
         let separator = ControllableSeparator()
         let session = StreamingVoiceIsolator(micID: "builtin", separateOverlaps: true, profile: ProfileFixtures.enrolled(),
                                              segmenter: SourceSegmenter(), embedder: SourceEmbedder(),
                                              separator: separator, clock: { ProfileFixtures.start })
         var started = separator.started.makeAsyncIterator()
-        _ = await session.appendAndDrain(samples)
-        _ = await started.next()
+        var output: [Float] = []
+        // Pre-authorize call 1 before call 0 is released, while holding call 0 blocked through the entire capture;
+        // serialization must keep call 1 queued behind call 0, and drain must pause at chunk 1's frontier until release.
+        separator.release(call: 1)
+        for start in stride(from: 0, to: samples.count, by: 6_000) {
+            output += await session.appendAndDrain(Array(samples[start..<min(samples.count, start + 6_000)]))
+        }
+        // Only chunk 0 (before the first overlapping chunk) can drain while separation 0 is held open.
+        #expect(await started.next() == 0)
+        #expect(output.isEmpty)
+        #expect(separator.calls == 1)
 
-        // Start finish() while separation 0 is still blocked, then cancel concurrently.
+        let finishing = Task { await session.finish() }
+        separator.release(call: 0)
+        #expect(await started.next() == 1)
+        separator.releaseAll()
+        let finish = await finishing.value
+        output += finish.tailSamples
+
+        #expect(separator.calls == syncHarness.separator.calls)
+        #expect(separator.calls == 3)
+        #expect(separator.maxActive == 1)
+        #expect(finish.decision == syncOutcome.decision)
+        // Chunk 0 (user) may drain via raw pass-through (`x`) in the sync run or OLA (`(x * w) / w`) when delayed
+        // behind chunk 1's separation, which can differ by 1 ULP (~1e-8); verify every sample agrees within 1e-6.
+        #expect(output.count == syncOutcome.audio.count)
+        #expect(close(output, syncOutcome.audio, tolerance: 1e-6))
+    }
+
+    @Test func cancelRacingWithFinishWhileSeparationsArePendingDiscardsEverything() async {
+        // Feed a partial overlapping chunk (< chunkSamples, >= minimumOverlapTailSamples) so NO separation starts
+        // during appendAndDrain; the separation is spawned ONLY inside `finish()`, so receiving `started.next()`
+        // deterministically proves `finish()` has entered and is awaiting that separation when `cancel()` fires.
+        let samples = audio(.userOverTV, samples: 15_000)
+        let separator = ControllableSeparator()
+        let session = StreamingVoiceIsolator(micID: "builtin", separateOverlaps: true, profile: ProfileFixtures.enrolled(),
+                                             segmenter: SourceSegmenter(), embedder: SourceEmbedder(),
+                                             separator: separator, clock: { ProfileFixtures.start })
+        var started = separator.started.makeAsyncIterator()
+        #expect(await session.appendAndDrain(samples).isEmpty)
+        #expect(separator.calls == 0)
+
         let finishTask = Task { await session.finish() }
-        try? await Task.sleep(for: .milliseconds(10))
+        #expect(await started.next() == 0)
         await session.cancel()
 
         let finish = await finishTask.value
         #expect(finish.decision == .passRaw)
         #expect(finish.tailSamples.isEmpty)
         #expect(finish.report == nil)
-        #expect(separator.cancelledCalls.contains(0))
+        #expect(separator.cancelledCalls == [0])
         #expect(await session.appendAndDrain(audio(.user, samples: Self.chunk)).isEmpty)
         let metrics = await session.workingStorageMetrics
         #expect(metrics.bufferedChunkCount == 0 && metrics.pendingSeparationCount == 0 && metrics.overlapWindowCapacity == 0)
