@@ -347,6 +347,21 @@ struct CorrectionTests {
                                           encoder: testEncoder, now: clock, isCancelled: cancelled, decode: decode)
     }
 
+    @Test func runningDecodeSeesTheVerificationDeadline() {
+        var now: TimeInterval = 20
+        var calls = 0
+        let outcome = DictionarySuggestionFinder.verify(
+            typed: "ship the cart", edited: "ship the chart", base: "ship the cart",
+            dictionary: [], ignore: [], encoder: testEncoder, now: { now }, isCancelled: { false }
+        ) { _, deadline in
+            calls += 1
+            #expect(deadline == 23)
+            now = deadline
+            return "ship the chart"
+        }
+        #expect(outcome == .unverified && calls == 1)
+    }
+
     /// DESIGN §4.2: verified, every attempted candidate tried at every strength, or nothing decided.
     @Test func verifyOutcomes() {
         let typed = "ship the cart now"

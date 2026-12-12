@@ -709,14 +709,17 @@ public actor SpeechEngine: SpeechTranscribing {
         let prepared = graphs.cached(for: session.snapshot, encoder: session.model.encoder)
         guard !cancelled() else { return nil }
         var decoder = CorrectionDecoder(session: session, base: prepared)
-        let suggestion = DictionarySuggestionFinder.find(
+        let outcome = DictionarySuggestionFinder.verify(
             typed: typed, edited: edited, base: session.base, dictionary: session.snapshot.entries, ignore: ignore,
             encoder: session.model.encoder, exhausted: session.exhausted, now: { Self.uptime() }, isCancelled: cancelled,
-            decode: { decoder.decode(adding: $0, isCancelled: cancelled) })
+            decode: { entry, deadline in
+                decoder.decode(adding: entry) { !cancelled() && Self.uptime() < deadline }
+            })
         let stopped = cancelled()
         // After the last check nothing else can use this dictation's audio.
         if isLast && !stopped { release(correctionID) }
-        return stopped ? nil : suggestion
+        guard !stopped, case .verified(let suggestion) = outcome else { return nil }
+        return suggestion
     }
 
     /// Checks a correction the user made to a dictation on the iPhone (DESIGN §4.2): §1.6 for the retained session
@@ -741,71 +744,44 @@ public actor SpeechEngine: SpeechTranscribing {
         let outcome = DictionarySuggestionFinder.verify(
             typed: typed, edited: edited, base: session.base, dictionary: session.snapshot.entries, ignore: [],
             encoder: session.model.encoder, now: { Self.uptime() }, isCancelled: cancelled,
-            decode: { decoder.decode(adding: $0, isCancelled: cancelled) })
+            decode: { entry, deadline in
+                decoder.decode(adding: entry) { !cancelled() && Self.uptime() < deadline }
+            })
         return cancelled() ? .unverified : outcome
     }
 
-    /// Re-decodes a retained session across candidates and strength steps, caching the base phrases and encoding each
-    /// candidate once across all 7 strength steps while checking cancellation promptly. The transcript is written with
-    /// the dictionary's own restorer unless the candidate, or the entry it replaces, carries case, or the entry it
-    /// replaces has spellings; then with one made once for that candidate.
+    /// Candidates already in the snapshot are filtered out by CorrectionCandidates. Only the new
+    /// entry changes across attempts. Two different surfaces can have the same folded key.
     private struct CorrectionDecoder {
         let session: RetainedCorrection
         let base: BiasGraphCache.Prepared
-        /// Exact scalar sequence of the cached candidate's text: surfaces depend on casing, not just the folded key.
-        private var cachedText: [Unicode.Scalar]?
-        private var cachedSurfaces: [[Int]] = []
-        private var cachedRestorer: TranscriptRestorer
-        private var cachedBasePhrases: [(tokens: [Int], strength: Float)] = []
+        private var current: (text: [Unicode.Scalar], decode: StrengthDecode, restorer: TranscriptRestorer)?
 
         init(session: RetainedCorrection, base: BiasGraphCache.Prepared) {
             self.session = session
             self.base = base
-            cachedRestorer = base.restorer
         }
 
-        mutating func decode(adding extra: DictionaryEntry, isCancelled: () -> Bool) -> String? {
-            guard !isCancelled() else { return nil }
-            let model = session.model
-            let textScalars = Array(extra.text.unicodeScalars)
-            if cachedText != textScalars {
+        mutating func decode(adding extra: DictionaryEntry, withinBudget: () -> Bool) -> String? {
+            let text = Array(extra.text.unicodeScalars)
+            if current?.text != text {
+                current = nil
+                let model = session.model
                 let surfaces = BiasGraph.encodedSurfaces(of: extra.text, encoder: model.encoder)
-                guard !isCancelled() else { return nil }
-                let filteredPhrases: [(tokens: [Int], strength: Float)]
-                let others: [DictionaryEntry]
-                let replaced = session.snapshot.entries.filter { $0.key == extra.key }
-                if !replaced.isEmpty {
-                    others = session.snapshot.entries.filter { $0.key != extra.key }
-                    filteredPhrases = BiasGraph.phrases(entries: others, encoder: model.encoder)
-                } else {
-                    others = session.snapshot.entries
-                    filteredPhrases = base.phrases
+                guard withinBudget(),
+                      let decode = try? model.strengths(for: session.chunks, base: base, surfaces: surfaces) else {
+                    return nil
                 }
-                guard !isCancelled() else { return nil }
-                // Entries without case restore nothing, so trading one for another leaves the dictionary's table; the
-                // candidate has no spellings, so only an entry it replaces can take some away.
-                let casingChanges = (replaced + [extra]).contains(where: CasingRestorer.carriesCase)
-                let restorer = !casingChanges && replaced.allSatisfy(\.soundsLike.isEmpty) ? base.restorer
-                    : TranscriptRestorer(entries: others + [extra],
-                                         casing: casingChanges ? CasingRestorer.Table(entries: others + [extra])
-                                             : base.restorer.casing)
-                guard !isCancelled() else { return nil }
-                cachedSurfaces = surfaces
-                cachedBasePhrases = filteredPhrases
-                cachedRestorer = restorer
-                cachedText = textScalars
+                let entries = session.snapshot.entries
+                let restorer = CasingRestorer.carriesCase(extra)
+                    ? TranscriptRestorer(entries: entries, casing: CasingRestorer.Table(entries: entries + [extra]))
+                    : base.restorer
+                current = (text, decode, restorer)
             }
-            guard !isCancelled() else { return nil }
-            var phrases = cachedBasePhrases
-            phrases.reserveCapacity(cachedBasePhrases.count + cachedSurfaces.count)
-            for tokens in cachedSurfaces { phrases.append((tokens: tokens, strength: extra.strength)) }
-            guard let graph = BiasGraph.build(phrases: phrases), !isCancelled(),
-                  let text = try? SpeechEngine.decode(session.chunks, model: model, bias: graph, check: {
-                      if isCancelled() { throw TranscriptionError.cancelled }
-                  }), !isCancelled() else {
-                return nil
-            }
-            return cachedRestorer.apply(text)
+            guard let current, let raw = try? current.decode(extra.strength, {
+                if !withinBudget() { throw TranscriptionError.cancelled }
+            }), withinBudget() else { return nil }
+            return current.restorer.apply(raw)
         }
     }
 

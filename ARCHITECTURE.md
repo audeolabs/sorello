@@ -434,14 +434,14 @@ tuned there:
   and an Accelerate TDT decoder. English only. The decoder and joint
   weights (`decoder_joint.f32bin`) are read in place from a single
   contiguous buffer rather than copied per tensor or pre-expanded into
-  derived tables; during a single decode call, the decoder lazily
+  derived tables. For each decode or candidate search the decoder lazily
   memoizes a small bounded cache of hot token input projections (up to
   96 entries, < 1 MB) and keeps only the weight-only initial blank state
   (12.8 KB) plus ~30 KB of reusable recurrent/logit scratch buffers
-  across calls. As each decode call exits (including cancellation or
-  error), the token cache is wiped and released and the reusable scratch
-  buffers are zeroed, so no spoken-token state ever persists between
-  calls. Under `.everyFile`
+  across calls. Each decode zeroes the reusable scratch on exit. The
+  token cache is wiped and released then too, except when checking a
+  candidate. That search shares its own cache across chunks and strengths
+  and wipes it on exit, including cancellation or error. Under `.everyFile`
   (every Mac load and any directory outside the iPhone app's bundle) that
   buffer is owned bytes read once and hashed, so later edits or
   truncation on disk cannot alter or fault inference; for the iPhone
@@ -512,6 +512,24 @@ tuned there:
   A late result from an older dictation never replaces a newer one's.
   Starting a new recording, clearing the Run Log, or the watch ending
   releases it.
+- Correction checks reuse the snapshot graph and follow one decoder path
+  while strengths choose the same tokens. A strength that chooses a
+  different token resumes at that decision only if needed. Each strength
+  must produce the same token IDs and emission frames as a separate decode,
+  including at overlapping chunks. DictionaryKit owns the order, acceptance
+  and three-second budget. Cancellation and expiry apply inside a decode
+  and before using even a previously completed result.
+- The search belongs to one candidate on the engine executor. It shares
+  one bounded projection cache across attempts. Each retained chunk can
+  have at most six pending splits for seven strengths. Each saved recurrent
+  state takes 12.8 KB. Token storage grows from one token per frame to
+  at most ten, up to about 30 KB per path for a full 15 s chunk. The
+  worst case across all seven paths and 16 MiB of retained projections
+  is about 7 MiB of tokens plus 2.6 MiB of saved states, before allocator
+  overhead. Interrupted paths restart from the beginning on retry.
+  Saved states, token buffers and the cache are wiped
+  on release, including on cancellation and errors. No search survives
+  the check or becomes part of the retained dictation.
 
 ### Progress
 
@@ -1685,6 +1703,13 @@ the model the app has downloaded, whether the app is running or not.
   dictionary words and their spellings, so boosting can be checked with
   the real model. Neither `make check` nor a workflow runs it, and no app
   carries it. It reads files as `FileTranscriber` does.
+- With the same pinned model and synthetic voice on both revisions, run
+  `SORELLO_STRENGTH_BENCHMARK=1 swift test -c release --no-parallel --filter strengthBenchmark`
+  with `SORELLO_MODEL_DIR` set. Copy the benchmark test alone to an older
+  baseline if needed. It reports the median of five warm runs and the
+  process high-water RSS in bytes. Correction times exclude encoding.
+  Find Strength includes recording preparation and encoding. An
+  incomplete verification fails the run.
 - A file's transcription is tested with a fake model: the text is the
   one the same audio gives as a recording, read pieces never pile up
   ahead of the chunker however long the file, a dictation's stream is
@@ -1903,9 +1928,9 @@ and ship it. This section holds what concerns both apps.
   evictable. On an iPhone (host app and keyboard dictation experiment),
   the decoder's private worker pool caps at the device's performance-core
   count (2 threads: caller plus 1 worker), stays parked between decodes,
-  joins cleanly when the engine is released, and wipes and releases its
-  transient token-projection cache while zeroing its reusable scratch
-  buffers as each decode call exits. A directory
+  and joins cleanly when the engine is released. Each decode zeroes its
+  scratch buffers. The token-projection cache is wiped and released
+  after each decode or candidate search (section 5). A directory
   outside the app's bundle is hashed in full, and so is every bundle
   when the iPhone app runs on a Mac. The trust rests on the signed,
   read-only bundle of a device or App Store build: a simulator's app,

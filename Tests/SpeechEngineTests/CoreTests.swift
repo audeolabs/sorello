@@ -586,6 +586,65 @@ struct CoreTests {
         ]
     }()
 
+    /// All logits tie, including duration zero. Token 7 wins nine times before the two phrases
+    /// disagree. Resuming with a reset symbol count would emit extra tokens on the first frame.
+    @Test func splitAtTheZeroDurationSymbolCap() throws {
+        var tensors = Self.sharedSyntheticTensors
+        tensors["joint.joint_net.2.weight"] = Array(repeating: 0, count: NativeWeights.outputs * NativeWeights.hidden)
+        tensors["joint.joint_net.2.bias"] = Array(repeating: 0, count: NativeWeights.outputs)
+        let math = NativeMath(try NativeWeights(tensors: tensors))
+        let prefix = Array(repeating: 7, count: 9)
+        let base = BiasGraph.build(phrases: [(prefix + [7], 2)])
+        let bias = try StrengthBias(base: base, surfaces: [prefix + [8]])
+        let buffer = FloatBuffer(count: 2 * NativeWeights.hidden)
+        let chunk = StrengthChunk(projection: Projection(buffer: buffer, frames: 2, bytes: buffer.count * 4), bias: bias)
+        for strength in StrengthBias.strengths {
+            let tokens = try chunk.decode(strength, math: math, check: {})
+            let ids = prefix + [strength > 2 ? 8 : 7]
+            #expect(tokens == [0, 1].flatMap { frame in ids.map { DecodedToken(id: $0, frame: frame) } })
+        }
+    }
+
+    @Test func strengthPathsResumeAtTheSameTokenAndFrameAndRespectCancellation() throws {
+        let weights = try NativeWeights(tensors: Self.sharedSyntheticTensors)
+        let samples = FloatBuffer((0..<(12 * NativeWeights.hidden)).map { Float($0 % 41 - 20) * 0.05 })
+        let projection = Projection(buffer: samples, frames: 12, bytes: samples.count * 4)
+        let fixed: [(tokens: [Int], strength: Float)] = [([7, 13], 2.1), ([42], 2.5)]
+        let surfaces = [[7, 21], [13, 42]]
+        let bias = try StrengthBias(base: BiasGraph.build(phrases: fixed), surfaces: surfaces)
+        for threads in [1, 2, 4] {
+            let math = NativeMath(weights, maxThreads: threads)
+            let chunk = StrengthChunk(projection: projection, bias: bias)
+            var distinct = Set<[Int]>()
+            for strength in StrengthBias.strengths {
+                let graph = BiasGraph.build(phrases: fixed + surfaces.map { ($0, strength) })
+                let expected = try math.decode(frames: projection.frames, projection: samples.pointer, bias: graph, check: {})
+                let actual = try chunk.decode(strength, math: math, check: {})
+                #expect(actual == expected)
+                distinct.insert(actual.map(\.id))
+            }
+            #expect(distinct.count > 1)
+            let stopped = StrengthChunk(projection: projection, bias: bias)
+            var checks = 0
+            #expect(throws: CancellationError.self) {
+                try stopped.decode(1, math: math) {
+                    checks += 1
+                    if checks == 4 { throw CancellationError() }
+                }
+            }
+            #expect(checks == 4 && math.decodeScratchIsZeroed)
+            let fresh = StrengthChunk(projection: projection, bias: bias)
+            let reference = try fresh.decode(1, math: math, check: {})
+            #expect(try stopped.decode(1, math: math, check: {}) == reference)
+            let shared = try StrengthBias(base: nil, surfaces: [[99]])
+            let cached = StrengthChunk(projection: projection, bias: shared)
+            _ = try cached.decode(1, math: math, check: {})
+            #expect(throws: CancellationError.self) {
+                try cached.decode(1.41, math: math) { throw CancellationError() }
+            }
+        }
+    }
+
     /// Bounded token-projection memoization (including distinct rows, >64 tokens, eviction, and cache wipe), initial
     /// blank-state reuse, and row-sharded parallel decoding must match uncached single-threaded decoding across
     /// repeated calls, dictionary bias, and mid-decode cancellation.

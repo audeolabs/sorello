@@ -183,6 +183,41 @@ struct ModelTests {
         #expect((suggestion?.strength ?? 0) >= 1 && (suggestion?.strength ?? 9) <= 8)
     }
 
+    @Test func sharedPathsMatchIndependentTokensAcrossOverlaps() throws {
+        guard let bundle = Self.bundle else { throw NoModel() }
+        let samples = try speech(String(repeating: sentence + " ", count: 5))
+        let entries = (0..<900).map { DictionaryEntry(text: "Quilnar\($0)", strength: 1) }
+        for compute in [SpeechCompute.cpu, .neuralEngine] {
+            let model = try CoreMLSpeechModel(directory: bundle, compute: compute)
+            try model.prepare()
+            let math = NativeMath(try NativeWeights(directory: bundle))
+            let base = BiasGraph.phrases(entries: entries, encoder: model.encoder)
+            let surfaces = BiasGraph.encodedSurfaces(of: "Vexlomar", encoder: model.encoder)
+            let bias = try StrengthBias(base: BiasGraph.build(phrases: base), surfaces: surfaces)
+            var windows = Chunker(size: SpeechCore.chunkSamples, overlap: SpeechCore.chunkOverlapSamples)
+            // Force eviction across strengths and between successive chunks of this recording.
+            let cache = TokenProjectionCache(capacity: 2)
+            var chunks = 0, diverged = false
+            func compare(_ window: AudioWindow) throws {
+                let projection = try #require(try model.project(window.samples, check: {}))
+                let shared = StrengthChunk(projection: projection, bias: bias, cache: cache)
+                var first: [DecodedToken]?
+                for strength in StrengthBias.strengths {
+                    let graph = BiasGraph.build(phrases: base + surfaces.map { ($0, strength) })
+                    let expected = try math.decode(frames: projection.frames, projection: projection.buffer.pointer,
+                                                   bias: graph, check: {})
+                    let actual = try shared.decode(strength, math: math, check: {})
+                    #expect(actual == expected)
+                    if let first { diverged = diverged || first != actual } else { first = actual }
+                }
+                chunks += 1
+            }
+            try windows.append(samples, emit: compare)
+            try windows.finish(emit: compare)
+            #expect(chunks > 1 && diverged)
+        }
+    }
+
     /// "Find strength" with the real model.
     @Test func probeFindsAStrength() async throws {
         let engine = try await engine()

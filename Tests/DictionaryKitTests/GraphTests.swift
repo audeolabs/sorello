@@ -14,6 +14,26 @@ struct GraphTests {
         return graph.step(state, token).bonus
     }
 
+    @Test func candidateScoresMatchACombinedGraph() throws {
+        let fixed: [(tokens: [Int], strength: Float)] = [([1, 2, 3], 2), ([2, 3], 5), ([4], 1)]
+        let surfaces = [[2, 3], [1, 2, 4], [3, 2]]
+        let bias = try StrengthBias(base: BiasGraph.build(phrases: fixed), surfaces: surfaces)
+        for (slot, strength) in StrengthBias.strengths.enumerated() {
+            let full = try #require(BiasGraph.build(phrases: fixed + surfaces.map { ($0, strength) }))
+            var state = StrengthBias.State(), reference = BiasGraph.root
+            for token in [1, 2, 1024, 3, 2, 4, 1, 2, 4, 0] {
+                for leader in [0, 2, 4, 1024] {
+                    var logits = [Float](repeating: 0, count: 1025)
+                    logits[leader] = 7
+                    let best = bias.decisions(state, logits: logits, unbiased: leader) { $0 == slot }[slot]
+                    #expect(Int(best) == full.biasedArgmax(state: reference, logits: logits))
+                }
+                bias.advance(&state, token: token)
+                reference = full.step(reference, token).state
+            }
+        }
+    }
+
     @Test func graphHandCases() throws {
         let g1 = try BiasGraph(phrases: [([1, 2, 3], 1)], tokens: 1024)
         expectULP(bonus(g1, path: [], token: 1), expectedBonus(own(1, 1)))

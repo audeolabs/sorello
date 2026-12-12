@@ -28,6 +28,31 @@ protocol SpeechModel: AnyObject {
     /// The words of one projected chunk, timed from `offset`, the chunk's first sample, biased by `bias` if there is
     /// one.
     func decode(_ projection: Projection, offset: Int, bias: BiasGraph?, check: () throws -> Void) throws -> [HeardWord]
+    /// One candidate and the fixed dictionary without it. The returned decoder lives only for this check.
+    func strengths(for chunks: [RetainedChunk], base: BiasGraphCache.Prepared, surfaces: [[Int]]) throws -> StrengthDecode
+}
+
+typealias StrengthDecode = (_ strength: Float, _ check: () throws -> Void) throws -> String
+
+extension SpeechModel {
+    /// Models exposing only single-graph decode can evaluate the same strengths independently.
+    func strengths(for chunks: [RetainedChunk], base: BiasGraphCache.Prepared, surfaces: [[Int]]) throws -> StrengthDecode {
+        { strength, check in
+            try check()
+            guard let graph = BiasGraph.build(phrases: base.phrases + surfaces.map { ($0, strength) }) else {
+                throw TranscriptionError.invalidModelOutput
+            }
+            var transcript = TranscriptAssembler()
+            for chunk in chunks {
+                try check()
+                let words = try chunk.projection.map {
+                    try self.decode($0, offset: chunk.range.lowerBound, bias: graph, check: check)
+                } ?? []
+                transcript.append(words, covering: chunk.range)
+            }
+            return transcript.text
+        }
+    }
 }
 
 /// How a model bundle's files are checked each time it loads (ARCHITECTURE.md, sections 5 and 13). Either way the
@@ -268,5 +293,25 @@ final class CoreMLSpeechModel: SpeechModel {
         let tokens = try math.decode(frames: projection.frames, projection: projection.buffer.pointer,
                                      bias: bias, check: check)
         return try SpeechCore.words(tokens, vocabulary: vocabulary, offset: offset)
+    }
+
+    func strengths(for chunks: [RetainedChunk], base: BiasGraphCache.Prepared, surfaces: [[Int]]) throws -> StrengthDecode {
+        let bias = try StrengthBias(base: base.graph, surfaces: surfaces)
+        let cache = TokenProjectionCache(capacity: NativeMath.defaultCacheCapacity)
+        let paths = chunks.map { chunk in
+            chunk.projection.map { StrengthChunk(projection: $0, bias: bias, cache: cache) }
+        }
+        return { [math, vocabulary] strength, check in
+            var transcript = TranscriptAssembler()
+            for (chunk, path) in zip(chunks, paths) {
+                try check()
+                let words = try path.map {
+                    try SpeechCore.words($0.decode(strength, math: math, check: check), vocabulary: vocabulary,
+                                         offset: chunk.range.lowerBound)
+                } ?? []
+                transcript.append(words, covering: chunk.range)
+            }
+            return transcript.text
+        }
     }
 }
