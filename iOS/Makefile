@@ -24,11 +24,26 @@ endif
 ifneq ($(findstring SORELLO_SELFTEST,$(SWIFT_FLAGS)),)
 $(error CHANNEL=appstore never builds the self-test variant)
 endif
+# The commit the build is made from, which the app's Info.plist names (SorelloSourceCommit), followed by -dirty when
+# a file the build reads has changes not committed; and the build number, unless one is given, the number of commits
+# behind it, as the Mac app's is. appstore-upload sends only a clean commit's build, and tags it
+# (../ARCHITECTURE.md, section 13, "Versions").
+SOURCE_COMMIT := $(shell git rev-parse --verify 'HEAD^{commit}')
+ifeq ($(strip $(SOURCE_COMMIT)),)
+$(error CHANNEL=appstore builds from a Git checkout, and could not read its HEAD)
+endif
+ifeq ($(origin BUILD_NUMBER),undefined)
+BUILD_NUMBER := $(shell git rev-list --count HEAD)
+ifeq ($(strip $(BUILD_NUMBER)),)
+$(error CHANNEL=appstore could not count the commits in HEAD's history; give BUILD_NUMBER)
+endif
+endif
 else ifneq ($(CHANNEL),dev)
 $(error CHANNEL must be dev or appstore)
 endif
 # Optional CFBundleVersion for every bundle, which App Store Connect requires to
-# grow with every upload of a version; empty keeps the template's.
+# grow with every upload of a version; empty keeps the template's. CHANNEL=appstore
+# gives it the commit count above unless it is set.
 BUILD_NUMBER ?=
 ifneq ($(strip $(BUILD_NUMBER)),)
 ifneq ($(shell printf '%s' '$(BUILD_NUMBER)' | grep -Ex '[0-9]+(\.[0-9]+){0,2}'),$(BUILD_NUMBER))
@@ -210,8 +225,22 @@ HOST_TARGET ?= $(shell uname -m)-apple-macosx26.0
 # SwiftPM says (--show-bin-path). The first build of a checkout fetches the package's one dependency, Sparkle, which
 # only the Mac app links.
 PACKAGE_BUILD_DIR ?= build/package
-PACKAGE_SOURCES := ../Package.swift ../Package.resolved \
+package_sources = ../Package.swift ../Package.resolved \
 	$(call swift_sources,../Sources/DictationCore ../Sources/TextRules ../Sources/DictionaryKit ../Sources/SpeechEngine)
+PACKAGE_SOURCES := $(package_sources)
+
+ifeq ($(CHANNEL),appstore)
+# Git status omits ignored files, but find and SwiftPM can still include them.
+# Check the build's actual source lists against the index as well, at both checks.
+SOURCE_PATHS := . ../Sources ../Package.swift ../Package.resolved ../Models ../Resources
+SOURCE_FILES = $(sort $(APP_SOURCES) $(KEYBOARD_SOURCES) $(ACTIVITY_SOURCES) $(package_sources) $(ICON_SOURCE) $(APP_FONTS))
+SOURCE_ARGS = $(foreach file,$(SOURCE_FILES),$(call shell_quote,$(file)))
+SOURCE_STATUS = git --literal-pathspecs status --porcelain --untracked-files=normal -- $(SOURCE_PATHS) $(SOURCE_ARGS) && \
+	git --literal-pathspecs ls-files --error-unmatch -- $(SOURCE_ARGS) >/dev/null 2>&1 || echo dirty
+SOURCE_CHANGES := $(shell $(SOURCE_STATUS))
+SOURCE_STATE := $(SOURCE_COMMIT)$(if $(SOURCE_CHANGES),-dirty)
+endif
+
 SIMULATOR_TARGET = arm64-apple-ios$(DEPLOYMENT_TARGET)-simulator
 PACKAGE = $(PACKAGE_BUILD_DIR)/$(TARGET).bin-path
 SIMULATOR_PACKAGE = $(PACKAGE_BUILD_DIR)/$(SIMULATOR_TARGET).bin-path
@@ -322,13 +351,15 @@ all: signing-requirements $(APP_SIGNATURE)
 binaries: $(APP_BINARY) $(KEYBOARD_BINARY) $(ACTIVITY_BINARY)
 
 # Rebuild when identifiers, flags, signing inputs or source lists change.
-CONFIGURATION = $(CHANNEL)|$(PLATFORM)|$(BUNDLE_ID)|$(APP_GROUP)|$(URL_SCHEME)|$(UNIVERSAL_LINK)|$(DISPLAY_NAME)|$(DEPLOYMENT_TARGET)|$(SDK_PATH)|$(SWIFT_OPTIMIZATION)|$(SWIFT_FLAGS)|$(CODESIGN_IDENTITY)|$(TEAM_ID)|$(APP_PROFILE)|$(KEYBOARD_PROFILE)|$(ACTIVITY_PROFILE)|$(ICON_SOURCE)|$(XCODE_BUILD)|$(SDK_BUILD)|$(BUILD_NUMBER)|$(KEYBOARD_DICTATION)|$(APP_SOURCES)|$(KEYBOARD_SOURCES)|$(ACTIVITY_SOURCES)
-configuration:
+CONFIGURATION = $(CHANNEL)|$(PLATFORM)|$(BUNDLE_ID)|$(APP_GROUP)|$(URL_SCHEME)|$(UNIVERSAL_LINK)|$(DISPLAY_NAME)|$(DEPLOYMENT_TARGET)|$(SDK_PATH)|$(SWIFT_OPTIMIZATION)|$(SWIFT_FLAGS)|$(CODESIGN_IDENTITY)|$(TEAM_ID)|$(APP_PROFILE)|$(KEYBOARD_PROFILE)|$(ACTIVITY_PROFILE)|$(ICON_SOURCE)|$(XCODE_BUILD)|$(SDK_BUILD)|$(BUILD_NUMBER)|$(SOURCE_STATE)|$(KEYBOARD_DICTATION)|$(APP_SOURCES)|$(KEYBOARD_SOURCES)|$(ACTIVITY_SOURCES)
+# The stamp is the target, remade on every run and touched only when the configuration changed: GNU Make 3.81 does
+# not see a stamp change that a phony prerequisite's recipe makes, as the swipe stamp below also knows.
+configuration: $(CONFIG_STAMP)
+
+$(CONFIG_STAMP): FORCE
 	@mkdir -p "$(OBJ_DIR)"
 	@printf '%s\n' "$(CONFIGURATION)" > "$(CONFIG_STAMP).tmp"
 	@if cmp -s "$(CONFIG_STAMP).tmp" "$(CONFIG_STAMP)"; then rm -f "$(CONFIG_STAMP).tmp"; else mv "$(CONFIG_STAMP).tmp" "$(CONFIG_STAMP)"; fi
-
-$(CONFIG_STAMP): configuration
 
 # Weights stay outside Git and are copied only into the local app bundle. bundle.json lists every file's SHA-256, so
 # its hash stands for the whole model.
@@ -498,6 +529,9 @@ $(APP_SIGNATURE): $(APP_BINARY) $(KEYBOARD_BINARY) $(ACTIVITY_BINARY) $(APP_ENTI
 	@$(call appintents_metadata,Sorello,$(BUNDLE_ID),$(APP_BUNDLE),$(APP_BINARY),$(APP_CONST_VALUES))
 	@$(call appintents_metadata,SorelloActivity,$(ACTIVITY_BUNDLE_ID),$(ACTIVITY_APPEX_BUNDLE),$(ACTIVITY_BINARY),$(ACTIVITY_CONST_VALUES))
 	@$(call info_plist,Config/Sorello-Info.plist,$(APP_BUNDLE)/Info.plist,$(BUNDLE_ID))
+ifneq ($(strip $(SOURCE_STATE)),)
+	@plutil -replace SorelloSourceCommit -string "$(SOURCE_STATE)" "$(APP_BUNDLE)/Info.plist"
+endif
 	@plutil -replace CFBundleURLTypes.0.CFBundleURLName -string "$(BUNDLE_ID)" "$(APP_BUNDLE)/Info.plist"
 	@plutil -replace CFBundleURLTypes.0.CFBundleURLSchemes -json '["$(URL_SCHEME)"]' "$(APP_BUNDLE)/Info.plist"
 	@$(call info_plist,Config/SorelloKeyboard-Info.plist,$(APPEX_BUNDLE)/Info.plist,$(KEYBOARD_BUNDLE_ID))
@@ -579,6 +613,12 @@ ifeq ($(PLATFORM),device)
 	@cp "$(KEYBOARD_PROFILE)" "$(APPEX_BUNDLE)/embedded.mobileprovision"
 	@cp "$(ACTIVITY_PROFILE)" "$(ACTIVITY_APPEX_BUNDLE)/embedded.mobileprovision"
 endif
+ifneq ($(strip $(SOURCE_STATE)),)
+	@# The commit the build started from must still be what it holds, after compiling: an edit saved meanwhile
+	@# would put code in the app that the commit it names does not have.
+	@now="$$(git rev-parse --verify 'HEAD^{commit}')"; [ -z "$$($(SOURCE_STATUS))" ] || now="$$now-dirty"; \
+	[ "$$now" = "$(SOURCE_STATE)" ] || { echo "The sources changed during the build ($(SOURCE_STATE), now $$now). Build again." >&2; exit 1; }
+endif
 	@# The extensions are sealed inside the app, so they must be signed first.
 	@codesign --force --sign "$(CODESIGN_IDENTITY)" $(CODESIGN_KEYCHAIN_FLAG) $(SIGNED_KEYBOARD_ENTITLEMENTS) --timestamp=none --generate-entitlement-der "$(APPEX_BUNDLE)"
 	@codesign --force --sign "$(CODESIGN_IDENTITY)" $(CODESIGN_KEYCHAIN_FLAG) $(SIGNED_ACTIVITY_ENTITLEMENTS) --timestamp=none --generate-entitlement-der "$(ACTIVITY_APPEX_BUNDLE)"
@@ -613,16 +653,24 @@ appstore-check: $(filter ipa,$(MAKECMDGOALS))
 # (ASC_KEY_ID, ASC_ISSUER_ID; the .p8 in ~/.appstoreconnect/private_keys). Both
 # send the .ipa to Apple, so neither runs as part of any other target. Each takes a private copy of the .ipa, runs the
 # App Store check on that copy with this invocation's KEYBOARD_DICTATION, stops if it fails, and sends that same copy,
-# so nothing written to $(IPA) meanwhile is sent unchecked.
+# so nothing written to $(IPA) meanwhile is sent unchecked. An upload also sends only the build of a commit that is on
+# GitHub with nothing uncommitted, and once Apple has taken it, tags that commit ios-v<version>-<build>
+# (scripts/upload-provenance.sh).
 appstore-validate appstore-upload: appstore-check
 	@[ -n "$(ASC_KEY_ID)" ] && [ -n "$(ASC_ISSUER_ID)" ] || { echo "$@ needs ASC_KEY_ID and ASC_ISSUER_ID." >&2; exit 1; }
 	@set -e; snapshot=$$(mktemp -d "$${TMPDIR:-/tmp}/sorello-upload.XXXXXX"); trap 'rm -rf "$$snapshot"' EXIT; \
 	cp "$(IPA)" "$$snapshot/Sorello.ipa"; \
 	$(call appstore_check,$$snapshot/Sorello.ipa); \
+	$(if $(filter appstore-upload,$@),sh scripts/upload-provenance.sh check "$$snapshot/Sorello.ipa";) \
 	xcrun altool $(if $(filter appstore-upload,$@),--upload-package,--validate-app) "$$snapshot/Sorello.ipa" -t ios \
-		--api-key "$(ASC_KEY_ID)" --api-issuer "$(ASC_ISSUER_ID)"
+		--api-key "$(ASC_KEY_ID)" --api-issuer "$(ASC_ISSUER_ID)"; \
+	$(if $(filter appstore-upload,$@),sh scripts/upload-provenance.sh tag "$$snapshot/Sorello.ipa";)
 
-check: typecheck test lint check-binaries
+check: typecheck test lint check-binaries test-upload-provenance
+
+.PHONY: test-upload-provenance
+test-upload-provenance:
+	@sh scripts/test-upload-provenance.sh
 
 # Always against the simulator SDK, independent of PLATFORM. The self-test
 # variant is checked too, so it cannot rot outside its builds.

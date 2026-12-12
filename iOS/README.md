@@ -76,7 +76,7 @@ instead of copying it again.
 | `BUILD_DIR` | `build/$(PLATFORM)` | output directory |
 | `SWIFT_FLAGS` | empty | extra compiler flags, e.g. `-D SORELLO_SELFTEST` |
 | `SWIFT_JOBS` | the Mac's active cores | parallel compiler jobs for `-Onone` builds, the type-check and the test compile; code generation threads for optimized (whole-module) builds |
-| `BUILD_NUMBER` | empty | `CFBundleVersion` for all three bundles; empty keeps the template's `1` |
+| `BUILD_NUMBER` | empty | `CFBundleVersion` for all three bundles; empty keeps the template's `1`, and `CHANNEL=appstore` makes it the number of commits in `HEAD`'s history |
 | `CODESIGN_IDENTITY`, `TEAM_ID`, `APP_PROFILE`, `KEYBOARD_PROFILE`, `ACTIVITY_PROFILE` | `-` on the simulator | device signing |
 
 Source lists (`APP_SWIFT_SOURCES`, `KEYBOARD_SWIFT_SOURCES`, `SHARED_SOURCES`, `KEYBOARDCORE_SOURCES`,
@@ -328,14 +328,27 @@ Then, in Terminal.app (signing needs the unlocked keychain):
 P="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
 STORE=(CHANNEL=appstore CODESIGN_IDENTITY="Apple Distribution: Name (XXXXXXXXXX)" TEAM_ID=XXXXXXXXXX
        APP_PROFILE="$P/<app-store-app-uuid>.mobileprovision" KEYBOARD_PROFILE="$P/<app-store-keyboard-uuid>.mobileprovision"
-       ACTIVITY_PROFILE="$P/<app-store-activity-uuid>.mobileprovision" SORELLO_MODEL_DIR=/path/to/model BUILD_NUMBER=<n>)
+       ACTIVITY_PROFILE="$P/<app-store-activity-uuid>.mobileprovision" SORELLO_MODEL_DIR=/path/to/model)
 make -C iOS ipa appstore-check "${STORE[@]}"          # build/appstore/Sorello.ipa, checked locally
 make -C iOS appstore-validate "${STORE[@]}" ASC_KEY_ID=<key id> ASC_ISSUER_ID=<issuer id>   # Apple's checks
 make -C iOS appstore-upload "${STORE[@]}" ASC_KEY_ID=<key id> ASC_ISSUER_ID=<issuer id>     # to App Store Connect
 ```
 
 - `BUILD_NUMBER` must grow with every upload of the same version
-  (`CFBundleShortVersionString`, in `Config/*-Info.plist`).
+  (`CFBundleShortVersionString`, in `Config/*-Info.plist`). An App Store
+  build takes the number of commits in `HEAD`'s history unless it is
+  given, which grows along a branch's history. Another build with the same
+  number, such as a second build of the same commit (the keyboard dictation
+  experiment's) or a commit on another branch with as long a history, gives
+  one such as `720.1`.
+- An App Store build's app names its commit in its `Info.plist`
+  (`SorelloSourceCommit`), followed by `-dirty` when the app's files, the
+  package's or the shared resources had changes not committed.
+  `appstore-upload` sends only a build of a commit that is on GitHub, with
+  nothing uncommitted, and once Apple has taken it, tags that commit
+  `ios-v<version>-<build>` and pushes the tag
+  (`scripts/upload-provenance.sh`). The iPhone app's release notes start
+  from the last such tag.
 - `appstore-check` (`scripts/check-appstore-bundle.sh`) reads only the build,
   and checks the app inside the `.ipa`. It checks:
   - the identifiers and matching versions of all three bundles, a universal
