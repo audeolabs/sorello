@@ -814,6 +814,42 @@ struct EngineTests {
 
     // MARK: - Find strength
 
+    /// Cancellation at the boundary where a completed decode is handed back must win, including
+    /// the unboosted, already-recognized case. The fake deliberately returns a usable result.
+    @Test func cancelledProbeDiscardsACompletedDecode() async throws {
+        final class CancellingModel: SpeechModel {
+            let encoder = BPEEncoder(pieces: FakeModel.pieces)
+            let fake = FakeModel(log: ModelLog())
+            let cancelAt: Int
+            var calls = 0
+
+            init(cancelAt: Int) { self.cancelAt = cancelAt }
+
+            func project(_ samples: [Float], check: () throws -> Void) throws -> Projection? {
+                try fake.project(samples, check: check)
+            }
+
+            func decode(_ projection: Projection, offset: Int, bias: BiasGraph?,
+                        check: () throws -> Void) throws -> [HeardWord] {
+                let words = try fake.decode(projection, offset: offset, bias: bias, check: check)
+                calls += 1
+                if calls == cancelAt { withUnsafeCurrentTask { $0?.cancel() } }
+                return words
+            }
+        }
+        for (word, call) in [("w2", 1), ("zorblax", 4), ("quintel", 8)] {
+            let engine = engine(ModelLog(), loader: { CancellingModel(cancelAt: call) })
+            let outcome = await Task { () -> Result<StrengthProbe.Result, SpeechFailure> in
+                do throws(SpeechFailure) {
+                    return .success(try await engine.probeStrength(samples: Self.speech(3), word: word))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            #expect(outcome == .failure(.cancelled))
+        }
+    }
+
     @Test func probeStrength() async throws {
         let log = ModelLog()
         let engine = engine(log)
