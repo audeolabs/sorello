@@ -530,6 +530,10 @@ tuned there:
   Saved states, token buffers and the cache are wiped
   on release, including on cancellation and errors. No search survives
   the check or becomes part of the retained dictation.
+- Find Strength first decodes the sentence without the word. Only if
+  the word is missing does it start the same search on the retained
+  projections. It keeps its own acceptance rule and has no correction
+  deadline. Cancellation discards even a completed result.
 
 ### Progress
 

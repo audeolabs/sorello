@@ -830,19 +830,6 @@ public actor SpeechEngine: SpeechTranscribing {
         return session
     }
 
-    /// Re-decodes retained chunks exactly as they were transcribed, with a new bias.
-    private static func decode(_ chunks: [RetainedChunk], model: any SpeechModel, bias: BiasGraph?,
-                               check: () throws -> Void) throws -> String {
-        var transcript = TranscriptAssembler()
-        for chunk in chunks {
-            let words = try chunk.projection.map {
-                try model.decode($0, offset: chunk.range.lowerBound, bias: bias, check: check)
-            } ?? []
-            transcript.append(words, covering: chunk.range)
-        }
-        return transcript.text
-    }
-
     // MARK: - Find strength
 
     /// "Find strength" (DESIGN, platform differences): transcribes `samples` with the dictionary for `appBundleID`
@@ -856,6 +843,7 @@ public actor SpeechEngine: SpeechTranscribing {
             throw .failed
         }
         let check: () throws -> Void = { if Task.isCancelled { throw TranscriptionError.cancelled } }
+        guard !Task.isCancelled else { throw .cancelled }
         let snapshot = dictionary(appBundleID)
         let hasWord = snapshot.entries.contains { $0.key == entry.key }
         let others = hasWord ? snapshot.entries.filter { $0.key != entry.key } : snapshot.entries
@@ -870,25 +858,28 @@ public actor SpeechEngine: SpeechTranscribing {
             let raw = try work.transcription.finish {
                 try Self.transcribe($0, work: work, model: model, gate: nil, check: check)
             }
+            try check()
             guard let audio = work.retained else { throw SpeechFailure.failed }
             let baseText = base.restorer.apply(raw)
-            let candidateSurfaces = BiasGraph.encodedSurfaces(of: entry.text, encoder: model.encoder)
-            // Strength changes neither spellings nor casing, so one restorer serves every step. The word is boosted
-            // alone, so only the other entries' spellings are written.
-            let restorer = CasingRestorer.carriesCase(entry)
-                ? TranscriptRestorer(entries: others, casing: CasingRestorer.Table(entries: others + [entry]))
-                : base.restorer
-            return try StrengthProbe.find(word: entry.text, base: baseText) { strength in
+            var candidate: (decode: StrengthDecode, restorer: TranscriptRestorer)?
+            let result = try StrengthProbe.find(word: entry.text, base: baseText) { strength in
                 try check()
-                var phrases = base.phrases
-                phrases.reserveCapacity(base.phrases.count + candidateSurfaces.count)
-                for tokens in candidateSurfaces { phrases.append((tokens: tokens, strength: strength)) }
-                guard let graph = BiasGraph.build(phrases: phrases) else {
-                    throw SpeechFailure.failed
+                if candidate == nil {
+                    let surfaces = BiasGraph.encodedSurfaces(of: entry.text, encoder: model.encoder)
+                    let decode = try model.strengths(for: audio.chunks, base: base, surfaces: surfaces)
+                    // Strength changes neither spellings nor casing. Only other entries contribute spellings.
+                    let restorer = CasingRestorer.carriesCase(entry)
+                        ? TranscriptRestorer(entries: others, casing: CasingRestorer.Table(entries: others + [entry]))
+                        : base.restorer
+                    candidate = (decode, restorer)
                 }
+                guard let candidate else { throw SpeechFailure.failed }
+                let text = try candidate.decode(strength, check)
                 try check()
-                return restorer.apply(try Self.decode(audio.chunks, model: model, bias: graph, check: check))
+                return candidate.restorer.apply(text)
             }
+            try check()
+            return result
         } catch {
             throw Self.failure(error)
         }
