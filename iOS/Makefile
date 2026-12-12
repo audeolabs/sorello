@@ -28,15 +28,10 @@ endif
 # a file the build reads has changes not committed; and the build number, unless one is given, the number of commits
 # behind it, as the Mac app's is. appstore-upload sends only a clean commit's build, and tags it
 # (../ARCHITECTURE.md, section 13, "Versions").
-# Untracked files count, whatever Git's settings say, and a status that cannot be read counts as a change.
-SOURCE_PATHS := . ../Sources ../Package.swift ../Package.resolved ../Models ../Resources
-SOURCE_STATUS = git status --porcelain --untracked-files=normal -- $(SOURCE_PATHS) || echo unreadable
-SOURCE_COMMIT := $(shell git rev-parse HEAD)
+SOURCE_COMMIT := $(shell git rev-parse --verify 'HEAD^{commit}')
 ifeq ($(strip $(SOURCE_COMMIT)),)
 $(error CHANNEL=appstore builds from a Git checkout, and could not read its HEAD)
 endif
-SOURCE_CHANGES := $(shell $(SOURCE_STATUS))
-SOURCE_STATE := $(SOURCE_COMMIT)$(if $(SOURCE_CHANGES),-dirty)
 ifeq ($(origin BUILD_NUMBER),undefined)
 BUILD_NUMBER := $(shell git rev-list --count HEAD)
 ifeq ($(strip $(BUILD_NUMBER)),)
@@ -230,8 +225,22 @@ HOST_TARGET ?= $(shell uname -m)-apple-macosx26.0
 # SwiftPM says (--show-bin-path). The first build of a checkout fetches the package's one dependency, Sparkle, which
 # only the Mac app links.
 PACKAGE_BUILD_DIR ?= build/package
-PACKAGE_SOURCES := ../Package.swift ../Package.resolved \
+package_sources = ../Package.swift ../Package.resolved \
 	$(call swift_sources,../Sources/DictationCore ../Sources/TextRules ../Sources/DictionaryKit ../Sources/SpeechEngine)
+PACKAGE_SOURCES := $(package_sources)
+
+ifeq ($(CHANNEL),appstore)
+# Git status omits ignored files, but find and SwiftPM can still include them.
+# Check the build's actual source lists against the index as well, at both checks.
+SOURCE_PATHS := . ../Sources ../Package.swift ../Package.resolved ../Models ../Resources
+SOURCE_FILES = $(sort $(APP_SOURCES) $(KEYBOARD_SOURCES) $(ACTIVITY_SOURCES) $(package_sources) $(ICON_SOURCE) $(APP_FONTS))
+SOURCE_ARGS = $(foreach file,$(SOURCE_FILES),$(call shell_quote,$(file)))
+SOURCE_STATUS = git --literal-pathspecs status --porcelain --untracked-files=normal -- $(SOURCE_PATHS) $(SOURCE_ARGS) && \
+	git --literal-pathspecs ls-files --error-unmatch -- $(SOURCE_ARGS) >/dev/null 2>&1 || echo dirty
+SOURCE_CHANGES := $(shell $(SOURCE_STATUS))
+SOURCE_STATE := $(SOURCE_COMMIT)$(if $(SOURCE_CHANGES),-dirty)
+endif
+
 SIMULATOR_TARGET = arm64-apple-ios$(DEPLOYMENT_TARGET)-simulator
 PACKAGE = $(PACKAGE_BUILD_DIR)/$(TARGET).bin-path
 SIMULATOR_PACKAGE = $(PACKAGE_BUILD_DIR)/$(SIMULATOR_TARGET).bin-path
@@ -521,10 +530,6 @@ $(APP_SIGNATURE): $(APP_BINARY) $(KEYBOARD_BINARY) $(ACTIVITY_BINARY) $(APP_ENTI
 	@$(call appintents_metadata,SorelloActivity,$(ACTIVITY_BUNDLE_ID),$(ACTIVITY_APPEX_BUNDLE),$(ACTIVITY_BINARY),$(ACTIVITY_CONST_VALUES))
 	@$(call info_plist,Config/Sorello-Info.plist,$(APP_BUNDLE)/Info.plist,$(BUNDLE_ID))
 ifneq ($(strip $(SOURCE_STATE)),)
-	@# The commit the build started from must still be what it holds, after compiling: an edit saved meanwhile
-	@# would put code in the app that the commit it names does not have.
-	@now="$$(git rev-parse HEAD)"; [ -z "$$($(SOURCE_STATUS))" ] || now="$$now-dirty"; \
-	[ "$$now" = "$(SOURCE_STATE)" ] || { echo "The sources changed during the build ($(SOURCE_STATE), now $$now). Build again." >&2; exit 1; }
 	@plutil -replace SorelloSourceCommit -string "$(SOURCE_STATE)" "$(APP_BUNDLE)/Info.plist"
 endif
 	@plutil -replace CFBundleURLTypes.0.CFBundleURLName -string "$(BUNDLE_ID)" "$(APP_BUNDLE)/Info.plist"
@@ -608,6 +613,12 @@ ifeq ($(PLATFORM),device)
 	@cp "$(KEYBOARD_PROFILE)" "$(APPEX_BUNDLE)/embedded.mobileprovision"
 	@cp "$(ACTIVITY_PROFILE)" "$(ACTIVITY_APPEX_BUNDLE)/embedded.mobileprovision"
 endif
+ifneq ($(strip $(SOURCE_STATE)),)
+	@# The commit the build started from must still be what it holds, after compiling: an edit saved meanwhile
+	@# would put code in the app that the commit it names does not have.
+	@now="$$(git rev-parse --verify 'HEAD^{commit}')"; [ -z "$$($(SOURCE_STATUS))" ] || now="$$now-dirty"; \
+	[ "$$now" = "$(SOURCE_STATE)" ] || { echo "The sources changed during the build ($(SOURCE_STATE), now $$now). Build again." >&2; exit 1; }
+endif
 	@# The extensions are sealed inside the app, so they must be signed first.
 	@codesign --force --sign "$(CODESIGN_IDENTITY)" $(CODESIGN_KEYCHAIN_FLAG) $(SIGNED_KEYBOARD_ENTITLEMENTS) --timestamp=none --generate-entitlement-der "$(APPEX_BUNDLE)"
 	@codesign --force --sign "$(CODESIGN_IDENTITY)" $(CODESIGN_KEYCHAIN_FLAG) $(SIGNED_ACTIVITY_ENTITLEMENTS) --timestamp=none --generate-entitlement-der "$(ACTIVITY_APPEX_BUNDLE)"
@@ -655,7 +666,11 @@ appstore-validate appstore-upload: appstore-check
 		--api-key "$(ASC_KEY_ID)" --api-issuer "$(ASC_ISSUER_ID)"; \
 	$(if $(filter appstore-upload,$@),sh scripts/upload-provenance.sh tag "$$snapshot/Sorello.ipa";)
 
-check: typecheck test lint check-binaries
+check: typecheck test lint check-binaries test-upload-provenance
+
+.PHONY: test-upload-provenance
+test-upload-provenance:
+	@sh scripts/test-upload-provenance.sh
 
 # Always against the simulator SDK, independent of PLATFORM. The self-test
 # variant is checked too, so it cannot rot outside its builds.

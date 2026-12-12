@@ -5820,8 +5820,10 @@ app reads only the count. The models are fixed.
   Store build takes, unless it is given, the number of commits in the
   history of `HEAD`. The app's Info.plist names the commit the build is
   made from (`SorelloSourceCommit`), followed by `-dirty` when files the
-  build reads had changes not committed; the build checks again before
-  signing that they have not changed since it started (`../ARCHITECTURE.md`,
+  build reads had changes not committed. Every Swift source in the app,
+  extensions and shared package must be tracked for a clean build, even
+  when Git ignores its path. The build checks the commit and clean or
+  dirty state again before signing (`../ARCHITECTURE.md`,
   section 13, "Versions").
 - **Metadata.** `ITSAppUsesNonExemptEncryption` is false: the only
   cryptography is Apple's own, SHA-256 for model verification and CryptoKit
@@ -5848,7 +5850,10 @@ app reads only the count. The models are fixed.
   only targets that contact Apple, and no other target runs them.
   `appstore-upload` sends only a build of a commit on GitHub with nothing
   uncommitted, and once Apple has taken it, tags that commit
-  `ios-v<version>-<build>` (`scripts/upload-provenance.sh`).
+  `ios-v<version>-<build>` (`scripts/upload-provenance.sh`). The check
+  leaves local tags alone and rejects a conflicting tag locally or on
+  origin. The push publishes only the upload tag, regardless of Git's
+  tag pruning and following settings.
 - **Not covered here:** the App Store listing, the privacy label, review
   notes on the keyboard opening the app and on the background microphone, and
   the account steps (App IDs with Associated Domains, distribution

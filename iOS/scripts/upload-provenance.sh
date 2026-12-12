@@ -39,7 +39,6 @@ case "$commit" in
     *-dirty) fail "the app in $ipa was built from ${commit%-dirty} with changes that were not committed. Commit them, then build again." ;;
 esac
 printf '%s\n' "$commit" | grep -Eqx '[0-9a-f]{40}' || fail "the app in $ipa names \"$commit\", which is not a commit"
-git cat-file -e "$commit^{commit}" 2> /dev/null || fail "$commit, which the app in $ipa names, is not in this repository"
 
 # The commit the tag names on GitHub, if any: none, this commit (an upload being tagged again), or another. An answer
 # that could not be had stops the script, and never passes for "none".
@@ -51,40 +50,56 @@ remote_tag() {
         END { print (peeled != "" ? peeled : direct) }'
 }
 
-# The commit a local tag of that name names, if any.
+# An existing tag occupies its name even when it points to a tree or blob.
 local_tag() {
-    git rev-parse --quiet --verify "refs/tags/$tag^{commit}" || true
+    if git show-ref --exists "refs/tags/$tag" 2>/dev/null; then
+        git rev-parse --verify "refs/tags/$tag^{}"
+    else
+        [ "$?" -eq 2 ]  # Only a missing ref means the name is free.
+    fi
 }
 
 case "$command" in
 check)
-    # Pruned, so that a branch deleted on GitHub does not count, and only origin's branches count.
-    git fetch --quiet --prune origin || fail "could not read GitHub, to see whether $commit is there"
-    [ -n "$(git branch --remotes --list 'origin/*' --contains "$commit")" ] ||
-        fail "$commit is not on GitHub. Push it, then upload: the tag must name a commit others can read."
+    # Check only the advertised branch tips. Fetch their history without
+    # writing FETCH_HEAD, tags, or any configured remote-tracking refs.
+    git ls-remote --heads origin > "$work/branches" || fail "could not read origin's branches"
+    cut -f1 "$work/branches" > "$work/tips"
+    [ -s "$work/tips" ] || fail "origin has no branches"
+    git fetch --quiet --no-prune --no-tags --no-write-fetch-head --refmap= --stdin origin < "$work/tips" ||
+        fail "could not fetch origin's branch history"
+    [ "$(git cat-file -t "$commit" 2>/dev/null)" = commit ] || fail "$commit is not a commit in this repository"
+    pushed=false
+    while read -r tip; do
+        if git merge-base --is-ancestor "$commit" "$tip"; then pushed=true; break; fi
+    done < "$work/tips"
+    [ "$pushed" = true ] || fail "$commit is not on GitHub. Push it before uploading."
     on=$(remote_tag) || fail "could not read GitHub's tags"
     [ -z "$on" ] || [ "$on" = "$commit" ] || fail "$tag already names $on on GitHub, not $commit. Raise the build number."
-    mine=$(local_tag)
+    mine=$(local_tag) || fail "could not read the local tag $tag"
     [ -z "$mine" ] || [ "$mine" = "$commit" ] ||
         fail "a local tag $tag already names $mine, not $commit. Delete it (git tag -d $tag) or raise the build number."
     echo "$tag"
     ;;
 tag)
-    recover="the upload went to Apple, but $commit was not tagged $tag. Tag it with: git tag -a -m 'Sorello for iPhone $version ($build)' $tag $commit && git push origin refs/tags/$tag"
+    recover="the upload went to Apple, but $commit was not tagged $tag. Tag it with: git tag -a -m 'Sorello for iPhone $version ($build)' $tag $commit && git push --no-follow-tags origin refs/tags/$tag:refs/tags/$tag"
+    [ "$(git cat-file -t "$commit" 2>/dev/null)" = commit ] || fail "$recover"
     on=$(remote_tag) || fail "$recover"
     if [ "$on" = "$commit" ]; then
         echo "$commit is already tagged $tag"
         exit 0
     fi
-    mine=$(local_tag)
+    mine=$(local_tag) || fail "$recover"
     if [ -z "$mine" ]; then
         git tag --annotate --message "Sorello for iPhone $version ($build), uploaded to App Store Connect" "$tag" "$commit" ||
             fail "$recover"
     elif [ "$mine" != "$commit" ]; then
         fail "a local tag $tag already names $mine, not $commit. $recover"
     fi
-    git push --quiet origin "refs/tags/$tag" ||
-        fail "the upload went to Apple, but the tag was not pushed. Push it with: git push origin refs/tags/$tag"
+    git push --quiet --no-follow-tags origin "refs/tags/$tag:refs/tags/$tag" ||
+        fail "the upload went to Apple, but the tag was not pushed. Push it with: git push --no-follow-tags origin refs/tags/$tag:refs/tags/$tag"
+    on=$(remote_tag) && [ "$on" = "$commit" ] ||
+        fail "Apple accepted the upload but origin did not confirm $tag at $commit. Verify the tag on origin."
     echo "Tagged $commit $tag"
     ;;
 esac
