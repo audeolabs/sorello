@@ -265,34 +265,8 @@ final class CoreMLSpeechModel: SpeechModel {
     }
 
     func decode(_ projection: Projection, offset: Int, bias: BiasGraph?, check: () throws -> Void) throws -> [HeardWord] {
-        let f = projection.buffer
-        let hidden = NativeWeights.hidden, outputs = NativeWeights.outputs
-        var h = [Float](repeating: 0, count: 2 * hidden), c = h
-        var g = [Float](repeating: 0, count: hidden), z = g
-        let logits = FloatBuffer(count: outputs)
-        let tokens: [DecodedToken]
-        if let bias {
-            tokens = try SpeechCore.decode(length: projection.frames, bias: bias, predict: { token in
-                math.predict(token, h: &h, c: &c, g: &g)
-            }, joint: { frame in
-                let decision = math.joint(f: f.pointer + frame * hidden, g: &g, z: &z, logits: logits.pointer)
-                guard UnsafeBufferPointer(start: logits.pointer, count: outputs).allSatisfy(\.isFinite) else {
-                    throw TranscriptionError.invalidModelOutput
-                }
-                return (UnsafePointer(logits.pointer), decision.0, decision.1)
-            }, check: check)
-        } else {
-            // No dictionary: exactly the unbiased decoding path.
-            tokens = try SpeechCore.decode(length: projection.frames, predict: { token in
-                math.predict(token, h: &h, c: &c, g: &g)
-            }, joint: { frame in
-                let decision = math.joint(f: f.pointer + frame * hidden, g: &g, z: &z, logits: logits.pointer)
-                guard UnsafeBufferPointer(start: logits.pointer, count: outputs).allSatisfy(\.isFinite) else {
-                    throw TranscriptionError.invalidModelOutput
-                }
-                return decision
-            }, check: check)
-        }
+        let tokens = try math.decode(frames: projection.frames, projection: projection.buffer.pointer,
+                                     bias: bias, check: check)
         return try SpeechCore.words(tokens, vocabulary: vocabulary, offset: offset)
     }
 }

@@ -518,6 +518,370 @@ struct CoreTests {
         #expect(throws: TranscriptionError.invalidModelFile) { try NativeWeights(blob: badBlob) }
     }
 
+    /// Shared deterministic synthetic decoder/joint tensors (filled via vDSP so debug-mode setup takes milliseconds
+    /// rather than starving parallel tests) with distinct per-token embedding rows so incorrect cache lookups cannot
+    /// accidentally alias another token's row.
+    private static let sharedSyntheticTensors: [String: [Float]] = {
+        let h = NativeWeights.hidden, g = 4 * h, d = NativeWeights.dModel
+        let v = NativeWeights.vocabPlusBlank, o = NativeWeights.outputs
+        // Base deterministic pseudo-random tile (4096 floats, fast even in -Onone).
+        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+        var tile = [Float](repeating: 0, count: 4096)
+        for i in 0..<tile.count {
+            state ^= state << 13; state ^= state >> 7; state ^= state << 17
+            tile[i] = Float(Int(state & 0xFFFF) - 32768) / 32768.0
+        }
+        func fill(_ count: Int, scale: Float, salt: Int) -> [Float] {
+            var out = [Float](repeating: 0, count: count)
+            tile.withUnsafeBufferPointer { tp in
+                out.withUnsafeMutableBufferPointer { op in
+                    guard let tBase = tp.baseAddress, let oBase = op.baseAddress else { return }
+                    var offset = 0
+                    var block = 0
+                    while offset < count {
+                        let start = (salt &* 131 &+ block &* 257) & 2047
+                        let take = min(count - offset, 2048)
+                        var s = scale * (block & 1 == 0 ? 1 : -1)
+                        var bias: Float = 0
+                        vDSP_vsmsa(tBase + start, 1, &s, &bias, oBase + offset, 1, vDSP_Length(take))
+                        offset += take
+                        block += 1
+                    }
+                }
+            }
+            return out
+        }
+        // Distinct embedding row per token: each row gets a unique offset and affine transform via vDSP.
+        var embed = [Float](repeating: 0, count: v * h)
+        tile.withUnsafeBufferPointer { tp in
+            embed.withUnsafeMutableBufferPointer { ep in
+                guard let tBase = tp.baseAddress, let eBase = ep.baseAddress else { return }
+                for token in 0..<(v - 1) {
+                    let start = (token &* 97) & 2047
+                    var s = Float(0.05 + Double(token % 37) * 0.004) * (token & 1 == 0 ? 1 : -1)
+                    var bias = Float(token - 512) * 1e-4
+                    vDSP_vsmsa(tBase + start, 1, &s, &bias, eBase + token * h, 1, vDSP_Length(h))
+                }
+            }
+        }
+        var defaultOutB = fill(o, scale: 0.5, salt: 115)
+        // Prefer duration bin 1 so synthetic decodes visit many frames and emit repeating tokens.
+        defaultOutB[1025] = -2; defaultOutB[1026] = 2; defaultOutB[1027] = -1; defaultOutB[1028] = -2; defaultOutB[1029] = -3
+        return [
+            "decoder.prediction.embed.weight": embed,
+            "decoder.prediction.dec_rnn.lstm.weight_ih_l0": fill(g * h, scale: 0.05, salt: 102),
+            "decoder.prediction.dec_rnn.lstm.weight_hh_l0": fill(g * h, scale: 0.05, salt: 103),
+            "decoder.prediction.dec_rnn.lstm.bias_ih_l0": fill(g, scale: 0.05, salt: 104),
+            "decoder.prediction.dec_rnn.lstm.bias_hh_l0": fill(g, scale: 0.05, salt: 105),
+            "decoder.prediction.dec_rnn.lstm.weight_ih_l1": fill(g * h, scale: 0.05, salt: 106),
+            "decoder.prediction.dec_rnn.lstm.weight_hh_l1": fill(g * h, scale: 0.05, salt: 107),
+            "decoder.prediction.dec_rnn.lstm.bias_ih_l1": fill(g, scale: 0.05, salt: 108),
+            "decoder.prediction.dec_rnn.lstm.bias_hh_l1": fill(g, scale: 0.05, salt: 109),
+            "joint.enc.weight": fill(h * d, scale: 0.05, salt: 110),
+            "joint.enc.bias": fill(h, scale: 0.05, salt: 111),
+            "joint.pred.weight": fill(h * h, scale: 0.05, salt: 112),
+            "joint.pred.bias": fill(h, scale: 0.05, salt: 113),
+            "joint.joint_net.2.weight": fill(o * h, scale: 0.05, salt: 114),
+            "joint.joint_net.2.bias": defaultOutB,
+        ]
+    }()
+
+    /// Bounded token-projection memoization (including distinct rows, >64 tokens, eviction, and cache wipe), initial
+    /// blank-state reuse, and row-sharded parallel decoding must match uncached single-threaded decoding across
+    /// repeated calls, dictionary bias, and mid-decode cancellation.
+    @Test func nativeMathDecodeParityAndCacheEviction() throws {
+        let h = NativeWeights.hidden, o = NativeWeights.outputs
+        let weights = try NativeWeights(tensors: Self.sharedSyntheticTensors)
+
+        // 1. Direct predict() bit-for-bit parity across eviction + revisit of displaced tokens, >64 simultaneously
+        //    cached entries, cache clear, and blank token.
+        let uncached = NativeMath(weights, cacheCapacity: 0, maxThreads: 1)
+        let smallCache = NativeMath(weights, cacheCapacity: 3, maxThreads: 1)
+        let fullCache = NativeMath(weights, cacheCapacity: NativeMath.defaultCacheCapacity, maxThreads: 1)
+        var hRef = [Float](repeating: 0, count: 2 * h), cRef = hRef, gRef = [Float](repeating: 0, count: h)
+        var hSmall = hRef, cSmall = cRef, gSmall = gRef
+        var hFull = hRef, cFull = cRef, gFull = gRef
+        // Phase A: fill smallCache (cap 3) with [5, 12, 99], heat 5 & 12 to freq 3, evict 99 with [200, 200] (freq 2 > 1),
+        // then immediately revisit displaced token 99 (catching any missing reverse-map invalidation) and cached tokens.
+        var tokenSeq = [1024, 5, 12, 99, 5, 5, 12, 12, 200, 200, 99, 5, 12, 200, 99, 1024]
+        // Phase B: populate >64 (72) distinct tokens simultaneously in fullCache BEFORE clearing, revisit entries above
+        // slot 64, then clear both caches and revisit again.
+        for tok in 0..<72 { tokenSeq.append(tok) }
+        tokenSeq.append(contentsOf: [0, 35, 65, 71])
+        let clearStep = tokenSeq.count
+        tokenSeq.append(contentsOf: [0, 5, 65, 71, 99, 1024])
+        for (step, token) in tokenSeq.enumerated() {
+            if step == clearStep {
+                let smallBefore = smallCache.tokenCacheSnapshot
+                let fullBefore = fullCache.tokenCacheSnapshot
+                #expect(smallBefore.count == 3 && smallBefore.hasStorage && smallBefore.anySlotMapped && smallBefore.anyFrequencyNonZero,
+                        "smallCache must be populated before clearTokenCache()")
+                #expect(fullBefore.count > 64 && fullBefore.hasStorage && fullBefore.anySlotMapped && fullBefore.anyFrequencyNonZero,
+                        "fullCache must hold >64 populated entries before clearTokenCache()")
+                smallCache.clearTokenCache()
+                fullCache.clearTokenCache()
+                let smallAfter = smallCache.tokenCacheSnapshot
+                let fullAfter = fullCache.tokenCacheSnapshot
+                #expect(smallAfter.count == 0 && !smallAfter.hasStorage && !smallAfter.anySlotMapped && !smallAfter.anyFrequencyNonZero,
+                        "smallCache storage, slot maps, and frequencies must all be wiped by clearTokenCache()")
+                #expect(fullAfter.count == 0 && !fullAfter.hasStorage && !fullAfter.anySlotMapped && !fullAfter.anyFrequencyNonZero,
+                        "fullCache storage, slot maps, and frequencies must all be wiped by clearTokenCache()")
+            }
+            uncached.predict(token, h: &hRef, c: &cRef, g: &gRef)
+            smallCache.predict(token, h: &hSmall, c: &cSmall, g: &gSmall)
+            fullCache.predict(token, h: &hFull, c: &cFull, g: &gFull)
+            #expect(zip(gRef, gSmall).allSatisfy { $0.bitPattern == $1.bitPattern }, "smallCache predict mismatch at \(step)")
+            #expect(zip(hRef, hSmall).allSatisfy { $0.bitPattern == $1.bitPattern }, "smallCache h mismatch at \(step)")
+            #expect(zip(cRef, cSmall).allSatisfy { $0.bitPattern == $1.bitPattern }, "smallCache c mismatch at \(step)")
+            #expect(zip(gRef, gFull).allSatisfy { $0.bitPattern == $1.bitPattern }, "fullCache predict mismatch at \(step)")
+        }
+
+        // 2. Full decode() parity across cache capacities, thread counts (including fused 0-cap 4T), bias, and cancel.
+        let frameCount = 6
+        let projection = FloatBuffer(count: frameCount * h)
+        for t in 0..<frameCount {
+            for k in 0..<h {
+                projection.pointer[t * h + k] = Float(((t &* 31 &+ k &* 7) % 41) - 20) * 0.05
+            }
+        }
+        func referenceDecode(bias: BiasGraph?) throws -> [DecodedToken] {
+            var hBuf = [Float](repeating: 0, count: 2 * h), cBuf = hBuf
+            var gBuf = [Float](repeating: 0, count: h), zBuf = gBuf
+            let logits = FloatBuffer(count: o)
+            if let bias {
+                return try SpeechCore.decode(length: frameCount, bias: bias, predict: { token in
+                    uncached.predict(token, h: &hBuf, c: &cBuf, g: &gBuf)
+                }, joint: { frame in
+                    let decision = uncached.joint(f: projection.pointer + frame * h, g: &gBuf, z: &zBuf, logits: logits.pointer)
+                    guard UnsafeBufferPointer(start: logits.pointer, count: o).allSatisfy(\.isFinite) else {
+                        throw TranscriptionError.invalidModelOutput
+                    }
+                    return (UnsafePointer(logits.pointer), decision.0, decision.1)
+                }, check: {})
+            }
+            return try SpeechCore.decode(length: frameCount, predict: { token in
+                uncached.predict(token, h: &hBuf, c: &cBuf, g: &gBuf)
+            }, joint: { frame in
+                let decision = uncached.joint(f: projection.pointer + frame * h, g: &gBuf, z: &zBuf, logits: logits.pointer)
+                guard UnsafeBufferPointer(start: logits.pointer, count: o).allSatisfy(\.isFinite) else {
+                    throw TranscriptionError.invalidModelOutput
+                }
+                return decision
+            }, check: {})
+        }
+
+        let expectedUnbiased = try referenceDecode(bias: nil)
+        let firstToken = try #require(expectedUnbiased.first, "Synthetic projection must emit tokens")
+        let bias = try BiasGraph(phrases: [([7, 13], 3.0), ([42], 2.5), ([firstToken.id, 99], 4.0)], tokens: 1024)
+        let expectedBiased = try referenceDecode(bias: bias)
+
+        for (cap, threads) in [(0, 1), (0, 4), (2, 1), (2, 2), (NativeMath.defaultCacheCapacity, 4)] {
+            let candidate = NativeMath(weights, cacheCapacity: cap, maxThreads: threads)
+            let gotUnbiased1 = try candidate.decode(frames: frameCount, projection: projection.pointer, bias: nil, check: {})
+            #expect(gotUnbiased1 == expectedUnbiased, "Unbiased mismatch cap=\(cap) threads=\(threads) pass=0")
+            #expect(candidate.decodeScratchIsZeroed, "Reusable decode scratch must be wiped on return")
+            let afterNormal = candidate.tokenCacheSnapshot
+            #expect(afterNormal.count == 0 && !afterNormal.hasStorage && !afterNormal.anySlotMapped && !afterNormal.anyFrequencyNonZero,
+                    "Token cache must be wiped and released as decode() returns")
+            let gotUnbiased2 = try candidate.decode(frames: frameCount, projection: projection.pointer, bias: nil, check: {})
+            #expect(gotUnbiased2 == expectedUnbiased, "Unbiased mismatch cap=\(cap) threads=\(threads) pass=1")
+            let gotBiased = try candidate.decode(frames: frameCount, projection: projection.pointer, bias: bias, check: {})
+            #expect(gotBiased == expectedBiased, "Biased mismatch cap=\(cap) threads=\(threads)")
+            // Mid-decode cancellation after at least one non-blank emission has populated recurrent state, logits,
+            // and the token cache must wipe scratch buffers and the token cache automatically on throw, and remain
+            // reusable on the next call.
+            var checks = 0
+            var sawPopulatedCache = false
+            #expect(throws: CancellationError.self) {
+                _ = try candidate.decode(frames: frameCount, projection: projection.pointer, bias: nil, check: {
+                    checks += 1
+                    if candidate.tokenCacheSnapshot.count > 0 { sawPopulatedCache = true }
+                    // Check 1 is decode entry, check 2 precedes frame 0's joint; wait until after a non-blank token
+                    // has been predicted and (when cap > 0) admitted to the cache.
+                    if checks >= 4 && (cap == 0 || sawPopulatedCache) {
+                        throw CancellationError()
+                    }
+                })
+            }
+            #expect(checks >= 4, "Cancellation test must run past initial blank and at least one non-blank step")
+            if cap > 0 {
+                #expect(sawPopulatedCache, "Non-blank emission must have populated cache before cancel")
+            }
+            #expect(candidate.decodeScratchIsZeroed, "Reusable decode scratch must be wiped on cancellation")
+            let afterCancelSnap = candidate.tokenCacheSnapshot
+            #expect(afterCancelSnap.count == 0 && !afterCancelSnap.hasStorage && !afterCancelSnap.anySlotMapped && !afterCancelSnap.anyFrequencyNonZero,
+                    "Token cache must be wiped and released automatically on cancellation")
+            let afterCancel = try candidate.decode(frames: frameCount, projection: projection.pointer, bias: nil, check: {})
+            #expect(afterCancel == expectedUnbiased, "Decode after cancellation must match cap=\(cap) threads=\(threads)")
+        }
+    }
+
+    /// SIMD joint must preserve first-maximum tie-breaking across SIMD4 lanes, blank 1024, and duration bins, and
+    /// must reject NaN/Inf whether they originate in encoder projections (`f`), prediction state (`g`), or output
+    /// biases (`logits`).
+    @Test func nativeMathJointTieBreakingAndNonFiniteDetection() throws {
+        let h = NativeWeights.hidden, g = 4 * h, d = NativeWeights.dModel
+        let v = NativeWeights.vocabPlusBlank, o = NativeWeights.outputs
+        var tensors = Self.sharedSyntheticTensors
+
+        // 1. NaN and +Inf in encoder projection `f` must NOT be masked by ReLU and must throw invalidModelOutput.
+        let regularMath = NativeMath(try NativeWeights(tensors: tensors), cacheCapacity: 0, maxThreads: 2)
+        for badValue in [Float.nan, Float.infinity] {
+            let badProjection = FloatBuffer(count: h)
+            badProjection.pointer[17] = badValue
+            #expect(throws: TranscriptionError.invalidModelOutput) {
+                _ = try regularMath.decode(frames: 1, projection: badProjection.pointer, bias: nil, check: {})
+            }
+        }
+
+        // 2. NaN in prediction output `g` (via predB) must NOT be masked by ReLU and must throw invalidModelOutput.
+        var badPredTensors = tensors
+        var badPredB = badPredTensors["joint.pred.bias"]!
+        badPredB[5] = .nan
+        badPredTensors["joint.pred.bias"] = badPredB
+        let badPredMath = NativeMath(try NativeWeights(tensors: badPredTensors), cacheCapacity: 0, maxThreads: 1)
+        let cleanProjection = FloatBuffer(count: h)
+        #expect(throws: TranscriptionError.invalidModelOutput) {
+            _ = try badPredMath.decode(frames: 1, projection: cleanProjection.pointer, bias: nil, check: {})
+        }
+
+        // 3. First-maximum tie-breaking and boundary-index non-finite logit checks via patched zero-outW blob.
+        tensors["joint.joint_net.2.weight"] = [Float](repeating: 0, count: o * h)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("DecodeContracts-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var templateBlob = Data()
+        var templateEntries: [[String: Any]] = []
+        var outBOffset = 0
+        let orderedNames: [(String, [Int])] = [
+            ("decoder.prediction.embed.weight", [v, h]),
+            ("decoder.prediction.dec_rnn.lstm.weight_ih_l0", [g, h]),
+            ("decoder.prediction.dec_rnn.lstm.weight_hh_l0", [g, h]),
+            ("decoder.prediction.dec_rnn.lstm.bias_ih_l0", [g]),
+            ("decoder.prediction.dec_rnn.lstm.bias_hh_l0", [g]),
+            ("decoder.prediction.dec_rnn.lstm.weight_ih_l1", [g, h]),
+            ("decoder.prediction.dec_rnn.lstm.weight_hh_l1", [g, h]),
+            ("decoder.prediction.dec_rnn.lstm.bias_ih_l1", [g]),
+            ("decoder.prediction.dec_rnn.lstm.bias_hh_l1", [g]),
+            ("joint.enc.weight", [h, d]), ("joint.enc.bias", [h]),
+            ("joint.pred.weight", [h, h]), ("joint.pred.bias", [h]),
+            ("joint.joint_net.2.weight", [o, h]), ("joint.joint_net.2.bias", [o]),
+        ]
+        for (name, shape) in orderedNames {
+            let offset = templateBlob.count
+            if name == "joint.joint_net.2.bias" { outBOffset = offset }
+            let values = tensors[name]!
+            values.withUnsafeBytes { templateBlob.append(contentsOf: $0) }
+            templateEntries.append(["name": name, "shape": shape, "offset": offset, "bytes": values.count * 4])
+        }
+        let dummySHA = String(repeating: "a", count: 64)
+        let templateManifest = try JSONSerialization.data(withJSONObject: [
+            "file": "decoder_joint.f32bin", "sha256": dummySHA, "tensors": templateEntries,
+        ])
+        func makeZeroOutWeightsFast(outB: [Float]) throws -> NativeWeights {
+            var patched = templateBlob
+            outB.withUnsafeBytes { raw in
+                patched.replaceSubrange(outBOffset..<(outBOffset + o * 4), with: raw)
+            }
+            let blob = try NativeBlob(json: templateManifest, preloadedBlob: patched, preloadedFile: "decoder_joint.f32bin",
+                                      manifestSHA256: dummySHA, directory: directory)
+            return try NativeWeights(blob: blob)
+        }
+
+        for (tieIndices, expectedTok, expectedDur) in [
+            ([0, 1, 2, 3, 1025, 1026], 0, 0),
+            ([3, 4, 7, 1024, 1027, 1029], 3, 2),
+            ([513, 514, 1023, 1024, 1028, 1029], 513, 3),
+            ([1024, 1029], 1024, 4),
+        ] as [([Int], Int, Int)] {
+            var tieB = [Float](repeating: -10, count: o)
+            for idx in tieIndices { tieB[idx] = 5 }
+            let tieMath = NativeMath(try makeZeroOutWeightsFast(outB: tieB), cacheCapacity: 0, maxThreads: 1)
+            let zeroF = [Float](repeating: 0, count: h)
+            var gTmp = zeroF, zTmp = zeroF
+            let logitsTmp = FloatBuffer(count: o)
+            let decision = tieMath.joint(f: zeroF, g: &gTmp, z: &zTmp, logits: logitsTmp.pointer)
+            #expect(decision == (expectedTok, expectedDur), "First-max tie break failed for \(tieIndices)")
+        }
+
+        for (badIndex, badValue) in [
+            (0, Float.nan), (3, Float.infinity), (511, -Float.infinity),
+            (1023, Float.nan), (1024, Float.infinity), (1025, Float.nan), (1029, -Float.infinity),
+        ] {
+            var badB = [Float](repeating: 0, count: o)
+            badB[badIndex] = badValue
+            let badMath = NativeMath(try makeZeroOutWeightsFast(outB: badB), cacheCapacity: 0, maxThreads: 2)
+            #expect(throws: TranscriptionError.invalidModelOutput) {
+                _ = try badMath.decode(frames: 1, projection: cleanProjection.pointer, bias: nil, check: {})
+            }
+        }
+
+        // 4. Recurrent negative-tail sigmoid preservation: `sigmoid(-20) ≈ 2.06e-9` must not flush to zero, because
+        //    recurrent amplification can change emitted tokens over 30 frames (switching from token 1 to token 2).
+        var tailTensors: [String: [Float]] = [
+            "decoder.prediction.embed.weight": [Float](repeating: 0, count: v * h),
+            "decoder.prediction.dec_rnn.lstm.weight_ih_l0": [Float](repeating: 0, count: g * h),
+            "decoder.prediction.dec_rnn.lstm.weight_hh_l0": [Float](repeating: 0, count: g * h),
+            "decoder.prediction.dec_rnn.lstm.bias_ih_l0": [Float](repeating: 0, count: g),
+            "decoder.prediction.dec_rnn.lstm.bias_hh_l0": [Float](repeating: 0, count: g),
+            "decoder.prediction.dec_rnn.lstm.weight_ih_l1": [Float](repeating: 0, count: g * h),
+            "decoder.prediction.dec_rnn.lstm.weight_hh_l1": [Float](repeating: 0, count: g * h),
+            "decoder.prediction.dec_rnn.lstm.bias_ih_l1": [Float](repeating: 0, count: g),
+            "decoder.prediction.dec_rnn.lstm.bias_hh_l1": [Float](repeating: 0, count: g),
+            "joint.enc.weight": [Float](repeating: 0, count: h * d),
+            "joint.enc.bias": [Float](repeating: 0, count: h),
+            "joint.pred.weight": [Float](repeating: 0, count: h * h),
+            "joint.pred.bias": [Float](repeating: 0, count: h),
+            "joint.joint_net.2.weight": [Float](repeating: 0, count: o * h),
+            "joint.joint_net.2.bias": [Float](repeating: 0, count: o),
+        ]
+        tailTensors["decoder.prediction.dec_rnn.lstm.bias_ih_l1"]![0] = -20
+        tailTensors["decoder.prediction.dec_rnn.lstm.bias_ih_l1"]![2 * h] = 1
+        tailTensors["decoder.prediction.dec_rnn.lstm.weight_hh_l1"]![(2 * h + 1) * h + 0] = 1
+        tailTensors["decoder.prediction.dec_rnn.lstm.weight_hh_l1"]![(2 * h + 1) * h + 1] = 8
+        tailTensors["joint.pred.weight"]![0 * h + 1] = 1
+        tailTensors["joint.joint_net.2.weight"]![2 * h + 0] = 1
+        tailTensors["joint.joint_net.2.bias"]![1026] = 1
+        tailTensors["joint.joint_net.2.bias"]![1] = 0.1
+        let tailMath = NativeMath(try NativeWeights(tensors: tailTensors), cacheCapacity: 4, maxThreads: 2)
+        let zeroFrames = FloatBuffer(count: 30 * h)
+        let tailDecoded = try tailMath.decode(frames: 30, projection: zeroFrames.pointer, bias: nil, check: {})
+        #expect(tailDecoded.count == 30)
+        #expect(tailDecoded.first?.id == 1)
+        #expect(tailDecoded.contains { $0.id == 2 }, "Negative-tail sigmoid(-20) must amplify into token 2")
+        #expect(tailDecoded.last?.id == 2)
+    }
+
+    /// Dropping the last reference to a `NativeMath` with active worker threads must deinitialize immediately and
+    /// join all worker threads without self-retention leaks; thread-count resolution must enforce platform ceilings
+    /// across all fallback paths.
+    @Test func nativeMathWorkerPoolTeardown() throws {
+        // Platform thread-count ceiling contract (2 on iPhone even when perf-core sysctl is unavailable, 4 on Mac).
+        #expect(NativeMath.resolveThreadCount(perfCores: 2, physicalCPUs: 6, activeProcessors: 6, platformLimit: 2) == 2)
+        #expect(NativeMath.resolveThreadCount(perfCores: nil, physicalCPUs: 6, activeProcessors: 6, platformLimit: 2) == 2)
+        #expect(NativeMath.resolveThreadCount(perfCores: 0, physicalCPUs: 0, activeProcessors: 6, platformLimit: 2) == 2)
+        #expect(NativeMath.resolveThreadCount(perfCores: 12, physicalCPUs: 18, activeProcessors: 18, platformLimit: 4) == 4)
+        #expect(NativeMath.resolveThreadCount(perfCores: nil, physicalCPUs: 2, activeProcessors: 4, platformLimit: 4) == 2)
+        #expect(NativeMath.resolveThreadCount(perfCores: 0, physicalCPUs: 0, activeProcessors: 0, platformLimit: 4) == 1)
+
+        let h = NativeWeights.hidden
+        let weights = try NativeWeights(tensors: Self.sharedSyntheticTensors)
+        let projection = FloatBuffer(count: 4 * h)
+        weak var weakMath: NativeMath?
+        var stats: DecoderWorkerStats?
+        try {
+            let math = NativeMath(weights, cacheCapacity: 4, maxThreads: 3)
+            weakMath = math
+            _ = try math.decode(frames: 4, projection: projection.pointer, bias: nil, check: {})
+            stats = math.workerPoolStats
+            #expect(weakMath != nil)
+        }()
+        let observed = try #require(stats)
+        #expect(weakMath == nil, "Worker threads must not retain NativeMath or its pool past teardown")
+        #expect(observed.started == 2, "Expected 2 worker threads to start for maxThreads=3")
+        #expect(observed.exited == 2, "Every started worker thread must have exited before teardown returns")
+    }
+
     /// Model verification hashes files in bounded reads; the digest must match hashing the whole file at once.
     @Test func streamingDigest() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

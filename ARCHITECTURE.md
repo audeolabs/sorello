@@ -434,12 +434,20 @@ tuned there:
   and an Accelerate TDT decoder. English only. The decoder and joint
   weights (`decoder_joint.f32bin`) are read in place from a single
   contiguous buffer rather than copied per tensor or pre-expanded into
-  derived tables. Under `.everyFile` (every Mac load and any directory
-  outside the iPhone app's bundle) that buffer is owned bytes read once
-  and hashed, so later edits or truncation on disk cannot alter or fault
-  inference; for the iPhone app's read-only, code-signed carried bundle
-  (`.signedAppBundle`, section 13) the file is memory-mapped read-only so
-  its pages stay clean and evictable.
+  derived tables; during a single decode call, the decoder lazily
+  memoizes a small bounded cache of hot token input projections (up to
+  96 entries, < 1 MB) and keeps only the weight-only initial blank state
+  (12.8 KB) plus ~30 KB of reusable recurrent/logit scratch buffers
+  across calls. As each decode call exits (including cancellation or
+  error), the token cache is wiped and released and the reusable scratch
+  buffers are zeroed, so no spoken-token state ever persists between
+  calls. Under `.everyFile`
+  (every Mac load and any directory outside the iPhone app's bundle) that
+  buffer is owned bytes read once and hashed, so later edits or
+  truncation on disk cannot alter or fault inference; for the iPhone
+  app's read-only, code-signed carried bundle (`.signedAppBundle`,
+  section 13) the file is memory-mapped read-only so its pages stay clean
+  and evictable.
 - Where the encoder runs is read from the hardware once, when the engine
   is made (`MLComputeDevice.allComputeDevices`), never from the
   architecture the app was built for. On a Mac with a Neural Engine it
@@ -453,8 +461,15 @@ tuned there:
   `sorello-transcribe --cpu` and `Sorello --self-test --cpu` force the
   fallback, so it can be proved on any Mac.
 - `SpeechEngine` is an actor with its own serial executor. Model loading,
-  warm-up and every prediction run there, one at a time. `append` on a
-  stream never waits for model work.
+  warm-up and every prediction run there, one at a time. Inside a single
+  decode call, `NativeMath` fans row-sharded BLAS matrix-vector
+  multiplies across a private work-stealing worker pool sized to the
+  machine's performance cores and bounded by the platform ceiling (up to
+  4 threads on a Mac, capped at 2 on an iPhone across all fallback
+  paths), created lazily on the first decode, woken for the call with a
+  brief bounded spin before blocking on condition variables, parked on
+  exit so idle CPU is zero, and joined when the model tears down.
+  `append` on a stream never waits for model work.
 - The model is loaded from the store,
   `Application Support/<bundle id>/Models/<hash>`, one directory named by
   the SHA-256 of the model's manifest, because
@@ -1885,7 +1900,12 @@ and ship it. This section holds what concerns both apps.
   tensors against their shapes and bounds, as on the Mac. Because the
   signed bundle is read-only, `decoder_joint.f32bin` is memory-mapped
   read-only and read in place by Accelerate so its pages stay clean and
-  evictable. A directory
+  evictable. On an iPhone (host app and keyboard dictation experiment),
+  the decoder's private worker pool caps at the device's performance-core
+  count (2 threads: caller plus 1 worker), stays parked between decodes,
+  joins cleanly when the engine is released, and wipes and releases its
+  transient token-projection cache while zeroing its reusable scratch
+  buffers as each decode call exits. A directory
   outside the app's bundle is hashed in full, and so is every bundle
   when the iPhone app runs on a Mac. The trust rests on the signed,
   read-only bundle of a device or App Store build: a simulator's app,

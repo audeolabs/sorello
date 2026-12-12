@@ -17,8 +17,8 @@ public final class BiasGraph: Sendable {
     public static let root = 0
 
     private struct Edge: Sendable {
-        let token: Int
-        let child: Int
+        let token: Int32
+        let child: Int32
         let bonus: Float
     }
 
@@ -36,9 +36,11 @@ public final class BiasGraph: Sendable {
 
     var isEmpty: Bool { fail.count == 1 }
 
-    /// Builds the trie from token sequences. Throws if any phrase is empty, has a token outside `0..<tokens`, or a
-    /// strength that is not finite and positive.
+    /// Builds the trie from token sequences. Throws if `tokens` is outside `0...Int32.max`, the trie exceeds
+    /// `Int32.max` states, or any phrase is empty, has a token outside `0..<tokens`, or has a strength that is not
+    /// finite and positive.
     public init(phrases: [(tokens: [Int], strength: Float)], tokens: Int) throws(BiasGraphError) {
+        guard tokens >= 0, tokens <= Int(Int32.max) else { throw BiasGraphError() }
         self.tokens = tokens
         var children: [[Int: Int]] = [[:]]
         var depth = [0]
@@ -54,6 +56,7 @@ public final class BiasGraph: Sendable {
                 if let next = children[node][token] {
                     node = next
                 } else {
+                    guard children.count < Int(Int32.max) else { throw BiasGraphError() }
                     children.append([:])
                     depth.append(depth[node] + 1)
                     sigma.append(0)
@@ -89,7 +92,7 @@ public final class BiasGraph: Sendable {
         for node in 0..<stateCount {
             edgeStart[node] = edges.count
             for (token, child) in children[node].sorted(by: { $0.key < $1.key }) {
-                edges.append(Edge(token: token, child: child, bonus: bonus[child]))
+                edges.append(Edge(token: Int32(token), child: Int32(child), bonus: bonus[child]))
             }
         }
         edgeStart[stateCount] = edges.count
@@ -120,25 +123,30 @@ public final class BiasGraph: Sendable {
             guard token >= 0, token < rootChildren.count else { return 0 }
             return Int(rootChildren[token])
         }
+        guard token >= 0, token <= Int(Int32.max) else { return 0 }
+        let target = Int32(token)
         let start = edgeStart[state]
         let end = edgeStart[state + 1]
-        if end - start <= 8 {
-            var i = start
-            while i < end {
-                if edges[i].token == token { return edges[i].child }
-                i += 1
+        return edges.withUnsafeBufferPointer { edgePtr in
+            guard let base = edgePtr.baseAddress else { return 0 }
+            if end - start <= 8 {
+                var i = start
+                while i < end {
+                    if base[i].token == target { return Int(base[i].child) }
+                    i += 1
+                }
+                return 0
+            }
+            var lo = start
+            var hi = end
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let current = base[mid].token
+                if current == target { return Int(base[mid].child) }
+                if current < target { lo = mid + 1 } else { hi = mid }
             }
             return 0
         }
-        var lo = start
-        var hi = end
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2
-            let current = edges[mid].token
-            if current == token { return edges[mid].child }
-            if current < token { lo = mid + 1 } else { hi = mid }
-        }
-        return 0
     }
 
     /// `goto(state, token)` and the bonus for taking a non-blank token there. The blank keeps the state and earns
@@ -159,7 +167,7 @@ public final class BiasGraph: Sendable {
     public func biasedArgmax(state: Int, logits: UnsafePointer<Float>) -> Int {
         var unbiasedBest = 0
         var maxLogit = logits[0]
-        for index in 1...tokens {
+        for index in 1..<(tokens + 1) {
             let value = logits[index]
             if value > maxLogit {
                 unbiasedBest = index
@@ -175,24 +183,33 @@ public final class BiasGraph: Sendable {
     /// deepest transition on any token holding its largest bonus.
     public func biasedArgmax(state: Int, logits: UnsafePointer<Float>, unbiasedBest: Int) -> Int {
         precondition((0...tokens).contains(unbiasedBest), "unbiasedBest must be in 0...tokens")
+        precondition(state >= 0 && state < fail.count, "state out of range")
         var best = unbiasedBest
         var bestValue = Double(logits[best])
-        var node = state
-        while true {
-            let start = edgeStart[node]
-            let end = edgeStart[node + 1]
-            var i = start
-            while i < end {
-                let edge = edges[i]
-                let value = Double(logits[edge.token]) + Double(edge.bonus)
-                if value > bestValue || (value == bestValue && edge.token < best) {
-                    best = edge.token
-                    bestValue = value
+        edges.withUnsafeBufferPointer { edgePtr in
+            edgeStart.withUnsafeBufferPointer { startPtr in
+                fail.withUnsafeBufferPointer { failPtr in
+                    guard let edgeBase = edgePtr.baseAddress, let startBase = startPtr.baseAddress,
+                          let failBase = failPtr.baseAddress else { return }
+                    var node = state
+                    while true {
+                        var i = startBase[node]
+                        let end = startBase[node + 1]
+                        while i < end {
+                            let edge = edgeBase[i]
+                            let token = Int(edge.token)
+                            let value = Double(logits[token]) + Double(edge.bonus)
+                            if value > bestValue || (value == bestValue && token < best) {
+                                best = token
+                                bestValue = value
+                            }
+                            i += 1
+                        }
+                        if node == Self.root { break }
+                        node = failBase[node]
+                    }
                 }
-                i += 1
             }
-            if node == Self.root { break }
-            node = fail[node]
         }
         return best
     }
