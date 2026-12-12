@@ -184,8 +184,12 @@ public final class BiasGraph: Sendable {
     public func biasedArgmax(state: Int, logits: UnsafePointer<Float>, unbiasedBest: Int) -> Int {
         precondition((0...tokens).contains(unbiasedBest), "unbiasedBest must be in 0...tokens")
         precondition(state >= 0 && state < fail.count, "state out of range")
-        var best = unbiasedBest
-        var bestValue = Double(logits[best])
+        return bestTransition(state: state, logits: logits, best: unbiasedBest, value: Double(logits[unbiasedBest]))
+    }
+
+    func bestTransition(state: Int, logits: UnsafePointer<Float>, best initial: Int, value: Double) -> Int {
+        var best = initial
+        var bestValue = value
         edges.withUnsafeBufferPointer { edgePtr in
             edgeStart.withUnsafeBufferPointer { startPtr in
                 fail.withUnsafeBufferPointer { failPtr in

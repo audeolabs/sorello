@@ -158,11 +158,21 @@ public enum DictionarySuggestionFinder {
                               exhausted: ExhaustedCandidates = ExhaustedCandidates(),
                               now: () -> TimeInterval, isCancelled: () -> Bool,
                               decode: (DictionaryEntry) -> String?) -> CorrectionVerification {
+        verify(typed: typed, edited: edited, base: base, dictionary: dictionary, ignore: ignore, encoder: encoder,
+               exhausted: exhausted, now: now, isCancelled: isCancelled) { entry, _ in decode(entry) }
+    }
+
+    /// Gives a long-running decoder the same absolute deadline that guards acceptance.
+    package static func verify(typed: String, edited: String, base: String, dictionary: [DictionaryEntry],
+                               ignore: Set<DictionaryKey>, encoder: BPEEncoder?,
+                               exhausted: ExhaustedCandidates = ExhaustedCandidates(),
+                               now: () -> TimeInterval, isCancelled: () -> Bool,
+                               decode: (DictionaryEntry, TimeInterval) -> String?) -> CorrectionVerification {
         // Every candidate would be a new entry; a full dictionary could not take it, so nothing is offered (and
         // nothing is decoded).
         guard dictionary.count < DictionaryValidation.capacity else { return .unverified }
-        let start = now()
-        func withinBudget() -> Bool { !isCancelled() && now() - start < maxSeconds }
+        let deadline = now() + maxSeconds
+        func withinBudget() -> Bool { !isCancelled() && now() < deadline }
         let b = VerifyDecision.norms(base)
         // Pin P8: candidates that cannot be attempted (a replacement that does not map onto B) are dropped before
         // the cap, without decoding. Casing candidates need no audio and are not mapped.
@@ -183,7 +193,7 @@ public enum DictionarySuggestionFinder {
             for strength in VerifyDecision.strengths {
                 guard withinBudget() else { return .unverified }
                 // A decode error ends verification without a suggestion.
-                guard let decoded = decode(DictionaryEntry(text: candidate.surface, strength: strength)) else {
+                guard let decoded = decode(DictionaryEntry(text: candidate.surface, strength: strength), deadline) else {
                     return .unverified
                 }
                 // A result that arrives cancelled or past the deadline is discarded.

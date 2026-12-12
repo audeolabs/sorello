@@ -494,10 +494,9 @@ final class NativeWeights {
 }
 
 /// Bounded, lazily allocated frequency-aware cache for `bias0 + W_ih0 * embed[token]` (10 KB per entry).
-/// Used within a single `NativeMath.decode` call (one isolation domain only): allocates at most `capacity` slots on
-/// first admission (no transient reallocation spike) and wipes/releases its buffer on exit so no spoken tokens ever
-/// persist between decode calls.
-private final class TokenProjectionCache {
+/// One decode or one candidate search owns the cache on the engine executor. It allocates at most
+/// `capacity` slots on first admission and wipes its storage when that owner finishes.
+final class TokenProjectionCache {
     static let gateCount = 4 * NativeWeights.hidden
     static let vocabSize = NativeWeights.vocabPlusBlank - 1 // Blank (1024) has a zero embedding row.
     private static let gateBytes = gateCount * MemoryLayout<Float>.size
@@ -535,27 +534,24 @@ private final class TokenProjectionCache {
     }
 
     /// Wipes all written projections and token frequency metadata, releasing the backing buffer so no spoken tokens
-    /// linger in memory after a decode call exits.
+    /// linger in memory after a decode or search exits.
     func clear() {
         if let storage {
             if count > 0 {
-                memset(storage, 0, count * Self.gateBytes)
+                let bytes = count * Self.gateBytes
+                _ = memset_s(storage, bytes, 0, bytes)
             }
             storage.deallocate()
             self.storage = nil
         }
         count = 0
-        if capacity > 0 {
-            tokenToSlot.withUnsafeMutableBufferPointer { buf in
-                for i in 0..<buf.count { buf[i] = -1 }
-            }
-            tokenFreq.withUnsafeMutableBufferPointer { buf in
-                for i in 0..<buf.count { buf[i] = 0 }
-            }
-            slotToToken.withUnsafeMutableBufferPointer { buf in
-                for i in 0..<buf.count { buf[i] = -1 }
-            }
+        // These arrays can be about to deallocate. Keep the reset observable in optimized builds.
+        func reset(_ bytes: UnsafeMutableRawBufferPointer, to value: Int32) {
+            if let p = bytes.baseAddress { _ = memset_s(p, bytes.count, value, bytes.count) }
         }
+        tokenToSlot.withUnsafeMutableBytes { reset($0, to: 0xff) }
+        tokenFreq.withUnsafeMutableBytes { reset($0, to: 0) }
+        slotToToken.withUnsafeMutableBytes { reset($0, to: 0xff) }
     }
 
     private func ensureStorage() -> UnsafeMutablePointer<Float> {
@@ -790,7 +786,7 @@ final class NativeMath {
                     gates.withUnsafeMutableBufferPointer { gp in
                         guard let gatesPtr = gp.baseAddress, let bias0Ptr = b0.baseAddress,
                               let bias1Ptr = b1.baseAddress else { return }
-                        predictCore(token, h: hidden, c: c, g: output, gates: gatesPtr,
+                        predictCore(token, cache: tokenCache, h: hidden, c: c, g: output, gates: gatesPtr,
                                     pointers: p, bias0: bias0Ptr, bias1: bias1Ptr, pool: nil)
                     }
                 }
@@ -799,7 +795,8 @@ final class NativeMath {
     }
 
     @inline(__always)
-    private func predictCore(_ token: Int, h hidden: UnsafeMutablePointer<Float>, c: UnsafeMutablePointer<Float>,
+    private func predictCore(_ token: Int, cache: TokenProjectionCache,
+                             h hidden: UnsafeMutablePointer<Float>, c: UnsafeMutablePointer<Float>,
                              g output: UnsafeMutablePointer<Float>, gates: UnsafeMutablePointer<Float>,
                              pointers p: NativeWeights.Pointers, bias0: UnsafePointer<Float>,
                              bias1: UnsafePointer<Float>, pool: DecoderWorkerPool?) {
@@ -812,9 +809,9 @@ final class NativeMath {
         var computeWih0 = false
         if token == SpeechCore.blank {
             memcpy(gates, bias0, gateBytes)
-        } else if let cached = tokenCache.lookup(token) {
+        } else if let cached = cache.lookup(token) {
             memcpy(gates, cached, gateBytes)
-        } else if let admitted = tokenCache.tryAdmit(token, compute: { slotPtr in
+        } else if let admitted = cache.tryAdmit(token, compute: { slotPtr in
             memcpy(slotPtr, bias0, gateBytes)
             if let pool {
                 pool.dispatch(.init(rows: Int32(g), cols: Int32(h),
@@ -1006,6 +1003,16 @@ final class NativeMath {
     /// row-sharded parallel workers when available.
     func decode(frames: Int, projection: UnsafePointer<Float>, bias: BiasGraph?,
                 check: () throws -> Void) throws -> [DecodedToken] {
+        try decode(frames: frames, projection: projection, bias: bias, search: nil, check: check)
+    }
+
+    func decode(_ chunk: StrengthChunk, slot: Int, check: () throws -> Void) throws -> [DecodedToken] {
+        try decode(frames: chunk.projection.frames, projection: chunk.projection.buffer.pointer, bias: nil,
+                   search: (chunk, slot), check: check)
+    }
+
+    private func decode(frames: Int, projection: UnsafePointer<Float>, bias: BiasGraph?,
+                        search: (chunk: StrengthChunk, slot: Int)?, check: () throws -> Void) throws -> [DecodedToken] {
         let pool: DecoderWorkerPool?
         if maxThreads > 1, frames > 0 {
             if let existing = workerPool {
@@ -1038,8 +1045,8 @@ final class NativeMath {
                         pool?.wake()
                         defer {
                             pool?.park()
-                            // Wipe content-dependent recurrent state, gates, logits, and token-projection cache
-                            // before returning or throwing so no spoken token information ever persists between calls.
+                            // Always wipe decode scratch. A strength search owns its separate cache until
+                            // the last chunk releases it, including on early return or cancellation.
                             memset(hPtr, 0, twoHBytes)
                             memset(cPtr, 0, twoHBytes)
                             memset(gPtr, 0, hBytes)
@@ -1049,50 +1056,49 @@ final class NativeMath {
                             tokenCache.clear()
                         }
 
-                        var awaitingInitialBlank = true
+                        let cache = search?.chunk.cache ?? tokenCache
                         let predictStep: (Int) -> Void = { [self] token in
-                            if awaitingInitialBlank {
-                                awaitingInitialBlank = false
-                                if token == SpeechCore.blank {
-                                    if let cached = initialBlankState {
-                                        memcpy(hPtr, cached.pointer, twoHBytes)
-                                        memcpy(cPtr, cached.pointer + 2 * h, twoHBytes)
-                                        memcpy(gPtr, cached.pointer + 4 * h, hBytes)
-                                    } else {
-                                        memset(hPtr, 0, twoHBytes)
-                                        memset(cPtr, 0, twoHBytes)
-                                        predictCore(SpeechCore.blank, h: hPtr, c: cPtr, g: gPtr, gates: gatesPtr,
-                                                    pointers: p, bias0: bias0Ptr, bias1: bias1Ptr, pool: pool)
-                                        let saved = FloatBuffer(count: 5 * h)
-                                        memcpy(saved.pointer, hPtr, twoHBytes)
-                                        memcpy(saved.pointer + 2 * h, cPtr, twoHBytes)
-                                        memcpy(saved.pointer + 4 * h, gPtr, hBytes)
-                                        initialBlankState = saved
-                                    }
-                                    return
+                            if token == SpeechCore.blank {
+                                if let cached = initialBlankState {
+                                    memcpy(hPtr, cached.pointer, twoHBytes)
+                                    memcpy(cPtr, cached.pointer + 2 * h, twoHBytes)
+                                    memcpy(gPtr, cached.pointer + 4 * h, hBytes)
+                                } else {
+                                    memset(hPtr, 0, twoHBytes)
+                                    memset(cPtr, 0, twoHBytes)
+                                    predictCore(SpeechCore.blank, cache: cache, h: hPtr, c: cPtr, g: gPtr, gates: gatesPtr,
+                                                pointers: p, bias0: bias0Ptr, bias1: bias1Ptr, pool: pool)
+                                    let saved = FloatBuffer(count: 5 * h)
+                                    memcpy(saved.pointer, hPtr, twoHBytes)
+                                    memcpy(saved.pointer + 2 * h, cPtr, twoHBytes)
+                                    memcpy(saved.pointer + 4 * h, gPtr, hBytes)
+                                    initialBlankState = saved
                                 }
-                                memset(hPtr, 0, twoHBytes)
-                                memset(cPtr, 0, twoHBytes)
+                                return
                             }
-                            predictCore(token, h: hPtr, c: cPtr, g: gPtr, gates: gatesPtr,
+                            predictCore(token, cache: cache, h: hPtr, c: cPtr, g: gPtr, gates: gatesPtr,
                                         pointers: p, bias0: bias0Ptr, bias1: bias1Ptr, pool: pool)
                         }
 
-                        if let bias {
-                            return try SpeechCore.decode(length: frames, bias: bias, predict: predictStep, joint: { frame in
-                                let decision = jointCore(f: projection + frame * h, g: gPtr, z: zPtr, logits: logitsPtr,
-                                                         outW: p.outW, outB: p.outB, pool: pool)
-                                guard decision.allFinite else { throw TranscriptionError.invalidModelOutput }
-                                return (UnsafePointer(logitsPtr), decision.token, decision.duration)
-                            }, check: check)
-                        } else {
-                            return try SpeechCore.decode(length: frames, predict: predictStep, joint: { frame in
-                                let decision = jointCore(f: projection + frame * h, g: gPtr, z: zPtr, logits: logitsPtr,
-                                                         outW: p.outW, outB: p.outB, pool: pool)
-                                guard decision.allFinite else { throw TranscriptionError.invalidModelOutput }
-                                return (decision.token, decision.duration)
-                            }, check: check)
+                        func joint(_ frame: Int) throws -> (UnsafePointer<Float>, Int, Int) {
+                            let decision = jointCore(f: projection + frame * h, g: gPtr, z: zPtr, logits: logitsPtr,
+                                                     outW: p.outW, outB: p.outB, pool: pool)
+                            guard decision.allFinite else { throw TranscriptionError.invalidModelOutput }
+                            return (UnsafePointer(logitsPtr), decision.token, decision.duration)
                         }
+
+                        if let search {
+                            return try search.chunk.run(slot: search.slot, hidden: hPtr, cell: cPtr, output: gPtr,
+                                                        predict: predictStep, joint: joint, check: check)
+                        }
+                        if let bias {
+                            return try SpeechCore.decode(length: frames, bias: bias, predict: predictStep,
+                                                         joint: joint, check: check)
+                        }
+                        return try SpeechCore.decode(length: frames, predict: predictStep, joint: { frame in
+                            let (_, token, duration) = try joint(frame)
+                            return (token, duration)
+                        }, check: check)
                     }
                 }
             }

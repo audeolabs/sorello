@@ -137,30 +137,42 @@ enum SpeechCore {
         }, advance: { bias.step($0, $1).state }, check: check)
     }
 
+    /// A blank must advance. At most ten non-blank symbols may be emitted at a frame.
+    struct Cursor {
+        static let maxSymbols = 10
+        private(set) var frame = 0
+        private var symbols = 0
+
+        mutating func advance(token: Int, duration: Int) {
+            symbols += 1
+            if duration > 0 || token == blank || symbols == Self.maxSymbols {
+                frame += max(duration, 1)
+                symbols = 0
+            }
+        }
+    }
+
     /// The loop both decoders share. `decide` returns the token and duration at a frame from the bias state;
     /// `advance` moves the bias state past an emitted token.
     private static func decode(length: Int, predict: (Int) throws -> Void,
                                decide: (_ frame: Int, _ state: Int) throws -> (Int, Int),
                                advance: (_ state: Int, _ token: Int) -> Int,
                                check: () throws -> Void) throws -> [DecodedToken] {
-        var tokens: [DecodedToken] = [], frame = 0, lastFrame = -1, symbols = 0, state = BiasGraph.root
+        var tokens: [DecodedToken] = [], cursor = Cursor(), state = BiasGraph.root
         try predict(blank)
-        while frame < length {
+        while cursor.frame < length {
+            let frame = cursor.frame
             try check()
             let (token, duration) = try decide(frame, state)
             guard (0...blank).contains(token), (0...4).contains(duration) else {
                 throw TranscriptionError.invalidModelOutput
             }
-            var move = token == blank && duration == 0 ? 1 : duration
             if token != blank {
-                symbols = lastFrame == frame ? symbols + 1 : 1
-                lastFrame = frame
                 tokens.append(DecodedToken(id: token, frame: frame))
                 state = advance(state, token)
                 try predict(token)
-                if move == 0 && symbols >= 10 { move = 1 }
             }
-            frame += move
+            cursor.advance(token: token, duration: duration)
         }
         return tokens
     }
