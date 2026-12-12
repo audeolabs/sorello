@@ -167,7 +167,7 @@ public final class BiasGraph: Sendable {
     public func biasedArgmax(state: Int, logits: UnsafePointer<Float>) -> Int {
         var unbiasedBest = 0
         var maxLogit = logits[0]
-        for index in 1...tokens {
+        for index in 1..<(tokens + 1) {
             let value = logits[index]
             if value > maxLogit {
                 unbiasedBest = index

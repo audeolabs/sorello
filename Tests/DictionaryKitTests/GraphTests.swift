@@ -57,6 +57,14 @@ struct GraphTests {
         #expect(try BiasGraph(phrases: [], tokens: 1024).isEmpty, "No phrases is empty")
     }
 
+    @Test func blankWinsWhenThereAreNoNonBlankTokens() throws {
+        let graph = try BiasGraph(phrases: [], tokens: 0)
+        withUnsafePointer(to: Float(-1)) { logits in
+            #expect(graph.biasedArgmax(state: BiasGraph.root, logits: logits) == 0)
+            #expect(graph.biasedArgmax(state: BiasGraph.root, logits: logits, unbiasedBest: 0) == 0)
+        }
+    }
+
     @Test func decisionHandCases() throws {
         let logits = decisionLogits([1024: 5, 1: 3])
         let d1 = try BiasGraph(phrases: [([1], 1)], tokens: 1024)
