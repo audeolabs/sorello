@@ -36,6 +36,18 @@ import Testing
         .post(key: KeyCode.returnKey, modifiers: [], at: time)
     }
 
+    @Test func onlyThePasteOfFreshDictationCarriesTheSetupMarker() async {
+        for fresh in [true, false] {
+            let h = Harness()
+            let insertion = ComposedInsertion(text: Self.words, pressEnter: true, isDictation: fresh)
+            #expect(await h.run(insertion, restore: false) == .inserted)
+            #expect(await h.clock.nextDeadline() == PasteboardInserter.returnDelay)
+            h.clock.advance(to: PasteboardInserter.returnDelay)
+            await h.idle()
+            #expect(h.keys.state.withLock { $0.dictationPastes } == [fresh, false])
+        }
+    }
+
     // MARK: - The whole transaction
 
     @Test func pastesThenPressesReturnThenRestoresInOrderAndOnTime() async {

@@ -1,145 +1,73 @@
 import Foundation
 
-// Setup's steps and the buttons each one offers for the state the permissions are in
-// (ARCHITECTURE.md, section 8, "Windows").
-
-/// The steps of setup, in order. The model's step is in a setup only when the model was not on the Mac as it
-/// opened, or when setup, already open, was brought forward to that step; a setup has the steps
-/// `steps(includingModel:)` gives it, and moves through those.
+/// The trial and its success view share the last step.
 nonisolated public enum SetupStep: Int, CaseIterable, Sendable {
-    case welcome
-    /// The speech model, and its download.
-    case model
-    case microphone
-    case accessibility
-    case shortcut
-    case test
+    case welcome, access, shortcut, test
 
-    /// Every step, without the model's unless `includingModel`.
-    public static func steps(includingModel: Bool) -> [SetupStep] {
-        allCases.filter { includingModel || $0 != .model }
-    }
-
-    /// The step after this one among `steps`; nil after the last.
-    public func next(in steps: [SetupStep]) -> SetupStep? {
-        steps.firstIndex(of: self).flatMap { steps.indices.contains($0 + 1) ? steps[$0 + 1] : nil }
-    }
-
-    /// The step before this one among `steps`; nil before the first.
-    public func previous(in steps: [SetupStep]) -> SetupStep? {
-        steps.firstIndex(of: self).flatMap { $0 > 0 ? steps[$0 - 1] : nil }
-    }
-
-    /// "Step 2 of 6", for VoiceOver.
-    public func spokenPosition(in steps: [SetupStep]) -> String {
-        let position = (steps.firstIndex(of: self) ?? 0) + 1
-        return String(localized: "Step \(position) of \(steps.count)")
-    }
+    public var previous: Self? { Self(rawValue: rawValue - 1) }
+    public var next: Self? { Self(rawValue: rawValue + 1) }
+    public var spokenPosition: String { String(localized: "Step \(rawValue + 1) of \(Self.allCases.count)") }
 }
 
-/// What a setup button does.
-nonisolated public enum SetupAction: Equatable, Sendable {
-    /// Go to the next step.
-    case advance
-    /// Start the speech model's download, or go on with it after it stopped.
-    case downloadModel
-    /// Ask for the microphone; the system shows its prompt.
-    case requestMicrophone
-    case openMicrophoneSettings
-    /// Open System Settings with the card to drag into the Accessibility list.
-    case openAccessibilitySettings
-    /// Close setup.
-    case finish
-}
+enum SetupSkip: Equatable {
+    case model, microphone, accessibility, both, incomplete
 
-/// A setup button: its title and what it does.
-nonisolated public struct SetupButton: Equatable, Sendable {
-    /// The button's words.
-    public var title: String
-    /// What it does.
-    public var action: SetupAction
-
-    /// A button titled `title` that does `action`.
-    public init(_ title: String, _ action: SetupAction) {
-        self.title = title
-        self.action = action
-    }
-}
-
-/// The main button of a step, and the quieter one beside it, if any.
-nonisolated public struct SetupButtons: Equatable, Sendable {
-    /// The step's main action, on the island's surface.
-    public var primary: SetupButton
-    /// A quieter way on, beside it.
-    public var secondary: SetupButton?
-
-    /// Every step can be left without granting anything: a permission that is missing is offered again from the
-    /// General screen, and the app works as far as it can without it.
-    /// Once the model's download has started, the way on is Continue: it goes on behind the later steps.
-    public static func forStep(_ step: SetupStep, microphone: MicrophoneStatus, accessibility: AccessibilityStatus,
-                               model: ModelStatus = .ready) -> SetupButtons {
-        let next = SetupButton(String(localized: "Continue"), .advance)
-        let later = SetupButton(String(localized: "Not Now"), .advance)
-        switch step {
-        case .welcome:
-            return SetupButtons(primary: SetupButton(String(localized: "Get Started"), .advance))
-        case .model:
-            switch model {
-            case .notDownloaded(.notStarted):
-                return SetupButtons(primary: SetupButton(String(localized: "Download"), .downloadModel),
-                                    secondary: later)
-            case .notDownloaded(.failed):
-                return SetupButtons(primary: SetupButton(String(localized: "Try Again"), .downloadModel),
-                                    secondary: later)
-            case .notDownloaded(.downloading), .notDownloaded(.unavailable), .preparing, .ready, .failed:
-                return SetupButtons(primary: next)
-            }
-        case .microphone:
-            switch microphone {
-            case .granted: return SetupButtons(primary: next)
-            case .notDetermined:
-                return SetupButtons(primary: SetupButton(String(localized: "Allow Microphone"), .requestMicrophone),
-                                    secondary: later)
-            case .denied:
-                return SetupButtons(primary: SetupButton(String(localized: "Open System Settings"),
-                                                         .openMicrophoneSettings),
-                                    secondary: later)
-            }
-        case .accessibility:
-            switch accessibility {
-            case .granted: return SetupButtons(primary: next)
-            case .missing:
-                return SetupButtons(primary: SetupButton(String(localized: "Open System Settings"),
-                                                         .openAccessibilitySettings),
-                                    secondary: later)
-            }
-        case .shortcut:
-            return SetupButtons(primary: next)
-        case .test:
-            return SetupButtons(primary: SetupButton(String(localized: "Done"), .finish))
+    var title: String {
+        switch self {
+        case .model: String(localized: "Skip the speech model?")
+        case .microphone: String(localized: "Skip microphone access?")
+        case .accessibility: String(localized: "Skip Accessibility?")
+        case .both: String(localized: "Skip both permissions?")
+        case .incomplete: String(localized: "Finish setup later?")
         }
     }
 
-    /// A step's buttons.
-    public init(primary: SetupButton, secondary: SetupButton? = nil) {
-        self.primary = primary
-        self.secondary = secondary
+    var message: String {
+        switch self {
+        case .model: String(localized: "You can’t dictate or transcribe files until you install the speech model.")
+        case .microphone: String(localized: "You won’t be able to dictate without microphone access.")
+        case .accessibility: String(localized: "Your shortcut won’t work, and you’ll need to paste your words yourself.")
+        case .both: String(localized: "You won’t be able to dictate, use shortcuts or paste automatically.")
+        case .incomplete: String(localized: "You’ll need to install the speech model and allow access before you can dictate.")
+        }
     }
 }
 
-/// Setup's sentences that depend on state.
-nonisolated public enum SetupCopy {
-    /// The model step's line: how large the download is, and that nothing said to the app leaves the Mac.
-    /// With no build for this Mac there is nothing to download and `size` is 0: then it promises neither a download
-    /// nor a size.
-    public static func modelLine(size: Int64) -> String {
-        let promise = String(localized: "Nothing you say leaves this Mac.")
-        guard size > 0 else { return promise }
-        let download = String(localized: "A one-time download of \(ModelSize.words(size)).",
-                              comment: "Setup: the model's size, such as 138 MB")
-        return "\(download) \(promise)"
+struct SetupButton: Equatable {
+    enum Action { case requestMicrophone, openMicrophoneSettings, openAccessibilitySettings }
+    let title: String
+    let action: Action
+}
+
+/// One position on the setup keyboard. A non-modifier's virtual position is independent of its printed label.
+nonisolated public enum SetupKey: Hashable, Sendable {
+    case modifier(ModifierCap)
+    case key(UInt16)
+}
+
+/// The keys shown while choosing a shortcut. The app validates and saves them through the same path as Settings.
+nonisolated public struct SetupChord: Equatable, Sendable {
+    public var modifiers: Set<ModifierCap>
+    public var key: UInt16?
+
+    public init(modifiers: Set<ModifierCap> = [], key: UInt16? = nil) {
+        self.modifiers = modifiers
+        self.key = key
     }
 
+    public static let function = Self(modifiers: [.function])
+    public static let rightOption = Self(modifiers: [.option(.right)])
+
+    func contains(_ position: SetupKey) -> Bool {
+        switch position {
+        case .modifier(let cap): modifiers.contains(cap)
+        case .key(let code): key == code
+        }
+    }
+}
+
+/// Setup's copy depends on the current download and the chosen key.
+nonisolated public enum SetupCopy {
     /// What the live test waits for while the model is not on this Mac; nil once it is.
     public static func testWaiting(for model: ModelStatus) -> String? {
         switch model {
@@ -153,9 +81,7 @@ nonisolated public enum SetupCopy {
         }
     }
 
-    /// The live test's instruction, naming the Hold to Talk shortcut: "Hold fn and say something. Your words appear
-    /// here."
     public static func testInstruction(hold: KeyCombo) -> String {
-        String(localized: "Hold \(hold.inlineLabel) and say something. Your words appear here.")
+        String(localized: "Hold \(hold.inlineLabel), say a few words, then let go.")
     }
 }

@@ -24,7 +24,7 @@ struct RuntimeTests {
         await eventually("the Run Log entry") { rig.history.recorded.count == 1 }
 
         let text = "v1: hello there (after So )"
-        #expect(rig.inserter.transactions == [.init(restoreClipboard: true, composed: ComposedInsertion(text: text))])
+        #expect(rig.inserter.transactions == [.init(restoreClipboard: true, composed: ComposedInsertion(text: text, isDictation: true))])
         let draft = try #require(rig.history.recorded.first)
         #expect(draft.heard == "hello there" && draft.text == text && draft.outcome == .inserted)
         #expect(draft.samples == samples(1) && draft.date == Rig.date)
@@ -244,7 +244,7 @@ struct RuntimeTests {
         let rig = Rig(autoResult: .success(SpeechResult(text: "send it press enter")))
         try await rig.dictate()
         #expect(rig.inserter.transactions.map(\.composed)
-                == [ComposedInsertion(text: "v1: send it (after So )", pressEnter: true)])
+                == [ComposedInsertion(text: "v1: send it (after So )", pressEnter: true, isDictation: true)])
         #expect(rig.runtime.handle(.pasteAgainPressed, at: rig.clock.now + 10))
         await eventually("the replay") { rig.inserter.transactions.count == 2 }
         #expect(rig.inserter.transactions.last?.composed

@@ -72,8 +72,7 @@ final class WindowModels {
                               copyright: app.info.copyright, modelNotice: Self.modelNotice(app.info),
                               thirdPartyNotices: Self.thirdPartyNotices, checksForUpdates: app.updater != nil))
         setup = SetupModel(appName: app.info.name, microphone: status.microphone, accessibility: status.accessibility,
-                           model: status.model, modelSize: app.download?.size ?? 0,
-                           holdToTalk: ShortcutRecorderState(keys: .function))
+                           model: status.model)
         connectMenu()
         connectGeneral()
         connectShortcuts()
@@ -113,6 +112,8 @@ final class WindowModels {
             // Labs is in the main window: an enrollment does not record with nobody reading the passage.
             app.voiceIsolation?.cancelEnrollment()
         case .setup:
+            setup.cancelCustom()
+            setup.resetTest()
             if pauseClosedWindows { for loop in setupFollowing { loop.pause() } }
         case .notice:
             break

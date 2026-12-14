@@ -88,8 +88,6 @@ enum WindowSnapshots {
                     .frame(width: size.width, height: size.height).preferredColorScheme(.dark))
             })
         }
-        // Every step, the model's included, as a setup that opens without the model has them.
-        models.setup.steps = SetupStep.allCases
         for step in SetupStep.allCases {
             scenes.append(SnapshotScene(name: "app-setup-\(slug(step))", size: WindowChrome.Kind.setup.defaultSize) {
                 models.setup.step = step
@@ -288,9 +286,7 @@ enum WindowSnapshots {
     private static func slug(_ step: SetupStep) -> String {
         switch step {
         case .welcome: "welcome"
-        case .model: "model"
-        case .microphone: "microphone"
-        case .accessibility: "accessibility"
+        case .access: "access"
         case .shortcut: "shortcut"
         case .test: "test"
         }
@@ -375,7 +371,7 @@ private final class NoPill: PillPresenting {
 }
 
 /// The model's download as the pictures have it: the model is here, so nothing is offered or started, and its size is
-/// the one the app's own pin gives this Mac, which setup's model step states. The vocabulary is the carried model's,
+/// the one the app's own pin gives this Mac, which Welcome states. The vocabulary is the carried model's,
 /// when the app carries one, as it is without a download.
 nonisolated private final class HeldDownload: ModelDownloading {
     let size: Int64

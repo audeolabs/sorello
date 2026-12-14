@@ -2,47 +2,77 @@ import DesignCore
 import Testing
 @testable import SorelloUI
 
-/// Each setup step's buttons for each permission state.
+@MainActor
 struct SetupFlowTests {
-    private func buttons(_ step: SetupStep, microphone: MicrophoneStatus = .granted,
-                         accessibility: AccessibilityStatus = .granted, model: ModelStatus = .ready) -> SetupButtons {
-        SetupButtons.forStep(step, microphone: microphone, accessibility: accessibility, model: model)
+    @Test func setupAlwaysHasFourSteps() {
+        #expect(SetupStep.allCases == [.welcome, .access, .shortcut, .test])
+        #expect(SetupStep.welcome.previous == nil)
+        #expect(SetupStep.access.next == .shortcut)
+        #expect(SetupStep.test.previous == .shortcut)
+        #expect(SetupStep.test.next == nil)
+        #expect(SetupStep.access.spokenPosition == "Step 2 of 4")
     }
 
-    /// A setup has the model's step only when the model was not on the Mac as it opened, and moves through the
-    /// steps it has.
-    @Test func theStepsRunInOrder() {
-        #expect(SetupStep.allCases == [.welcome, .model, .microphone, .accessibility, .shortcut, .test])
-        let without = SetupStep.steps(includingModel: false)
-        #expect(without == [.welcome, .microphone, .accessibility, .shortcut, .test])
-        #expect(SetupStep.welcome.previous(in: without) == nil)
-        #expect(SetupStep.welcome.next(in: without) == .microphone)
-        #expect(SetupStep.microphone.previous(in: without) == .welcome)
-        #expect(SetupStep.test.next(in: without) == nil)
-        #expect(SetupStep.microphone.spokenPosition(in: without) == "Step 2 of 5")
-        let with = SetupStep.steps(includingModel: true)
-        #expect(with == SetupStep.allCases)
-        #expect(SetupStep.welcome.next(in: with) == .model)
-        #expect(SetupStep.microphone.previous(in: with) == .model)
-        #expect(SetupStep.microphone.spokenPosition(in: with) == "Step 3 of 6")
-    }
-
-    /// The model's step offers the download until it starts, then Continue: it goes on behind the later steps.
-    @Test func theModelStepDownloadsThenGoesOn() {
+    @Test func welcomeOffersOnlyAnAvailableDownloadAndExplainsSkipping() {
         let size: Int64 = 138_084_519
-        let start = buttons(.model, model: .notDownloaded(.notStarted(size: size)))
-        #expect(start.primary == SetupButton("Download", .downloadModel))
-        #expect(start.secondary == SetupButton("Not Now", .advance))
-        let again = buttons(.model, model: .notDownloaded(.failed(.connection, size: size)))
-        #expect(again.primary == SetupButton("Try Again", .downloadModel))
-        #expect(again.secondary?.action == .advance)
+        let setup = SetupModel.sample(step: .welcome, model: .notDownloaded(.notStarted(size: size)))
+        #expect(setup.installTitle == "Install Speech Model")
+        #expect(setup.modelLine == "One time speech model download (138 MB)")
+        #expect(setup.skip == .model)
+        #expect(setup.skip?.message.contains("transcribe") == true)
+        setup.model = .notDownloaded(.failed(.connection, size: size))
+        #expect(setup.installTitle == "Try Again")
+        #expect(setup.skip == .model)
         for model in [ModelStatus.notDownloaded(.downloading(received: 1, size: size)), .notDownloaded(.unavailable),
                       .preparing, .ready, .failed(.couldNotLoad)] {
-            #expect(buttons(.model, model: model) == SetupButtons(primary: SetupButton("Continue", .advance)), "\(model)")
+            setup.model = model
+            #expect(setup.installTitle == nil)
+            #expect(setup.skip == nil)
+            #expect(setup.modelLine == nil)
         }
-        #expect(SetupCopy.modelLine(size: size) == "A one-time download of 138 MB. Nothing you say leaves this Mac.")
-        // With no build for this Mac there is nothing to download: the line promises neither a download nor a size.
-        #expect(SetupCopy.modelLine(size: 0) == "Nothing you say leaves this Mac.")
+    }
+
+    @Test func accessOffersIndependentRepairsAndWarnsOnlyAboutWhatIsMissing() {
+        let setup = SetupModel.sample(step: .access)
+        #expect(setup.skip == .both)
+        #expect(setup.microphoneButton?.action == .requestMicrophone)
+        #expect(setup.accessibilityButton?.action == .openAccessibilitySettings)
+        setup.microphone = .denied
+        #expect(setup.microphoneButton?.action == .openMicrophoneSettings)
+        setup.accessibility = .granted
+        #expect(setup.accessibilityButton == nil)
+        #expect(setup.skip == .microphone)
+        setup.microphone = .granted
+        #expect(setup.microphoneButton == nil)
+        #expect(setup.skip == nil)
+        setup.accessibility = .missing
+        #expect(setup.skip == .accessibility)
+        #expect(setup.skip?.message.contains("paste") == true)
+        setup.step = .shortcut
+        #expect(setup.skip == nil)
+        setup.step = .test
+        #expect(setup.skip == .accessibility)
+        #expect(!setup.canTry)
+    }
+
+    @Test func onlyDictationInTheTestFieldShowsReady() {
+        let setup = SetupModel.sample(step: .test, microphone: .granted, accessibility: .granted)
+        #expect(setup.canTry)
+        setup.editTest("Typed.", source: nil)
+        #expect(!setup.isReady)
+        setup.editTest("Manual paste.", source: 22)
+        #expect(!setup.isReady)
+        setup.isDictationPaste = { $0 == 33 }
+        setup.editTest("", source: 33)
+        #expect(!setup.isReady)
+        setup.editTest("Meet at seven.", source: 33)
+        #expect(setup.isReady)
+        #expect(setup.testText == "Meet at seven.")
+        setup.resetTest()
+        #expect(!setup.isReady && setup.testText.isEmpty)
+        setup.step = .shortcut
+        setup.editTest("Elsewhere.", source: 33)
+        #expect(!setup.isReady && setup.testText.isEmpty)
     }
 
     /// Until the model is ready, the test says what it is waiting for.
@@ -58,59 +88,6 @@ struct SetupFlowTests {
         }
     }
 
-    @Test func theMicrophoneStepAsksOnlyWhenItHasNotBeenAsked() {
-        #expect(buttons(.microphone, microphone: .notDetermined).primary.action == .requestMicrophone)
-        #expect(buttons(.microphone, microphone: .denied).primary.action == .openMicrophoneSettings)
-        #expect(buttons(.microphone, microphone: .granted).primary.action == .advance)
-    }
-
-    @Test func theAccessibilityStepOpensSettingsUntilItIsGranted() {
-        #expect(buttons(.accessibility, accessibility: .missing).primary.action == .openAccessibilitySettings)
-        #expect(buttons(.accessibility, accessibility: .granted).primary.action == .advance)
-    }
-
-    @Test func aStepWithAMissingPermissionCanBeLeftForLater() {
-        for (step, microphone, accessibility) in [(SetupStep.microphone, MicrophoneStatus.notDetermined,
-                                                   AccessibilityStatus.granted),
-                                                  (.microphone, .denied, .granted),
-                                                  (.accessibility, .granted, .missing)] {
-            #expect(buttons(step, microphone: microphone, accessibility: accessibility).secondary?.action == .advance)
-        }
-        #expect(buttons(.microphone).secondary == nil)
-        #expect(buttons(.accessibility).secondary == nil)
-    }
-
-    @Test func onlyTheLastStepFinishes() {
-        for step in SetupStep.allCases {
-            let primary = buttons(step, microphone: .notDetermined, accessibility: .missing).primary.action
-            #expect((primary == .finish) == (step == .test))
-        }
-    }
-
-    /// The step showing is always one of setup's steps: a step it lacks joins them in its place, and steps that lack
-    /// the one showing move it to their first.
-    @MainActor @Test func theStepShowingIsAlwaysOneOfTheSteps() {
-        let setup = SetupModel.sample(step: .microphone)
-        setup.step = .model
-        #expect(setup.steps == SetupStep.allCases)
-        #expect(setup.step.previous(in: setup.steps) == .welcome)
-        #expect(setup.step.next(in: setup.steps) == .microphone)
-        #expect(setup.step.spokenPosition(in: setup.steps) == "Step 2 of 6")
-
-        setup.steps = SetupStep.steps(includingModel: false)
-        #expect(setup.step == .welcome)
-        setup.step = .shortcut
-        setup.steps = [.welcome, .shortcut, .test]
-        #expect(setup.step == .shortcut, "A step still among them stays")
-        setup.steps = []
-        #expect(setup.step == .shortcut)
-        #expect(setup.steps == [.shortcut])
-
-        let opened = SetupModel(appName: "Sorello", step: .model, steps: SetupStep.steps(includingModel: false),
-                                microphone: .granted, accessibility: .granted, model: .ready,
-                                holdToTalk: ShortcutRecorderState(keys: .function))
-        #expect(opened.steps == SetupStep.allCases)
-    }
 }
 
 /// Text meets 4.5:1 on every surface it is drawn on, and the accents 3:1 (ARCHITECTURE.md, section 8).

@@ -265,7 +265,7 @@ final class AppShell: NSObject, NSApplicationDelegate {
 
     private func showSetup() {
         guard let models, let app else { return }
-        models.prepareSetup(alreadyOpen: windows.isOpen(.setup))
+        models.prepareSetup()
         windows.showSetup(models.setup, title: app.info.name)
     }
 

@@ -52,15 +52,15 @@ import Testing
     /// with every state that changes what a step shows.
     private static let setupChanges: [(String, @MainActor (SetupModel) -> Void)] = [
         ("welcome", { $0.step = .welcome }),
-        ("model, not downloaded", { $0.step = .model; $0.model = .notDownloaded(.notStarted(size: 138_084_519)) }),
+        ("model, not downloaded", { $0.model = .notDownloaded(.notStarted(size: 138_084_519)) }),
         ("model, downloading", { $0.model = .notDownloaded(.downloading(received: 62_400_000, size: 138_084_519)) }),
         ("model, failed", { $0.model = .notDownloaded(.failed(.disk, size: 138_084_519)) }),
         ("model, none for this Mac", { $0.model = .notDownloaded(.unavailable) }),
         ("model, here", { $0.model = .preparing }),
-        ("microphone not asked", { $0.step = .microphone; $0.microphone = .notDetermined }),
+        ("microphone not asked", { $0.step = .access; $0.microphone = .notDetermined }),
         ("microphone denied", { $0.microphone = .denied }),
         ("microphone granted", { $0.microphone = .granted }),
-        ("accessibility missing", { $0.step = .accessibility; $0.accessibility = .missing }),
+        ("accessibility missing", { $0.accessibility = .missing }),
         ("accessibility granted", { $0.accessibility = .granted }),
         ("shortcut", { $0.step = .shortcut }),
         ("test, model preparing", { $0.step = .test; $0.model = .preparing }),
@@ -71,17 +71,20 @@ import Testing
         ("test, model could not load", { $0.model = .failed(.couldNotLoad) }),
         ("test, several lines", {
             $0.model = .ready
-            $0.testText = Array(repeating: "Pack my box with five dozen liquor jugs, then carry it up the hill.",
-                                count: 8).joined(separator: "\n")
+            let line = "Pack my box with five dozen liquor jugs, then carry it up the hill."
+            $0.editTest(Array(repeating: line, count: 8).joined(separator: "\n"), source: nil)
+        }),
+        ("ready", {
+            $0.isDictationPaste = { $0 == 1 }
+            $0.editTest("I’ll bring the coffee.", source: 1)
         }),
         ("back to shortcut", { $0.step = .shortcut }),
-        ("back to accessibility", { $0.step = .accessibility }),
-        ("back to microphone", { $0.step = .microphone }),
+        ("back to access", { $0.step = .access }),
         ("back to welcome", { $0.step = .welcome }),
     ]
 
     @Test func setupKeepsItsSizeAtEveryStepAndInEveryState() async {
-        let model = SetupModel.sample(step: .welcome, includesModel: true)
+        let model = SetupModel.sample(step: .welcome)
         let window = WindowPresenter.setupWindow(model, title: "Sorello")
         defer { window.close() }
         #expect(!window.styleMask.contains(.resizable))

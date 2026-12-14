@@ -16,10 +16,10 @@ public protocol KeyPoster: Sendable {
     func modifiersDown() -> ModifierFlags
     /// Posts one key down and up with exactly `modifiers` held. Returns false, having posted nothing, when the events
     /// could not be made.
-    func post(key: UInt16, modifiers: ModifierFlags) -> Bool
+    func post(key: UInt16, modifiers: ModifierFlags, dictation: Bool) -> Bool
 }
 
-/// A `KeyPoster` over Core Graphics events. Every event it posts carries `SyntheticEvents.tag` as its source user
+/// A `KeyPoster` over Core Graphics events. Every event it posts carries a `SyntheticEvents` tag as its source user
 /// data, so Sorello's own shortcut tap ignores it.
 public struct SystemKeyPoster: KeyPoster {
     /// A poster with no state of its own.
@@ -37,8 +37,8 @@ public struct SystemKeyPoster: KeyPoster {
         return down
     }
 
-    public func post(key: UInt16, modifiers: ModifierFlags) -> Bool {
-        guard let (down, up) = Self.events(key: key, modifiers: modifiers) else { return false }
+    public func post(key: UInt16, modifiers: ModifierFlags, dictation: Bool) -> Bool {
+        guard let (down, up) = Self.events(key: key, modifiers: modifiers, dictation: dictation) else { return false }
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
         return true
@@ -46,16 +46,17 @@ public struct SystemKeyPoster: KeyPoster {
 
     /// The key-down and key-up events `post` sends, tagged and carrying only `modifiers`, whatever is physically
     /// held. Separate from posting so the events can be checked without sending them anywhere.
-    public static func events(key: UInt16, modifiers: ModifierFlags) -> (down: CGEvent, up: CGEvent)? {
+    public static func events(key: UInt16, modifiers: ModifierFlags, dictation: Bool = false) -> (down: CGEvent, up: CGEvent)? {
         // A private source keeps the physical keyboard's state out of the events' flags.
         let source = CGEventSource(stateID: .privateState)
-        source?.userData = SyntheticEvents.tag
+        let tag = dictation ? SyntheticEvents.dictationPaste : SyntheticEvents.tag
+        source?.userData = tag
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return nil }
         let flags = cgFlags(modifiers)
         for event in [down, up] {
             event.flags = flags
-            event.setIntegerValueField(.eventSourceUserData, value: SyntheticEvents.tag)
+            event.setIntegerValueField(.eventSourceUserData, value: tag)
         }
         return (down, up)
     }

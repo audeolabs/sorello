@@ -124,33 +124,43 @@ public enum ScreenSnapshots {
     // MARK: Setup
 
     private static var setup: [SnapshotScene] {
+        let rightOption = SetupModel.sample(step: .shortcut, microphone: .granted, accessibility: .granted)
+        rightOption.holdToTalk = .rightOption
+        let custom = SetupModel.sample(step: .shortcut, microphone: .granted, accessibility: .granted)
+        custom.beginCustom()
+        custom.toggle(.modifier(.command(.right)))
+        let success = SetupModel.sample(step: .test, microphone: .granted, accessibility: .granted)
+        success.isDictationPaste = { _ in true }
+        success.editTest("I’ll bring the coffee.", source: 1)
         let preparing = ModelStatus.preparing
         let scenes: [(String, SetupModel)] = [
-            ("welcome", .sample(step: .welcome)),
-            ("microphone", .sample(step: .microphone)),
-            ("microphone-denied", .sample(step: .microphone, microphone: .denied)),
-            ("microphone-granted", .sample(step: .microphone, microphone: .granted)),
-            ("accessibility", .sample(step: .accessibility, microphone: .granted)),
-            ("accessibility-granted", .sample(step: .accessibility, microphone: .granted, accessibility: .granted)),
+            ("welcome", .sample(step: .welcome, model: .sampleNotDownloaded)),
+            ("shortcut-right", rightOption),
+            ("shortcut-custom", custom),
+            ("test-missing", .sample(step: .test)),
+            ("microphone", .sample(step: .access)),
+            ("microphone-denied", .sample(step: .access, microphone: .denied)),
+            ("microphone-granted", .sample(step: .access, microphone: .granted)),
+            ("accessibility", .sample(step: .access, microphone: .granted)),
+            ("accessibility-granted", .sample(step: .access, microphone: .granted, accessibility: .granted)),
             ("shortcut", .sample(step: .shortcut, microphone: .granted, accessibility: .granted)),
             ("shortcut-longest", longestShortcut()),
             ("test", .sample(step: .test, microphone: .granted, accessibility: .granted)),
             ("test-preparing", .sample(step: .test, microphone: .granted, accessibility: .granted, model: preparing)),
-            ("test-done", .sample(step: .test, microphone: .granted, accessibility: .granted,
-                                  testText: "Sphinx of black quartz, judge my vow.")),
+            ("test-done", success),
             ("test-failed", .sample(step: .test, microphone: .granted, accessibility: .granted,
                                     model: .failed(.couldNotLoad))),
             ("test-full", .sample(step: .test, microphone: .granted, accessibility: .granted,
                                   testText: fullTestField)),
-            ("model", .sample(step: .model, model: .sampleNotDownloaded, includesModel: true)),
-            ("model-downloading", .sample(step: .model, model: .sampleDownloading, includesModel: true)),
-            ("model-failed", .sample(step: .model, model: .sampleDownloadFailed, includesModel: true)),
-            ("model-done", .sample(step: .model, model: .preparing, includesModel: true)),
-            ("model-no-build", .sample(step: .model, model: .sampleNoBuild, includesModel: true)),
+            ("model", .sample(step: .welcome, model: .sampleNotDownloaded)),
+            ("model-downloading", .sample(step: .welcome, model: .sampleDownloading)),
+            ("model-failed", .sample(step: .welcome, model: .sampleDownloadFailed)),
+            ("model-done", .sample(step: .welcome, model: .preparing)),
+            ("model-no-build", .sample(step: .welcome, model: .sampleNoBuild)),
             ("test-downloading", .sample(step: .test, microphone: .granted, accessibility: .granted,
-                                         model: .sampleDownloading, includesModel: true)),
+                                         model: .sampleDownloading)),
             ("test-not-downloaded", .sample(step: .test, microphone: .granted, accessibility: .granted,
-                                            model: .sampleNotDownloaded, includesModel: true)),
+                                            model: .sampleNotDownloaded)),
         ]
         return scenes.map { name, model in
             SnapshotScene(name: "setup-\(name)", size: WindowChrome.Kind.setup.defaultSize) {
@@ -228,10 +238,10 @@ private let fullTestField = Array(repeating: "Pack my box with five dozen liquor
 /// Setup's shortcut step holding the longest shortcut there can be: fn and both sides of every modifier.
 private func longestShortcut() -> SetupModel {
     let model = SetupModel.sample(step: .shortcut, microphone: .granted, accessibility: .granted)
-    model.holdToTalk = ShortcutRecorderState(keys: KeyCombo(modifiers: [
+    model.holdToTalk = SetupChord(modifiers: [
         .function, .control(.left), .control(.right), .option(.left), .option(.right), .shift(.left), .shift(.right),
         .command(.left), .command(.right),
-    ]))
+    ])
     return model
 }
 

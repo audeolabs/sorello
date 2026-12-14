@@ -38,7 +38,7 @@ extension WindowModels {
                                 clear: { [unowned self] in clear($0) })
     }
 
-    func record(_ kind: ShortcutKind) {
+    func record(_ kind: ShortcutKind, preview: Bool = false) {
         let live = app.live, settings = app.settings, monitor = app.platform.shortcuts
         // Starting a recording ends the one before it without a binding.
         if live.recording != nil { monitor.cancelRecording() }
@@ -53,6 +53,10 @@ extension WindowModels {
             let binding = await monitor.recordBinding()
             guard self.recordingNumber == number else { return }
             live.recording = nil
+            if preview {
+                if let binding { self.setup.preview(SetupChord(binding)) } else { self.setup.cancelCustom() }
+                return
+            }
             guard let binding else { return }
             if let problem = ShortcutValidation.problem(with: binding, for: kind.action, among: settings.storedShortcutBindings) {
                 live.refusals[kind] = ShortcutRefusal(problem)
@@ -99,20 +103,34 @@ extension WindowModels {
             setup.microphone = status.microphone
             setup.accessibility = status.accessibility
             setup.model = status.model
-            setup.holdToTalk = recorders()[.holdToTalk] ?? ShortcutRecorderState(keys: nil)
+            setup.keepRunLog = app.settings.keepRunLog
+            setup.doubleTap = DoubleTapChoice(app.settings.doubleTap)
+            setup.shortcutsPaused = status.shortcutsPaused
+            setup.holdToTalk = SetupChord(app.settings.holdToTalkShortcut ?? .function)
+            setup.keyName = formatter.keyName
+            setup.isRecording = app.live.recording == .holdToTalk
         }
-        setup.actions = SetupActions(
-            requestMicrophone: { [unowned self] in requestMicrophone(from: .setup) },
-            openMicrophoneSettings: { app.platform.system.openMicrophoneSettings() },
-            openAccessibilitySettings: { [unowned self] in grantAccessibility() },
-            openKeyboardSettings: { if let pane = SettingsPane.keyboard { app.platform.system.open(pane) } },
-            retryModel: { app.runtime.retryPreparation() },
-            downloadModel: { app.startDownload() },
-            recorder: recorderActions,
-            finish: {
-                app.settings.setupCompleted = true
-                app.navigation.closeSetup()
-            })
+        setup.isDictationPaste = { $0 == SyntheticEvents.dictationPaste }
+        setup.actions.requestMicrophone = { [unowned self] in requestMicrophone(from: .setup) }
+        setup.actions.openMicrophoneSettings = { app.platform.system.openMicrophoneSettings() }
+        setup.actions.openAccessibilitySettings = { [unowned self] in grantAccessibility() }
+        setup.actions.openKeyboardSettings = { if let pane = SettingsPane.keyboard { app.platform.system.open(pane) } }
+        setup.actions.retryModel = { app.runtime.retryPreparation() }
+        setup.actions.downloadModel = { app.startDownload() }
+        setup.actions.setKeepRunLog = { app.settings.keepRunLog = $0 }
+        setup.actions.record = { [unowned self] in
+            if app.platform.shortcuts.status == .running { record(.holdToTalk, preview: true) }
+        }
+        setup.actions.cancelRecording = { [unowned self] in cancelRecording(.holdToTalk) }
+        setup.actions.validate = { chord in
+            ShortcutValidation.problem(with: chord.binding, for: .holdToTalk,
+                                       among: app.settings.storedShortcutBindings).map(ShortcutRefusal.init)
+        }
+        setup.actions.save = { app.settings.holdToTalkShortcut = $0.binding }
+        setup.actions.finish = {
+            app.settings.setupCompleted = true
+            app.navigation.closeSetup()
+        }
     }
 
     /// Whether setup should open at launch: the first time, whenever a permission is missing, and while the model
@@ -124,27 +142,13 @@ extension WindowModels {
             || status.microphone == .denied
     }
 
-    /// The step setup opens at: the start the first time, otherwise the model's step while it can be downloaded, then
-    /// the first permission that is missing.
+    /// First launch and a missing model start at Welcome. Both permission repairs live on Access.
     var setupStartStep: SetupStep {
-        let status = self.status
-        guard app.settings.setupCompleted else { return .welcome }
-        if modelCanBeDownloaded { return .model }
-        if status.microphone == .denied { return .microphone }
-        if status.accessibility == .missing { return .accessibility }
-        return .welcome
+        guard app.settings.setupCompleted, !modelCanBeDownloaded else { return .welcome }
+        return status.microphone == .denied || status.accessibility == .missing ? .access : .welcome
     }
 
-    /// The steps a setup opening now has: the model's only when the model is not on the Mac.
-    var setupSteps: [SetupStep] {
-        let here = app.download.map { $0.current == .installed } ?? true
-        return SetupStep.steps(includingModel: !here)
-    }
-
-    /// Readies setup to be shown, at the step it opens at. The steps are fixed as setup opens; setup already open and
-    /// brought forward to the model's step gains it. Once the model's step is there, it stays for that setup.
-    func prepareSetup(alreadyOpen: Bool) {
-        if !alreadyOpen { setup.steps = setupSteps }
+    func prepareSetup() {
         setup.step = setupStartStep
     }
 

@@ -109,3 +109,26 @@ extension ShortcutRefusal {
         }
     }
 }
+
+/// A chord with a non-modifier matches either side. Show the left cap for those flags on the compact keyboard.
+extension SetupChord {
+    init(_ binding: ShortcutBinding) {
+        switch binding {
+        case .modifiers(let keys): self.init(modifiers: Set(keys.map(ModifierCap.init)))
+        case .key(let code, let flags):
+            var caps = Set<ModifierCap>()
+            if flags.contains(.function) { caps.insert(.function) }
+            if flags.contains(.control) { caps.insert(.control(.left)) }
+            if flags.contains(.option) { caps.insert(.option(.left)) }
+            if flags.contains(.shift) { caps.insert(.shift(.left)) }
+            if flags.contains(.command) { caps.insert(.command(.left)) }
+            self.init(modifiers: caps, key: code)
+        }
+    }
+
+    var binding: ShortcutBinding {
+        let keys = Set(ModifierKey.allCases.filter { modifiers.contains(ModifierCap($0)) })
+        if let key { return .key(code: key, modifiers: ModifierFlags(keys)) }
+        return .modifiers(keys)
+    }
+}

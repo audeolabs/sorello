@@ -1,0 +1,191 @@
+import Foundation
+import Observation
+
+/// The app owns every side effect. The example is entirely local to the Welcome view.
+public struct SetupActions {
+    public var requestMicrophone: () -> Void = {}
+    public var openMicrophoneSettings: () -> Void = {}
+    public var openAccessibilitySettings: () -> Void = {}
+    public var openKeyboardSettings: () -> Void = {}
+    public var retryModel: () -> Void = {}
+    public var downloadModel: () -> Void = {}
+    public var setKeepRunLog: (Bool) -> Void = { _ in }
+    public var record: () -> Void = {}
+    public var cancelRecording: () -> Void = {}
+    public var validate: (SetupChord) -> ShortcutRefusal? = { _ in nil }
+    public var save: (SetupChord) -> Void = { _ in }
+    public var finish: () -> Void = {}
+
+    public init() {}
+}
+
+@Observable
+public final class SetupModel {
+    public var appName: String
+    public var step: SetupStep {
+        didSet {
+            guard oldValue != step else { return }
+            if oldValue == .shortcut { cancelCustom() }
+            if oldValue == .test { resetTest() }
+        }
+    }
+    public var microphone: MicrophoneStatus
+    public var accessibility: AccessibilityStatus
+    public var model: ModelStatus
+    public var holdToTalk: SetupChord = .function
+    public var keyName: (UInt16) -> String = { _ in "" }
+    public var doubleTap: DoubleTapChoice = .handsFree
+    public var isRecording = false
+    public var shortcutsPaused = false
+    public var keepRunLog = true
+    public var isDictationPaste: (Int64) -> Bool = { _ in false }
+    public var actions = SetupActions()
+
+    public init(appName: String, step: SetupStep = .welcome, microphone: MicrophoneStatus,
+                accessibility: AccessibilityStatus, model: ModelStatus) {
+        self.appName = appName
+        self.step = step
+        self.microphone = microphone
+        self.accessibility = accessibility
+        self.model = model
+    }
+
+    var microphoneButton: SetupButton? {
+        switch microphone {
+        case .granted: nil
+        case .notDetermined: SetupButton(title: String(localized: "Allow"), action: .requestMicrophone)
+        case .denied: SetupButton(title: String(localized: "Settings…"), action: .openMicrophoneSettings)
+        }
+    }
+
+    var accessibilityButton: SetupButton? {
+        accessibility == .missing
+            ? SetupButton(title: String(localized: "Open Settings…"), action: .openAccessibilitySettings) : nil
+    }
+
+    func perform(_ button: SetupButton) {
+        switch button.action {
+        case .requestMicrophone: actions.requestMicrophone()
+        case .openMicrophoneSettings: actions.openMicrophoneSettings()
+        case .openAccessibilitySettings: actions.openAccessibilitySettings()
+        }
+    }
+
+    public var installTitle: String? {
+        switch model {
+        case .notDownloaded(.notStarted): String(localized: "Install Speech Model")
+        case .notDownloaded(.failed): String(localized: "Try Again")
+        default: nil
+        }
+    }
+
+    var modelLine: String? {
+        switch model {
+        case .notDownloaded(.notStarted(let size)), .notDownloaded(.failed(_, let size)):
+            String(localized: "One time speech model download (\(ModelSize.words(size)))")
+        default: nil
+        }
+    }
+
+    public func install() {
+        guard installTitle != nil else { return }
+        actions.downloadModel()
+        if step == .welcome { step = .access }
+    }
+
+    var skip: SetupSkip? {
+        switch step {
+        case .welcome: return installTitle == nil ? nil : .model
+        case .shortcut: return nil
+        case .access, .test:
+            if step == .test, installTitle != nil {
+                return microphone == .granted && accessibility == .granted ? .model : .incomplete
+            }
+            switch (microphone == .granted, accessibility == .granted) {
+            case (true, true): return nil
+            case (false, true): return .microphone
+            case (true, false): return .accessibility
+            case (false, false): return .both
+            }
+        }
+    }
+
+    // MARK: Shortcut
+
+    public private(set) var draft: SetupChord?
+    public private(set) var refusal: ShortcutRefusal?
+
+    func combo(_ chord: SetupChord) -> KeyCombo {
+        let caps = chord.modifiers.map { cap -> ModifierCap in
+            guard chord.key != nil else { return cap }
+            switch cap {
+            case .control: return .control(.either)
+            case .option: return .option(.either)
+            case .command: return .command(.either)
+            case .shift: return .shift(.either)
+            case .function: return .function
+            }
+        }
+        return KeyCombo(modifiers: caps, key: chord.key.map { KeyName(label: keyName($0)) })
+    }
+
+    public func choose(_ chord: SetupChord) {
+        refusal = actions.validate(chord)
+        guard refusal == nil else { return }
+        actions.save(chord)
+        cancelCustom()
+    }
+
+    public func beginCustom() {
+        draft = SetupChord()
+        refusal = nil
+        if accessibility == .granted && !shortcutsPaused { actions.record() }
+    }
+
+    public func preview(_ chord: SetupChord) {
+        guard draft != nil else { return }
+        draft = chord
+        refusal = actions.validate(chord)
+    }
+
+    public func toggle(_ position: SetupKey) {
+        guard var chord = draft else { return }
+        switch position {
+        case .modifier(let cap):
+            if chord.modifiers.contains(cap) { chord.modifiers.remove(cap) } else { chord.modifiers.insert(cap) }
+        case .key(let code): chord.key = chord.key == code ? nil : code
+        }
+        preview(chord)
+    }
+
+    public func saveCustom() {
+        if let draft { choose(draft) }
+    }
+
+    public func cancelCustom() {
+        if draft != nil { actions.cancelRecording() }
+        draft = nil
+        refusal = nil
+    }
+
+    // MARK: Live test
+
+    public private(set) var testText = ""
+    public private(set) var isReady = false
+
+    var canTry: Bool {
+        microphone == .granted && accessibility == .granted && !shortcutsPaused && (model == .ready || model == .preparing)
+    }
+
+    /// Called synchronously by the field as it accepts an edit. Posting a key alone does not count.
+    public func editTest(_ text: String, source: Int64?) {
+        guard step == .test, canTry, !isReady else { return }
+        testText = text
+        isReady = !text.isEmpty && source.map(isDictationPaste) == true
+    }
+
+    public func resetTest() {
+        testText = ""
+        isReady = false
+    }
+}

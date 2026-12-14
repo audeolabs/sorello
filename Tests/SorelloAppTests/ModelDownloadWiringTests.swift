@@ -31,70 +31,43 @@ import Testing
         })
         #expect(harness.windows.menu.rows.first?.title == "Speech model not downloaded")
         #expect(harness.windows.menu.rows.dropFirst().first?.command == .openGeneral)
-        // At launch an absent model that can be downloaded opens setup at its step, which this setup then has.
+        // At launch an absent model that can be downloaded opens setup on Welcome.
         #expect(harness.windows.setupIsNeeded)
-        #expect(harness.windows.setupStartStep == .model)
-        #expect(harness.windows.setupSteps == SetupStep.allCases)
-        #expect(harness.windows.setup.modelSize == Self.size)
+        #expect(harness.windows.setupStartStep == .welcome)
+        #expect(harness.windows.setup.model == expected)
         try? await Task.sleep(for: .milliseconds(50))
         #expect(download.starts == 0, "Nothing starts the download at launch")
     }
 
-    @Test func aModelOnThisMacHasNoStep() async throws {
+    @Test func anInstalledModelNeedsNoSetup() async throws {
         let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
         let harness = Harness(directory: directory.url, defaults: suite.defaults, download: FakeDownload(.installed))
         harness.app.settings.setupCompleted = true
         harness.app.start()
         #expect(await eventually { harness.windows.status.model == .ready })
         #expect(!harness.windows.setupIsNeeded)
-        #expect(harness.windows.setupSteps == SetupStep.steps(includingModel: false))
+        #expect(harness.windows.setup.installTitle == nil)
         #expect(harness.windows.setupStartStep == .welcome)
     }
 
-    /// Setup that opened with the model on the Mac has no step for it. Brought forward while still open after the
-    /// model has gone, it shows the model's step, which joins its steps in their place, so Back, Continue and the
-    /// progress find it.
-    @Test func setupBroughtForwardAtTheModelsStepGainsIt() async throws {
-        let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
-        let download = FakeDownload(.installed)
-        let harness = Harness(directory: directory.url, defaults: suite.defaults, download: download)
-        harness.app.settings.setupCompleted = true
-        harness.app.start()
-        #expect(await eventually { harness.windows.status.model == .ready })
-        let setup = harness.windows.setup
-        harness.windows.prepareSetup(alreadyOpen: false)
-        #expect(setup.steps == SetupStep.steps(includingModel: false))
-
-        download.publish(.absent)
-        #expect(await eventually { harness.windows.setupStartStep == .model })
-        harness.windows.prepareSetup(alreadyOpen: true)
-        #expect(setup.step == .model)
-        #expect(setup.steps == SetupStep.allCases)
-        #expect(setup.step.previous(in: setup.steps) == .welcome)
-        #expect(setup.step.next(in: setup.steps) == .microphone)
-        #expect(setup.step.spokenPosition(in: setup.steps) == "Step 2 of 6")
-    }
-
-    /// Setup that opened without the model keeps the model's step when it is brought forward after the model arrived.
-    @Test func setupBroughtForwardKeepsTheModelsStep() async throws {
+    @Test func welcomeFollowsModelChangesWithoutRenumberingSetup() async throws {
         let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
         let download = FakeDownload(.absent)
         let harness = Harness(directory: directory.url, defaults: suite.defaults, download: download,
                               readiness: .failed(.modelMissing))
-        harness.app.settings.setupCompleted = true
         harness.app.start()
         let setup = harness.windows.setup
-        harness.windows.prepareSetup(alreadyOpen: false)
-        #expect(setup.steps == SetupStep.allCases)
-
-        download.publish(.installed)
-        #expect(await eventually { harness.windows.setupStartStep == .welcome })
-        harness.windows.prepareSetup(alreadyOpen: true)
+        await eventually { setup.installTitle == "Install Speech Model" }
+        setup.step = .shortcut
+        harness.windows.prepareSetup()
         #expect(setup.step == .welcome)
-        #expect(setup.steps == SetupStep.allCases)
+        #expect(setup.step.next == .access)
+        download.publish(.installed)
+        await eventually { setup.installTitle == nil }
+        #expect(setup.step.spokenPosition == "Step 1 of 4")
     }
 
-    /// No build for this Mac: setup still has the step, which says so, but it is not opened for it.
+    /// No build for this Mac: there is no install button.
     @Test func noBuildForThisMacIsSaidButNotOffered() async throws {
         let directory = try TemporaryDirectory(), suite = try TemporaryDefaults()
         let harness = Harness(directory: directory.url, defaults: suite.defaults, download: FakeDownload(.unavailable),
@@ -103,7 +76,6 @@ import Testing
         harness.app.start()
         #expect(await eventually { harness.windows.status.model == .notDownloaded(.unavailable) })
         #expect(!harness.windows.setupIsNeeded)
-        #expect(harness.windows.setupSteps == SetupStep.allCases)
     }
 
     /// The Download buttons in setup and on General start it, Cancel stops it, and the menu's command only opens
@@ -119,7 +91,9 @@ import Testing
         harness.windows.menu.actions.perform(.openGeneral)
         #expect(opened == [.general])
         #expect(download.starts == 0)
-        harness.windows.setup.actions.downloadModel()
+        await eventually { harness.windows.setup.installTitle == "Install Speech Model" }
+        harness.windows.setup.install()
+        #expect(harness.windows.setup.step == .access)
         #expect(download.starts == 1)
         harness.windows.main.general.actions.downloadModel()
         #expect(download.starts == 2)

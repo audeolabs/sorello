@@ -611,8 +611,8 @@ then absent again, and the download is offered again.
 
 The download:
 
-- **Only when asked.** It starts when the user presses Download, in setup
-  or on the General screen, and at no other time: not at launch, not on a
+- **Only when asked.** It starts when the user chooses Install Speech Model or
+  retries in setup, or chooses Download on the General screen, and at no other time: not at launch, not on a
   timer, and not again by itself after it fails or the app quits.
 - **What is fetched.** `bundle.json` first, which must have the SHA-256
   the pin gives. Then every file it lists, at the path it lists, each
@@ -746,6 +746,8 @@ same file with the same dictionary and rules gives the same text in both.
   `undoPressed`, and consumed only when `handle` returns true, which it
   does only while a note records.
 - Events Sorello posts itself carry a fixed tag and are ignored by the tap.
+  A fresh dictation’s paste has its own fixed tag so setup can identify it.
+  Neither tag carries content or an identifier for the dictation.
 - The shortcut recorder in Settings reads the next key or modifier set from
   the same tap. While it records, shortcut matches deliver no triggers.
   `systemInterrupted` comes from system notifications, not from the tap,
@@ -1233,20 +1235,25 @@ which `SorelloSnapshots` writes.
     leaves this Mac, and no audio is kept." It is listed after the others.
     While on, it offers Recover interrupted meetings (`meetingRecovery`).
     Turning off Meeting transcripts turns off recovery too.
-- **Setup**: welcome, the speech model, microphone, Accessibility,
-  shortcut, and a live test. The model's step is there only when the
-  model is not on the Mac as setup opens, or when setup, already open,
-  is brought forward to the model's step; then it stays for that
-  setup. The step showing is always one of setup's steps. It says how
-  large the download is and that nothing said to Sorello leaves the
-  Mac; the General screen says where it comes from.
-  Its button starts the download. Once it has started, the user
-  can go on, and it continues behind the later steps. The test has a text
-  field of its own with keyboard focus, so the dictation is pasted there
-  by the ordinary path and nowhere else; until the model is ready, the
-  test says what it is waiting for. At launch, a model that is absent and
-  can be downloaded opens setup at its step, as a missing permission
-  opens it at that permission's.
+- **Setup** has four steps. Welcome offers a two-second example with the
+  listening pill over a still wave, using invented levels and text. It never
+  records, pastes, downloads or asks for access. If needed, Welcome shows
+  the pinned size and offers Install Speech Model. That starts the download
+  and opens Access. Progress remains visible through the later steps.
+  Access offers the microphone and Accessibility separately. Not Now
+  explains the effect of just the missing choices and asks before skipping.
+  On later launches a missing downloadable model opens Welcome first,
+  otherwise a denied microphone or missing Accessibility opens Access.
+  Shortcut shows the current keys on a Mac keyboard. Fn and Right Option
+  are presets. Custom previews a recorded or clicked shortcut before Use
+  Shortcut saves it, with the same validation as Settings. Cancel leaves
+  the binding alone.
+  Try it offers fixes for missing prerequisites and the same Keep Run Log
+  switch as General. It focuses its own field for the ordinary paste. Only
+  a fresh dictation pasted into that field shows Ready. Typing, an ordinary
+  paste, Paste Again and a posted key that never arrives cannot do that.
+  Ready shows the words and where to change the shortcut in the menu bar.
+  Try Again clears the field. Return never dismisses this step.
 - **Transcribe**: the main window's screen that turns an audio or video
   file into text (section 5, "Transcribing a file"). There is no window
   of its own. It has these states, each drawn by `SorelloUI` from a

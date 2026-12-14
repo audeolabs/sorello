@@ -167,6 +167,7 @@ final class FakeKeys: KeyPoster {
         var mayPost = true
         var modifiers: ModifierFlags = []
         var refusePosting = false
+        var dictationPastes: [Bool] = []
         /// Runs after a key is posted, with its code.
         var onPost: (@Sendable (UInt16) -> Void)?
     }
@@ -186,9 +187,11 @@ final class FakeKeys: KeyPoster {
 
     func modifiersDown() -> ModifierFlags { state.withLock { $0.modifiers } }
 
-    func post(key: UInt16, modifiers: ModifierFlags) -> Bool {
+    func post(key: UInt16, modifiers: ModifierFlags, dictation: Bool) -> Bool {
         guard let hook = state.withLock({ state -> (@Sendable (UInt16) -> Void)?? in
-            state.refusePosting ? nil : .some(state.onPost)
+            guard !state.refusePosting else { return nil }
+            state.dictationPastes.append(dictation)
+            return .some(state.onPost)
         }) else { return false }
         log.append(.post(key: key, modifiers: modifiers, at: clock.now))
         hook?(key)

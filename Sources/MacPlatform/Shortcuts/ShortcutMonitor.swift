@@ -177,7 +177,7 @@ public final class ShortcutMonitor {
             checkSecureInput()
             return false
         case .key(let raw):
-            guard raw.sourceUserData != SyntheticEvents.tag else { return false }
+            guard raw.sourceUserData != SyntheticEvents.tag, raw.sourceUserData != SyntheticEvents.dictationPaste else { return false }
             if status == .pausedBySecureInput { checkSecureInput() }
             guard let event = KeyEvent(type: raw.type, keyCode: raw.keyCode, flags: raw.flags,
                                        isRepeat: raw.isRepeat, time: clock.now, previous: physicalModifiers)

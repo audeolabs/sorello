@@ -20,6 +20,10 @@ import Testing
         #expect(down.type == .keyDown)
         #expect(up.type == .keyUp)
 
+        let (paste, _) = try #require(SystemKeyPoster.events(key: KeyCode.ansiV, modifiers: .command, dictation: true))
+        #expect(paste.getIntegerValueField(.eventSourceUserData) == SyntheticEvents.dictationPaste)
+        #expect(SyntheticEvents.dictationPaste != SyntheticEvents.tag)
+
         let (returnDown, _) = try #require(SystemKeyPoster.events(key: KeyCode.returnKey, modifiers: []))
         #expect(returnDown.getIntegerValueField(.eventSourceUserData) == SyntheticEvents.tag)
         #expect(!returnDown.flags.contains(.maskCommand))

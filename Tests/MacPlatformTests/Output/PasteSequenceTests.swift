@@ -50,6 +50,7 @@ import Testing
             .clear, .write(Self.transientImage(Self.image)), Self.paste(at: afterText),
             .clear, .write(PasteboardInserterTests.transient("Two")), Self.paste(at: afterText + afterImage),
         ])
+        #expect(h.keys.state.withLock { $0.dictationPastes } == [false, false, false])
         let last = afterText + afterImage
         #expect(await h.clock.nextDeadline() == last + PasteboardInserter.restoreDelay)
         h.clock.advance(to: last + PasteboardInserter.restoreDelay)
