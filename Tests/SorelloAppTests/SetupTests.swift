@@ -81,7 +81,7 @@ struct SetupTests {
         defer { withExtendedLifetime(target) {} }
         let edit = try #require(item.menu)
         for fresh in [false, true] {
-            field.selectAll(nil)
+            field.setSelectedRange(NSRange(location: 0, length: 0))
             let keys = try #require(SystemKeyPoster.events(key: KeyCode.ansiV, modifiers: .command, dictation: fresh))
             let event = try #require(NSEvent(cgEvent: keys.down))
             #expect(WindowModels.isDictationPaste(event) == fresh)
@@ -110,6 +110,7 @@ struct SetupTests {
         let window = try #require(presenter.window(.setup))
         await eventually { setup.accessibility == .granted && setup.shortcutStatus == .running }
         setup.beginCustom()
+        setup.recordKeys()
         await eventually { harness.shortcuts.isRecording }
         NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
         #expect(!harness.shortcuts.isRecording)
@@ -143,6 +144,7 @@ struct SetupTests {
         setup.step = .shortcut
         await eventually { setup.accessibility == .granted && harness.shortcuts.status == .running }
         setup.beginCustom()
+        setup.recordKeys()
         await eventually { harness.shortcuts.isRecording }
         harness.shortcuts.press(.key(code: KeyCode.space, modifiers: .control))
         await eventually { setup.draft?.key == KeyCode.space }
@@ -151,13 +153,23 @@ struct SetupTests {
         #expect(setup.draft == nil)
         #expect(settings.holdToTalkShortcut == .function)
         setup.beginCustom()
+        setup.recordKeys()
+        await eventually { harness.shortcuts.isRecording }
         setup.toggle(.key(KeyCode.space))
+        #expect(!harness.shortcuts.isRecording)
         #expect(setup.refusal == .typingKey)
         setup.toggle(.modifier(.control(.left)))
         #expect(setup.refusal == nil)
+        let chosen = setup.draft
+        setup.recordKeys()
+        await eventually { harness.shortcuts.isRecording }
+        harness.shortcuts.press(nil)
+        await eventually { !setup.isRecording }
+        #expect(setup.draft == chosen)
         setup.saveCustom()
         #expect(settings.holdToTalkShortcut == .key(code: KeyCode.space, modifiers: .control))
         setup.beginCustom()
+        setup.recordKeys()
         await eventually { harness.shortcuts.isRecording }
         setup.step = .test
         await eventually { !harness.shortcuts.isRecording }

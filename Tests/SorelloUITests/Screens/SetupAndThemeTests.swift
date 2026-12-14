@@ -62,14 +62,29 @@ struct SetupFlowTests {
         for state in [SetupShortcutStatus.unavailable, .secureInput] {
             setup.shortcutStatus = state
             setup.beginCustom()
+            setup.recordKeys()
             #expect(setup.draft != nil)
             #expect(!setup.canTry)
             #expect(captures == 0)
         }
         setup.shortcutStatus = .running
         setup.beginCustom()
+        #expect(captures == 0)
+        setup.recordKeys()
         #expect(captures == 1)
         #expect(setup.canTry)
+    }
+
+    @Test func savedChordsHighlightEitherSideOnlyWhenTheBindingAllowsBoth() {
+        let setup = SetupModel.sample(step: .shortcut)
+        setup.holdToTalk = .rightOption
+        #expect(setup.lights(.modifier(.option(.right))))
+        #expect(!setup.lights(.modifier(.option(.left))))
+        setup.holdToTalk = SetupChord(modifiers: [.option(.left)], key: 40)
+        #expect(setup.lights(.modifier(.option(.right))))
+        #expect(setup.lights(.modifier(.option(.left))))
+        #expect(setup.lights(.key(40)))
+        #expect(!setup.lights(.key(49)))
     }
 
     @Test func onlyDictationInTheTestFieldShowsReady() {

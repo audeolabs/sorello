@@ -746,7 +746,9 @@ same file with the same dictionary and rules gives the same text in both.
   `undoPressed`, and consumed only when `handle` returns true, which it
   does only while a note records.
 - Events Sorello posts itself carry a fixed tag and are ignored by the tap.
-  A fresh dictation’s paste has its own fixed tag so setup can identify it.
+  Only a fresh dictation pasted into Sorello itself has a distinct fixed tag,
+  so setup can identify it. A dictation recovered after voice filtering
+  counts as fresh. Other apps always receive the same ordinary tag.
   Neither tag carries content or an identifier for the dictation.
 - The shortcut recorder in Settings reads the next key or modifier set from
   the same tap. While it records, shortcut matches deliver no triggers.
@@ -1245,9 +1247,10 @@ which `SorelloSnapshots` writes.
   On later launches a missing downloadable model opens Welcome first,
   otherwise a denied microphone or missing Accessibility opens Access.
   Shortcut shows the current keys on a Mac keyboard. Fn and Right Option
-  are presets. Custom previews a recorded or clicked shortcut before Use
-  Shortcut saves it, with the same validation as Settings. Cancel leaves
-  the binding alone. Only the window that started a capture can cancel it.
+  are presets. Custom previews clicked keys, or captures a shortcut only
+  after Record Keys. A click, interruption or Escape stops capture without
+  losing the draft. Use Shortcut saves it with the same validation as
+  Settings. Cancel leaves the binding alone. Only the window that started a capture can cancel it.
   Setup releases the keyboard when its window loses focus. The onscreen
   keys still work if the monitor is unavailable. Try it requires a running
   monitor and names both sides of a modifier-only combination.
@@ -1256,7 +1259,7 @@ which `SorelloSnapshots` writes.
   a fresh dictation pasted into that field shows Ready. The field reports
   edits synchronously and the app checks the current event’s tag. Typing, an ordinary
   paste, Paste Again and a posted key that never arrives cannot do that.
-  Ready shows the words and where to change the shortcut in the menu bar.
+  Ready shows only the inserted words and where to change the shortcut in the menu bar.
   Try Again clears the field. Return never dismisses this step.
 - **Transcribe**: the main window's screen that turns an audio or video
   file into text (section 5, "Transcribing a file"). There is no window

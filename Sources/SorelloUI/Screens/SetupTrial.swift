@@ -2,6 +2,8 @@ import SwiftUI
 
 struct TrialStep: View {
     let model: SetupModel
+    @AccessibilityFocusState private var readyFocused: Bool
+    @State private var fieldFocused = false
 
     var body: some View {
         if model.isReady {
@@ -21,12 +23,16 @@ struct TrialStep: View {
             ZStack {
                 if model.testText.isEmpty {
                     HStack(spacing: 4) {
-                        Capsule().fill(Theme.aurora).frame(width: 2, height: 33)
+                        if fieldFocused {
+                            Capsule().fill(Theme.aurora).frame(width: 2, height: 33)
+                        }
                         Text("I’ll bring the coffee.").displayType(DisplayType(size: 33))
                             .foregroundStyle(.white.opacity(0.52))
                     }.accessibilityHidden(true)
                 }
-                TrialField(model: model)
+                // Leave room above the divider even when the editor scrolls.
+                TrialField(model: model, focused: $fieldFocused)
+                    .frame(height: 78)
             }
             .frame(height: 114).padding(.top, 12)
             Divider()
@@ -43,19 +49,22 @@ struct TrialStep: View {
             if model.model == .preparing {
                 Text("Your words will appear once the model is ready.").foregroundStyle(Theme.secondaryInk)
             }
-            HStack(spacing: 14) {
-                Image(systemName: "clock.arrow.circlepath").font(.title2).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Keep Run Log").font(.system(size: 14, weight: .medium))
-                    Text(model.keepRunLog ? "Save the last 20 dictations and their audio on this Mac."
-                         : "New dictations won’t be saved in Run Log.")
-                        .font(.system(size: 12.5)).foregroundStyle(Theme.secondaryInk)
-                        .fixedSize(horizontal: false, vertical: true)
+            Toggle(isOn: Binding(get: { model.keepRunLog }, set: { value in
+                model.keepRunLog = value
+                model.actions.setKeepRunLog(value)
+            })) {
+                HStack(spacing: 14) {
+                    Image(systemName: "clock.arrow.circlepath").font(.title2).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Keep Run Log").font(.system(size: 14, weight: .medium))
+                        Text(model.keepRunLog ? "Save the last 20 dictations and their audio on this Mac."
+                             : "New dictations won’t be saved in Run Log.")
+                            .font(.system(size: 12.5)).foregroundStyle(Theme.secondaryInk)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                Spacer(minLength: 0)
-                Toggle("Keep Run Log", isOn: Binding(get: { model.keepRunLog }, set: { model.actions.setKeepRunLog($0) }))
-                    .labelsHidden().toggleStyle(.switch).tint(Theme.aurora)
             }
+            .toggleStyle(.sorello)
             .frame(width: 430).multilineTextAlignment(.leading).padding(.top, 22)
         }
         .frame(width: 490).padding(.top, 90)
@@ -69,6 +78,9 @@ struct TrialStep: View {
                     .textSelection(.enabled).frame(maxWidth: .infinity, minHeight: 140)
             }.frame(height: 140).padding(.bottom, 24)
             Text("You’re ready to dictate!").displayType(DisplayType(size: 30))
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityFocused($readyFocused)
+                .onAppear { readyFocused = true }
             Text("Open \(model.appName) in the menu bar to change your shortcut.")
                 .font(.system(size: 15)).foregroundStyle(Theme.secondaryInk)
                 .lineSpacing(4).frame(width: 325, height: 54)
@@ -102,7 +114,11 @@ struct TrialStep: View {
                 Button(title, action: model.install)
             } else if let action = model.microphoneButton {
                 heading("Allow microphone access")
-                Text("Let \(model.appName) hear you while you dictate.")
+                if model.microphone == .denied {
+                    Text("Turn on \(model.appName) in Privacy & Security → Microphone.")
+                } else {
+                    Text("Let \(model.appName) hear you while you dictate.")
+                }
                 Button(action.title) { model.perform(action) }
             } else if let action = model.accessibilityButton {
                 heading("Allow Accessibility")
@@ -142,6 +158,7 @@ struct TrialStep: View {
 /// SwiftUI can defer a binding update. Neither a key without an edit nor a manual paste completes setup.
 private struct TrialField: NSViewRepresentable {
     let model: SetupModel
+    @Binding var focused: Bool
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
@@ -156,32 +173,88 @@ private struct TrialField: NSViewRepresentable {
         field.isVerticallyResizable = true
         field.autoresizingMask = [.width]
         field.textContainer?.widthTracksTextView = true
-        field.textContainerInset = NSSize(width: 0, height: 35)
         field.font = DisplayType(size: 33).face
         field.textColor = .white
-        field.insertionPointColor = model.testText.isEmpty ? .clear : NSColor(Theme.aurora)
         field.string = model.testText
         field.alignment = .center
         field.setAccessibilityLabel(String(localized: "Try a sentence"))
         field.edit = model.editTest
+        field.showFocus = { focused = $0 }
+        field.keepingLog = model.keepRunLog
+        field.updateAppearance()
         scroll.documentView = field
         return scroll
     }
 
-    func updateNSView(_ view: NSScrollView, context: Context) {}
+    func updateNSView(_ view: NSScrollView, context: Context) {
+        guard let field = view.documentView as? Field else { return }
+        if field.string != model.testText {
+            field.string = model.testText
+            field.updateAppearance()
+        }
+        if field.keepingLog != model.keepRunLog {
+            field.keepingLog = model.keepRunLog
+            field.focus()
+        }
+    }
 
     private final class Field: NSTextView {
-        var edit: ((String) -> Void)?
+        var edit: ((String, String?) -> Void)?
+        var showFocus: ((Bool) -> Void)?
+        var keepingLog = false
+        private var replacement: String?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            let center = NotificationCenter.default
+            center.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
+            center.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
+            guard let window else { return }
+            center.addObserver(self, selector: #selector(focus), name: NSWindow.didBecomeKeyNotification, object: window)
+            center.addObserver(self, selector: #selector(updateFocus), name: NSWindow.didResignKeyNotification, object: window)
+            focus()
+        }
+
+        @objc func focus() {
             window?.makeFirstResponder(self)
+            updateFocus()
+        }
+
+        override func becomeFirstResponder() -> Bool {
+            let accepted = super.becomeFirstResponder()
+            updateFocus()
+            return accepted
+        }
+
+        override func resignFirstResponder() -> Bool {
+            let accepted = super.resignFirstResponder()
+            updateFocus()
+            return accepted
+        }
+
+        @objc private func updateFocus() {
+            Task { @MainActor [weak self] in
+                guard let self, let window else { return }
+                showFocus?(window.isKeyWindow && window.firstResponder === self)
+            }
+        }
+
+        func updateAppearance() {
+            insertionPointColor = string.isEmpty ? .clear : NSColor(Theme.aurora)
+            textContainerInset = NSSize(width: 0, height: string.isEmpty ? 19 : 0)
+        }
+
+        override func shouldChangeText(in range: NSRange, replacementString text: String?) -> Bool {
+            let accepted = super.shouldChangeText(in: range, replacementString: text)
+            replacement = accepted ? text : nil
+            return accepted
         }
 
         override func didChangeText() {
             super.didChangeText()
-            insertionPointColor = string.isEmpty ? .clear : NSColor(Theme.aurora)
-            edit?(string)
+            updateAppearance()
+            edit?(string, replacement)
+            replacement = nil
         }
     }
 }

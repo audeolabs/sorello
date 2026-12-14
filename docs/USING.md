@@ -16,8 +16,8 @@ Sorello lives in the menu bar. It shows in the Dock only while one of its window
    the 138 MB model once from Hugging Face. Setup continues while it downloads.
 2. **Access.** Allow the microphone to dictate. For Accessibility, open System Settings, drag Sorello from
    the card into the list and turn it on. This lets Sorello use your shortcut and paste across apps.
-3. **Shortcut.** Choose **fn**, **Right ⌥** or **Custom**. For a custom shortcut, press the keys or select
-   them on the keyboard in setup, then choose **Use Shortcut**.
+3. **Shortcut.** Choose **fn**, **Right ⌥** or **Custom**. For a custom shortcut, select keys onscreen
+   or choose **Record Keys** and press your shortcut. Then choose **Use Shortcut**.
 4. **Try it.** Choose whether to keep your last 20 dictations and their audio on this Mac. Hold your
    shortcut, speak and release. When your words appear, choose **Try Again** or **Done**.
 

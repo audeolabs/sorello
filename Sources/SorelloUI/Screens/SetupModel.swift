@@ -55,7 +55,7 @@ public final class SetupModel {
         switch microphone {
         case .granted: nil
         case .notDetermined: SetupButton(title: String(localized: "Allow"), action: .requestMicrophone)
-        case .denied: SetupButton(title: String(localized: "Settings…"), action: .openMicrophoneSettings)
+        case .denied: SetupButton(title: String(localized: "Open Settings…"), action: .openMicrophoneSettings)
         }
     }
 
@@ -117,17 +117,17 @@ public final class SetupModel {
     public private(set) var refusal: ShortcutRefusal?
 
     func combo(_ chord: SetupChord) -> KeyCombo {
-        let caps = chord.modifiers.map { cap -> ModifierCap in
-            guard chord.key != nil else { return cap }
-            switch cap {
-            case .control: return .control(.either)
-            case .option: return .option(.either)
-            case .command: return .command(.either)
-            case .shift: return .shift(.either)
-            case .function: return .function
-            }
-        }
+        let caps = chord.modifiers.map { chord.key == nil ? $0 : $0.eitherSide }
         return KeyCombo(modifiers: caps, key: chord.key.map { KeyName(label: keyName($0)) })
+    }
+
+    /// A saved binding with a non-modifier accepts either side. While editing, light just the keys chosen.
+    func lights(_ position: SetupKey) -> Bool {
+        if let draft { return draft.contains(position) }
+        if holdToTalk.key != nil, case .modifier(let cap) = position {
+            return holdToTalk.modifiers.contains { $0.eitherSide == cap.eitherSide }
+        }
+        return holdToTalk.contains(position)
     }
 
     public func choose(_ chord: SetupChord) {
@@ -142,7 +142,10 @@ public final class SetupModel {
     public func beginCustom() {
         draft = SetupChord()
         refusal = nil
-        if canRecord { actions.record() }
+    }
+
+    public func recordKeys() {
+        if draft != nil && canRecord { actions.record() }
     }
 
     public func preview(_ chord: SetupChord) {
@@ -153,6 +156,8 @@ public final class SetupModel {
 
     public func toggle(_ position: SetupKey) {
         guard var chord = draft else { return }
+        // The recorder may already be armed even before its observable status reaches the view.
+        actions.cancelRecording()
         switch position {
         case .modifier(let cap):
             if chord.modifiers.contains(cap) { chord.modifiers.remove(cap) } else { chord.modifiers.insert(cap) }
@@ -181,10 +186,11 @@ public final class SetupModel {
     }
 
     /// Called synchronously by the field as it accepts an edit. Posting a key alone does not count.
-    public func editTest(_ text: String) {
+    public func editTest(_ text: String, inserted: String? = nil) {
         guard step == .test, canTry, !isReady else { return }
-        testText = text
-        isReady = !text.isEmpty && isDictationPaste()
+        let pasted = inserted ?? text
+        isReady = !pasted.isEmpty && isDictationPaste()
+        testText = isReady ? pasted : text
     }
 
     public func resetTest() {

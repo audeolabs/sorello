@@ -4,6 +4,6 @@
 public enum SyntheticEvents {
     /// "SORELLO" in ASCII.
     public static let tag: Int64 = 0x53_4F_52_45_4C_4C_4F
-    /// Only Command-V from a fresh dictation. Setup recognizes it on delivery to its own field.
+    /// Only Command-V from a fresh dictation into Sorello. Setup recognizes it on delivery to its own field.
     public static let dictationPaste: Int64 = 0x53_4F_52_45_4C_4C_4F_01
 }

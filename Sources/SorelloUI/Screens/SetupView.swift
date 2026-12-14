@@ -62,7 +62,13 @@ public struct SetupView: View {
                     Text(ModelSize.progress(received: received, of: size)).monospacedDigit()
                 case .ready: Label("Model ready", systemImage: "checkmark").foregroundStyle(Theme.aurora)
                 case .preparing: Text("Preparing model…")
-                case .failed, .notDownloaded(.failed): Text("Model unavailable")
+                case .notDownloaded(.failed):
+                    Button { model.step = .welcome } label: {
+                        Label("Download failed", systemImage: "exclamationmark.triangle.fill")
+                    }
+                    .buttonStyle(QuietButtonStyle(size: .compact))
+                    .accessibilityHint("Return to Welcome to retry the download.")
+                case .failed, .notDownloaded(.unavailable): Text("Model unavailable")
                 default: EmptyView()
                 }
             }
@@ -89,7 +95,8 @@ public struct SetupView: View {
             }
         } else if model.draft != nil {
             HStack(spacing: 16) {
-                Button("Cancel", action: model.cancelCustom).buttonStyle(QuietButtonStyle())
+                Button("Cancel", action: model.cancelCustom)
+                    .keyboardShortcut(.cancelAction).buttonStyle(QuietButtonStyle())
                 Button("Use Shortcut", action: model.saveCustom)
                     .buttonStyle(SetupButtonStyle())
                     .disabled(model.draft == SetupChord() || model.refusal != nil)
@@ -155,7 +162,7 @@ private struct WelcomeStep: View {
             } else {
                 HStack(spacing: 5) {
                     Text(example == .playing ? "Holding" : "Hold")
-                    KeyCaps(model.combo(model.holdToTalk))
+                    KeyCaps(model.combo(model.holdToTalk), wraps: true)
                     if example == .idle { Text("to speak. Let go to type.") }
                 }.foregroundStyle(Theme.secondaryInk)
             }
@@ -175,6 +182,7 @@ private struct WelcomeStep: View {
             guard example == .playing else { return }
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
             example = .finished
+            AccessibilityNotification.Announcement(String(localized: "I’ll bring the coffee.")).post()
         }
     }
 }
@@ -206,6 +214,7 @@ private struct AccessStep: View {
             if let button {
                 Button { model.perform(button) } label: { Text(button.title).frame(minWidth: 94) }
                     .buttonStyle(SetupButtonStyle(compact: true))
+                    .accessibilityHint(Text(title))
             } else {
                 Label("Allowed", systemImage: "checkmark").foregroundStyle(Theme.aurora).frame(width: 126)
             }
@@ -226,7 +235,7 @@ struct SetupButtonStyle: ButtonStyle {
             .foregroundStyle(Theme.ink)
             .padding(.horizontal, compact ? 15 : 26)
             .frame(minHeight: compact ? 31 : 43)
-            .background(LinearGradient(colors: [Color(white: hovering ? 0.23 : 0.16), Theme.card],
+            .background(LinearGradient(colors: [Color(white: hovering && enabled ? 0.23 : 0.16), Theme.card],
                                        startPoint: .top, endPoint: .bottom), in: Pill())
             .overlay(Pill().strokeBorder(.white.opacity(0.32), lineWidth: 1))
             .contentShape(Pill())

@@ -8,12 +8,13 @@ struct ShortcutStep: View {
         VStack(spacing: 0) {
             SetupKeyboard(model: model).padding(.top, 56).frame(height: 277)
             if let draft = model.draft {
-                Text("Press your shortcut").displayType(DisplayType(size: 35))
-                Text(model.isRecording ? "Use your keyboard or select keys above." : "Select keys above.")
+                Text(model.isRecording ? "Press your shortcut" : "Custom shortcut").displayType(DisplayType(size: 35))
+                Text(model.isRecording ? "Press Escape to stop recording." : "Select keys on the keyboard above.")
                     .padding(.top, 12)
                 Group {
                     if draft == SetupChord() {
-                        Text("Waiting for keys…").foregroundStyle(Theme.secondaryInk)
+                        Text(model.isRecording ? "Listening for keys…" : "No keys selected")
+                            .foregroundStyle(Theme.secondaryInk)
                     } else {
                         KeyCaps(model.combo(draft), wraps: true)
                     }
@@ -21,7 +22,7 @@ struct ShortcutStep: View {
                 if model.accessibility == .granted && model.shortcutStatus == .unavailable {
                     Button("Retry Keyboard Access", action: model.actions.retryShortcuts).buttonStyle(QuietButtonStyle())
                 } else if model.canRecord && !model.isRecording {
-                    Button("Record Again", action: model.beginCustom).buttonStyle(QuietButtonStyle())
+                    Button("Record Keys", action: model.recordKeys).buttonStyle(SetupButtonStyle(compact: true))
                 }
             } else {
                 Text("Choose your shortcut").displayType(DisplayType(size: 35))
@@ -44,11 +45,17 @@ struct ShortcutStep: View {
         }
         .font(.system(size: 15))
         .frame(width: 550)
+        .onChange(of: model.draft) { _, chord in
+            if let chord, chord != SetupChord() {
+                let message = model.refusal?.message ?? model.combo(chord).spokenLabel
+                AccessibilityNotification.Announcement(message).post()
+            }
+        }
     }
 
     @ViewBuilder private var notes: some View {
         if let refusal = model.refusal {
-            Text(refusal.message).foregroundStyle(.yellow)
+            InlineMessage(refusal.message)
         } else if model.draft != nil {
             Text("Choose a modifier on its own or combine it with another key.")
         } else {
@@ -64,10 +71,15 @@ struct ShortcutStep: View {
                     } label: {
                         Label("Does fn open the emoji picker?", systemImage: help ? "chevron.down" : "chevron.right")
                     }.buttonStyle(QuietButtonStyle())
-                    if help {
-                        Text("Set the fn or Globe key to “Do Nothing” in Keyboard settings.")
-                        Button("Open Keyboard Settings…", action: model.actions.openKeyboardSettings)
-                            .buttonStyle(QuietButtonStyle(size: .compact))
+                    .popover(isPresented: $help) {
+                        VStack(spacing: 12) {
+                            Text("Set the fn or Globe key to “Do Nothing” in Keyboard settings.")
+                                .frame(width: 270).fixedSize(horizontal: false, vertical: true)
+                            Button("Open Keyboard Settings…") {
+                                help = false
+                                model.actions.openKeyboardSettings()
+                            }.buttonStyle(SetupButtonStyle(compact: true))
+                        }.padding(18)
                     }
                 }
             }
@@ -86,7 +98,7 @@ struct ShortcutStep: View {
                 .foregroundStyle(active ? Theme.ink : Theme.secondaryInk)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SetupKeyStyle(radius: 9))
         .accessibilityLabel(chord.map { model.combo($0).spokenLabel } ?? String(localized: "Custom shortcut"))
         .accessibilityAddTraits(active ? .isSelected : [])
     }
@@ -99,7 +111,6 @@ private struct SetupKeyboard: View {
     private let unit: CGFloat = 36
     private let gap: CGFloat = 4
     private var editing: Bool { model.draft != nil }
-    private var chord: SetupChord { model.draft ?? model.holdToTalk }
 
     var body: some View {
         VStack(spacing: gap) {
@@ -156,31 +167,30 @@ private struct SetupKeyboard: View {
         }
     }
 
-    private func key(_ position: SetupKey?, _ legend: String, _ width: CGFloat = 1, half: Bool = false) -> some View {
-        let selected = position.map(chord.contains) == true
+    @ViewBuilder private func key(_ position: SetupKey?, _ legend: String, _ width: CGFloat = 1, half: Bool = false) -> some View {
+        let selected = position.map(model.lights) == true
         let face = RoundedRectangle(cornerRadius: half ? 4 : 6)
-        return Button {
-            if let position { model.toggle(position) }
-        } label: {
-            VStack(spacing: 0) {
-                if position == .modifier(.function) { Image(systemName: "globe") }
-                Text(legend).lineLimit(1).minimumScaleFactor(0.5)
-            }
-            .font(.system(size: half || legend == "fn" ? 10 : 12, weight: .medium))
-            .foregroundStyle(selected ? Theme.ink : Theme.secondaryInk)
-            .frame(width: width * unit - gap, height: half ? 14 : 32)
-            .background(face.fill(LinearGradient(colors: [Color(white: 0.15), Color(white: 0.06)],
-                                                 startPoint: .top, endPoint: .bottom)))
-            .background(face.fill(.black).offset(y: 2))
-            .overlay(face.fill(Theme.aurora.opacity(selected ? 0.22 : 0)))
-            .overlay(face.stroke(selected ? Theme.aurora : .black, lineWidth: 1.3))
-            .shadow(color: Theme.aurora.opacity(selected ? 0.7 : 0), radius: 7)
+        let cap = VStack(spacing: 0) {
+            if position == .modifier(.function) { Image(systemName: "globe") }
+            Text(legend).lineLimit(1).minimumScaleFactor(0.5)
         }
-        .buttonStyle(.plain)
-        .allowsHitTesting(editing && position != nil)
-        .accessibilityHidden(position == nil)
-        .accessibilityLabel(name(position, legend: legend))
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .font(.system(size: half || legend == "fn" ? 10 : 12, weight: .medium))
+        .foregroundStyle(selected ? Theme.ink : Theme.secondaryInk)
+        .frame(width: width * unit - gap, height: half ? 14 : 32)
+        .background(face.fill(LinearGradient(colors: [Color(white: 0.15), Color(white: 0.06)],
+                                             startPoint: .top, endPoint: .bottom)))
+        .background(face.fill(.black).offset(y: 2))
+        .overlay(face.fill(Theme.aurora.opacity(selected ? 0.22 : 0)))
+        .overlay(face.stroke(selected ? Theme.aurora : .black, lineWidth: 1.3))
+        .shadow(color: Theme.aurora.opacity(selected ? 0.7 : 0), radius: 7)
+        if editing, let position {
+            Button { model.toggle(position) } label: { cap }
+                .buttonStyle(SetupKeyStyle(radius: half ? 4 : 6))
+                .accessibilityLabel(name(position, legend: legend))
+                .accessibilityAddTraits(selected ? .isSelected : [])
+        } else {
+            cap.accessibilityHidden(true)
+        }
     }
 
     private func name(_ position: SetupKey?, legend: String) -> String {
@@ -189,5 +199,16 @@ private struct SetupKeyboard: View {
         case .key(let code): model.keyName(code).isEmpty ? legend : model.keyName(code)
         case nil: legend
         }
+    }
+}
+
+private struct SetupKeyStyle: ButtonStyle {
+    let radius: CGFloat
+    @Environment(\.isFocused) private var focused
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.65 : 1)
+            .focusRing(RoundedRectangle(cornerRadius: radius), isFocused: focused)
     }
 }

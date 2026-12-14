@@ -483,6 +483,7 @@ private final class VoiceRig {
 
         rig.harness.pill.onNoticeAction(id, VoiceIsolationCoordinator.ActionID.transcribeAnyway)
         await eventually { rig.harness.inserter.composed.count == 1 }
+        #expect(rig.harness.inserter.composed.first?.isDictation == true)
         #expect(rig.harness.speech.retries == 1, "The unwrapped engine heard it")
         await eventually { !rig.voice.holdsRecoveryAudio }
         #expect(rig.voice.enrollment == .enrolled(micCount: 1, hasTemporaryShift: false))
@@ -496,6 +497,7 @@ private final class VoiceRig {
         let id = try await rig.offer()
         rig.voice.noticeAction(id, action: VoiceIsolationCoordinator.ActionID.thatWasMe)
         await eventually { rig.harness.inserter.composed.count == 1 }
+        #expect(rig.harness.inserter.composed.first?.isDictation == true)
         await eventually { !rig.voice.holdsRecoveryAudio }
         #expect(rig.voice.enrollment == .enrolled(micCount: 1, hasTemporaryShift: true))
         #expect(rig.voice.labsUIState.enrollment == .enrolled(micCount: 1, hasTemporaryShift: true))

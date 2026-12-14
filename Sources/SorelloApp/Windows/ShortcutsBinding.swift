@@ -55,7 +55,7 @@ extension WindowModels {
             guard self.recordingNumber == number else { return }
             live.recording = nil
             if preview {
-                if let binding { self.setup.preview(SetupChord(binding)) } else { self.setup.cancelCustom() }
+                if let binding { self.setup.preview(SetupChord(binding)) }
                 return
             }
             guard let binding else { return }

@@ -511,7 +511,9 @@ public final class PasteboardInserter: TextInserting {
             guard let app, frontmost.frontmostProcessID() == app, fieldConfirmed else { return .blocked(.targetChanged) }
             beforePosting?()
             let posted = switch key {
-            case .paste(let dictation): keys.post(key: pasteKey(), modifiers: .command, dictation: dictation)
+            case .paste(let dictation):
+                keys.post(key: pasteKey(), modifiers: .command,
+                          dictation: dictation && app == ProcessInfo.processInfo.processIdentifier)
             case .returnKey: keys.post(key: KeyCode.returnKey, modifiers: [], dictation: false)
             }
             return posted ? .posted(at: clock.now) : .eventsUnavailable
