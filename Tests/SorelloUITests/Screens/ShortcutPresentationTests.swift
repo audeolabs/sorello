@@ -59,5 +59,7 @@ struct ShortcutPresentationTests {
         #expect(SetupCopy.testInstruction(hold: .function) == "Hold fn, say a few words, then let go.")
         #expect(SetupCopy.testInstruction(hold: KeyCombo(modifiers: [.option(.right)]))
                 == "Hold Right ⌥, say a few words, then let go.")
+        let mixed = KeyCombo(modifiers: [.option(.right), .command(.left)])
+        #expect(SetupCopy.testInstruction(hold: mixed) == "Hold Right ⌥ + Left ⌘, say a few words, then let go.")
     }
 }

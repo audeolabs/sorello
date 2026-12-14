@@ -129,9 +129,13 @@ public enum ScreenSnapshots {
         let custom = SetupModel.sample(step: .shortcut, microphone: .granted, accessibility: .granted)
         custom.beginCustom()
         custom.toggle(.modifier(.command(.right)))
+        let unavailable = SetupModel.sample(step: .test, microphone: .granted, accessibility: .granted)
+        unavailable.shortcutStatus = .unavailable
+        let sided = SetupModel.sample(step: .test, microphone: .granted, accessibility: .granted)
+        sided.holdToTalk = SetupChord(modifiers: [.option(.right), .command(.left)])
         let success = SetupModel.sample(step: .test, microphone: .granted, accessibility: .granted)
-        success.isDictationPaste = { _ in true }
-        success.editTest("I’ll bring the coffee.", source: 1)
+        success.isDictationPaste = { true }
+        success.editTest("I’ll bring the coffee.")
         let preparing = ModelStatus.preparing
         let scenes: [(String, SetupModel)] = [
             ("welcome", .sample(step: .welcome, model: .sampleNotDownloaded)),
@@ -148,6 +152,8 @@ public enum ScreenSnapshots {
             ("test", .sample(step: .test, microphone: .granted, accessibility: .granted)),
             ("test-preparing", .sample(step: .test, microphone: .granted, accessibility: .granted, model: preparing)),
             ("test-done", success),
+            ("test-shortcuts-unavailable", unavailable),
+            ("test-sided", sided),
             ("test-failed", .sample(step: .test, microphone: .granted, accessibility: .granted,
                                     model: .failed(.couldNotLoad))),
             ("test-full", .sample(step: .test, microphone: .granted, accessibility: .granted,

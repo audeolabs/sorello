@@ -30,7 +30,7 @@ struct TrialStep: View {
             }
             .frame(height: 114).padding(.top, 12)
             Divider()
-            Text(model.combo(model.holdToTalk).inlineLabel)
+            Text(SetupCopy.testKeys(model.combo(model.holdToTalk)))
                 .font(.system(size: 22, weight: .medium))
                 .lineLimit(1).minimumScaleFactor(0.6)
                 .padding(.horizontal, 20).frame(minWidth: 83, minHeight: 64)
@@ -108,7 +108,11 @@ struct TrialStep: View {
                 heading("Allow Accessibility")
                 Text("Use your shortcut in any app to paste words at the cursor.")
                 Button(action.title) { model.perform(action) }
-            } else if model.shortcutsPaused {
+            } else if model.shortcutStatus == .unavailable {
+                heading("Shortcuts aren’t available")
+                Text("Try again. If your shortcut still doesn’t work, quit and reopen \(model.appName).")
+                Button("Retry Keyboard Access", action: model.actions.retryShortcuts)
+            } else if model.shortcutStatus == .secureInput {
                 heading("Shortcuts are paused")
                 Text("A password field is using the keyboard. Leave that field to try dictating.")
             } else if case .failed(let problem) = model.model {
@@ -167,7 +171,7 @@ private struct TrialField: NSViewRepresentable {
     func updateNSView(_ view: NSScrollView, context: Context) {}
 
     private final class Field: NSTextView {
-        var edit: ((String, Int64?) -> Void)?
+        var edit: ((String) -> Void)?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -177,8 +181,7 @@ private struct TrialField: NSViewRepresentable {
         override func didChangeText() {
             super.didChangeText()
             insertionPointColor = string.isEmpty ? .clear : NSColor(Theme.aurora)
-            let source = NSApp.currentEvent?.cgEvent?.getIntegerValueField(.eventSourceUserData)
-            edit?(string, source)
+            edit?(string)
         }
     }
 }

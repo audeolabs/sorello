@@ -9,6 +9,10 @@ nonisolated public enum SetupStep: Int, CaseIterable, Sendable {
     public var spokenPosition: String { String(localized: "Step \(rawValue + 1) of \(Self.allCases.count)") }
 }
 
+public enum SetupShortcutStatus: Sendable {
+    case running, secureInput, unavailable
+}
+
 enum SetupSkip: Equatable {
     case model, microphone, accessibility, both, incomplete
 
@@ -82,6 +86,11 @@ nonisolated public enum SetupCopy {
     }
 
     public static func testInstruction(hold: KeyCombo) -> String {
-        String(localized: "Hold \(hold.inlineLabel), say a few words, then let go.")
+        String(localized: "Hold \(testKeys(hold)), say a few words, then let go.")
+    }
+
+    static func testKeys(_ hold: KeyCombo) -> String {
+        guard hold.key == nil, hold.modifiers.count > 1 else { return hold.inlineLabel }
+        return hold.modifiers.map { KeyCombo(modifiers: [$0]).inlineLabel }.joined(separator: " + ")
     }
 }

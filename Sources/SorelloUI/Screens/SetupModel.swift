@@ -7,6 +7,7 @@ public struct SetupActions {
     public var openMicrophoneSettings: () -> Void = {}
     public var openAccessibilitySettings: () -> Void = {}
     public var openKeyboardSettings: () -> Void = {}
+    public var retryShortcuts: () -> Void = {}
     public var retryModel: () -> Void = {}
     public var downloadModel: () -> Void = {}
     public var setKeepRunLog: (Bool) -> Void = { _ in }
@@ -36,9 +37,9 @@ public final class SetupModel {
     public var keyName: (UInt16) -> String = { _ in "" }
     public var doubleTap: DoubleTapChoice = .handsFree
     public var isRecording = false
-    public var shortcutsPaused = false
+    public var shortcutStatus: SetupShortcutStatus = .running
     public var keepRunLog = true
-    public var isDictationPaste: (Int64) -> Bool = { _ in false }
+    public var isDictationPaste: () -> Bool = { false }
     public var actions = SetupActions()
 
     public init(appName: String, step: SetupStep = .welcome, microphone: MicrophoneStatus,
@@ -136,10 +137,12 @@ public final class SetupModel {
         cancelCustom()
     }
 
+    var canRecord: Bool { accessibility == .granted && shortcutStatus == .running }
+
     public func beginCustom() {
         draft = SetupChord()
         refusal = nil
-        if accessibility == .granted && !shortcutsPaused { actions.record() }
+        if canRecord { actions.record() }
     }
 
     public func preview(_ chord: SetupChord) {
@@ -174,14 +177,14 @@ public final class SetupModel {
     public private(set) var isReady = false
 
     var canTry: Bool {
-        microphone == .granted && accessibility == .granted && !shortcutsPaused && (model == .ready || model == .preparing)
+        microphone == .granted && canRecord && (model == .ready || model == .preparing)
     }
 
     /// Called synchronously by the field as it accepts an edit. Posting a key alone does not count.
-    public func editTest(_ text: String, source: Int64?) {
+    public func editTest(_ text: String) {
         guard step == .test, canTry, !isReady else { return }
         testText = text
-        isReady = !text.isEmpty && source.map(isDictationPaste) == true
+        isReady = !text.isEmpty && isDictationPaste()
     }
 
     public func resetTest() {

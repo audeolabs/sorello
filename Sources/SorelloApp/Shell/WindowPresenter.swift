@@ -118,7 +118,14 @@ final class WindowPresenter {
     }
 
     func showSetup(_ model: SetupModel, title: String) {
+        let opening = !isOpen(.setup)
         show(.setup) { Self.setupWindow(model, title: title) }
+        guard opening, let window = made[.setup] else { return }
+        let resign = NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification,
+                                                             object: window, queue: nil) { [weak model] _ in
+            MainActor.assumeIsolated { model?.actions.cancelRecording() }
+        }
+        observers[.setup]?.append(resign)
     }
 
     func closeSetup() {

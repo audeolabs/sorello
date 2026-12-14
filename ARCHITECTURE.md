@@ -1247,10 +1247,14 @@ which `SorelloSnapshots` writes.
   Shortcut shows the current keys on a Mac keyboard. Fn and Right Option
   are presets. Custom previews a recorded or clicked shortcut before Use
   Shortcut saves it, with the same validation as Settings. Cancel leaves
-  the binding alone.
+  the binding alone. Only the window that started a capture can cancel it.
+  Setup releases the keyboard when its window loses focus. The onscreen
+  keys still work if the monitor is unavailable. Try it requires a running
+  monitor and names both sides of a modifier-only combination.
   Try it offers fixes for missing prerequisites and the same Keep Run Log
   switch as General. It focuses its own field for the ordinary paste. Only
-  a fresh dictation pasted into that field shows Ready. Typing, an ordinary
+  a fresh dictation pasted into that field shows Ready. The field reports
+  edits synchronously and the app checks the current event’s tag. Typing, an ordinary
   paste, Paste Again and a posted key that never arrives cannot do that.
   Ready shows the words and where to change the shortcut in the menu bar.
   Try Again clears the field. Return never dismisses this step.

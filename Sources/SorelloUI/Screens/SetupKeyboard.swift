@@ -18,7 +18,9 @@ struct ShortcutStep: View {
                         KeyCaps(model.combo(draft), wraps: true)
                     }
                 }.frame(height: 68)
-                if model.accessibility == .granted && !model.shortcutsPaused && !model.isRecording {
+                if model.accessibility == .granted && model.shortcutStatus == .unavailable {
+                    Button("Retry Keyboard Access", action: model.actions.retryShortcuts).buttonStyle(QuietButtonStyle())
+                } else if model.canRecord && !model.isRecording {
                     Button("Record Again", action: model.beginCustom).buttonStyle(QuietButtonStyle())
                 }
             } else {

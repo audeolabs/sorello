@@ -239,7 +239,7 @@ public extension SetupModel {
                        testText: String = "") -> SetupModel {
         let setup = SetupModel(appName: "Sorello", step: step, microphone: microphone,
                                accessibility: accessibility, model: model)
-        setup.editTest(testText, source: nil)
+        setup.editTest(testText)
         return setup
     }
 }

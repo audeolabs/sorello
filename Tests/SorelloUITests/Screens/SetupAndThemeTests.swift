@@ -55,23 +55,40 @@ struct SetupFlowTests {
         #expect(!setup.canTry)
     }
 
+    @Test func trialAndPhysicalRecordingRequireARunningMonitor() {
+        let setup = SetupModel.sample(step: .shortcut, microphone: .granted, accessibility: .granted)
+        var captures = 0
+        setup.actions.record = { captures += 1 }
+        for state in [SetupShortcutStatus.unavailable, .secureInput] {
+            setup.shortcutStatus = state
+            setup.beginCustom()
+            #expect(setup.draft != nil)
+            #expect(!setup.canTry)
+            #expect(captures == 0)
+        }
+        setup.shortcutStatus = .running
+        setup.beginCustom()
+        #expect(captures == 1)
+        #expect(setup.canTry)
+    }
+
     @Test func onlyDictationInTheTestFieldShowsReady() {
         let setup = SetupModel.sample(step: .test, microphone: .granted, accessibility: .granted)
         #expect(setup.canTry)
-        setup.editTest("Typed.", source: nil)
+        setup.editTest("Typed.")
         #expect(!setup.isReady)
-        setup.editTest("Manual paste.", source: 22)
+        setup.editTest("Manual paste.")
         #expect(!setup.isReady)
-        setup.isDictationPaste = { $0 == 33 }
-        setup.editTest("", source: 33)
+        setup.isDictationPaste = { true }
+        setup.editTest("")
         #expect(!setup.isReady)
-        setup.editTest("Meet at seven.", source: 33)
+        setup.editTest("Meet at seven.")
         #expect(setup.isReady)
         #expect(setup.testText == "Meet at seven.")
         setup.resetTest()
         #expect(!setup.isReady && setup.testText.isEmpty)
         setup.step = .shortcut
-        setup.editTest("Elsewhere.", source: 33)
+        setup.editTest("Elsewhere.")
         #expect(!setup.isReady && setup.testText.isEmpty)
     }
 

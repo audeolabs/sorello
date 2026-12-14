@@ -27,8 +27,12 @@ final class LiveState {
     var accessibilityTrusted = false
     /// The microphones connected now.
     var microphones: [AudioInputDevice] = []
-    /// The shortcut being recorded, if any.
-    var recording: ShortcutKind?
+    /// Both windows can record Hold to Talk. Only the one that started a recording owns it.
+    enum Recorder: Equatable {
+        case settings(ShortcutKind)
+        case setup
+    }
+    var recording: Recorder?
     /// The last refused recording for each action, until the next attempt.
     var refusals: [ShortcutKind: ShortcutRefusal] = [:]
     /// The Run Log entry whose audio is playing.

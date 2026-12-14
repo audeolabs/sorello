@@ -72,11 +72,11 @@ import Testing
         ("test, several lines", {
             $0.model = .ready
             let line = "Pack my box with five dozen liquor jugs, then carry it up the hill."
-            $0.editTest(Array(repeating: line, count: 8).joined(separator: "\n"), source: nil)
+            $0.editTest(Array(repeating: line, count: 8).joined(separator: "\n"))
         }),
         ("ready", {
-            $0.isDictationPaste = { $0 == 1 }
-            $0.editTest("I’ll bring the coffee.", source: 1)
+            $0.isDictationPaste = { true }
+            $0.editTest("I’ll bring the coffee.")
         }),
         ("back to shortcut", { $0.step = .shortcut }),
         ("back to access", { $0.step = .access }),

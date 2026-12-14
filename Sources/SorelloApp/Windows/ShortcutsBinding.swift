@@ -1,3 +1,4 @@
+import AppKit
 import DictationCore
 import MacPlatform
 import Persistence
@@ -26,7 +27,7 @@ extension WindowModels {
         for kind in ShortcutKind.allCases where !kind.isScreenNotes || app.settings.screenNotes {
             recorders[kind] = ShortcutRecorderState(
                 keys: app.settings.shortcut(for: kind.action).map { KeyCombo($0, formatter: formatter) },
-                isRecording: app.live.recording == kind, refusal: app.live.refusals[kind])
+                isRecording: app.live.recording == .settings(kind), refusal: app.live.refusals[kind])
         }
         return recorders
     }
@@ -45,7 +46,7 @@ extension WindowModels {
         recordingNumber += 1
         let number = recordingNumber
         live.refusals[kind] = nil
-        live.recording = kind
+        live.recording = preview ? .setup : .settings(kind)
         recording?.cancel()
         recording = Task { [weak self] in
             // Cancelled before it began: never take the keyboard.
@@ -69,7 +70,11 @@ extension WindowModels {
     /// Ends `kind`'s recording, if it is the one recording. Safe to call any number of times: a recorder cancels
     /// itself when its screen disappears.
     func cancelRecording(_ kind: ShortcutKind) {
-        guard app.live.recording == kind else { return }
+        cancelRecorder(.settings(kind))
+    }
+
+    private func cancelRecorder(_ recorder: LiveState.Recorder) {
+        guard app.live.recording == recorder else { return }
         recordingNumber += 1
         app.live.recording = nil
         recording?.cancel()
@@ -94,6 +99,11 @@ extension WindowModels {
 }
 
 extension WindowModels {
+    static func isDictationPaste(_ event: NSEvent?) -> Bool {
+        event?.type == .keyDown
+            && event?.cgEvent?.getIntegerValueField(.eventSourceUserData) == SyntheticEvents.dictationPaste
+    }
+
     /// Setup: the permissions and the model as every window shows them, Hold to Talk's recorder, and the live test,
     /// whose field the view owns. Done marks setup finished and closes it.
     func connectSetup() {
@@ -105,12 +115,16 @@ extension WindowModels {
             setup.model = status.model
             setup.keepRunLog = app.settings.keepRunLog
             setup.doubleTap = DoubleTapChoice(app.settings.doubleTap)
-            setup.shortcutsPaused = status.shortcutsPaused
+            setup.shortcutStatus = switch app.platform.shortcuts.status {
+            case .running: .running
+            case .pausedBySecureInput: .secureInput
+            case .stopped, .needsAccessibility: .unavailable
+            }
             setup.holdToTalk = SetupChord(app.settings.holdToTalkShortcut ?? .function)
             setup.keyName = formatter.keyName
-            setup.isRecording = app.live.recording == .holdToTalk
+            setup.isRecording = app.live.recording == .setup
         }
-        setup.isDictationPaste = { $0 == SyntheticEvents.dictationPaste }
+        setup.isDictationPaste = { Self.isDictationPaste(NSApp?.currentEvent) }
         setup.actions.requestMicrophone = { [unowned self] in requestMicrophone(from: .setup) }
         setup.actions.openMicrophoneSettings = { app.platform.system.openMicrophoneSettings() }
         setup.actions.openAccessibilitySettings = { [unowned self] in grantAccessibility() }
@@ -121,7 +135,11 @@ extension WindowModels {
         setup.actions.record = { [unowned self] in
             if app.platform.shortcuts.status == .running { record(.holdToTalk, preview: true) }
         }
-        setup.actions.cancelRecording = { [unowned self] in cancelRecording(.holdToTalk) }
+        setup.actions.cancelRecording = { [unowned self] in cancelRecorder(.setup) }
+        setup.actions.retryShortcuts = {
+            app.refreshAccessibility()
+            if app.live.accessibilityTrusted { app.platform.shortcuts.start() }
+        }
         setup.actions.validate = { chord in
             ShortcutValidation.problem(with: chord.binding, for: .holdToTalk,
                                        among: app.settings.storedShortcutBindings).map(ShortcutRefusal.init)
