@@ -8,6 +8,7 @@ enum HostSessionCoreTests {
         [
             ("launchRecoversInterruptedRequestAndPurges", isolated(testLaunchRecoversInterruptedRequestAndPurges)),
             ("foregroundRecordStartsSessionAndRecords", isolated(testForegroundRecordStartsSessionAndRecords)),
+            ("practiceEndsAfterFailedRetry", isolated(testPracticeEndsAfterFailedRetry)),
             ("practiceEndsOnlyItsOwnSession", isolated(testPracticeEndsOnlyItsOwnSession)),
             ("finishWritesResultBeforeCompleted", isolated(testFinishWritesResultBeforeCompleted)),
             ("backgroundRecordWithoutSessionIsRejected", isolated(testBackgroundRecordWithoutSessionIsRejected)),
@@ -142,6 +143,25 @@ enum HostSessionCoreTests {
         h.core.reconcile(.poll)
         TestSupport.expectEqual(h.capture.startCount, 1)
         TestSupport.expectEqual(h.core.current?.phase, .recording)
+    }
+
+    @MainActor
+    private static func testPracticeEndsAfterFailedRetry() {
+        let h = CoreHarness()
+        defer { h.cleanup() }
+        let trial = OnboardingTrial(focusedAt: Fixture.now - 1)
+        h.record(R)
+        h.core.userCancelDictation()
+        h.transcriber.modelState = .unavailable
+        h.writeIntent(.record, S)
+        h.core.reconcile(.activation)
+        TestSupport.expectEqual(h.core.current?.phase, .failed)
+        var requests: Set<UUID> = [R]
+        if let current = h.core.current, trial.includes(current, bounceShown: false) {
+            requests.insert(current.requestID)
+        }
+        h.core.endPractice(requests: requests)
+        TestSupport.expectEqual(h.core.session, .inactive)
     }
 
     @MainActor

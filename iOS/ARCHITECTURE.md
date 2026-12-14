@@ -1769,15 +1769,19 @@ Notes).
     screen is Continue, which requests access. A denial offers Settings or
     continuing without dictation. Permission alone never starts a session.
   - Keyboard shows Start where it lives, explains both switches and that
-    typing works without Full Access. Returning from Settings opens Try it.
+    typing works without Full Access. Returning from Settings or tapping
+    Try It Now opens practice. Back from Keyboard Help returns to practice.
+    A transient inactive phase keeps focus. Backgrounding or handing off to
+    an external dictation releases it. Track new in-field requests after
+    the bounce decision, including a request that failed at admission.
     Only a recent presence since the field gained focus confirms a connection.
     The field accepts regular edits. Ready requires the first nonblank
     insertion after a fresh automatic keyboard receipt in that focus, with
     both result and delivery in that focus. Allow two seconds for the proxy
     and presence write to arrive in either order. Keep the first replacement
     after the proxy call eligible even if another edit beats the receipt.
-    Consume it once. A host result must also
-    match the completed dictation started during practice. The optional
+    Consume it once. A host result must also match the completed
+    dictation started during practice. The optional
     in-keyboard path has no host request. Show only the inserted words.
     Try Again clears and refocuses. End a session started by practice on
     exit, never an existing session or someone else's later session.
@@ -1786,8 +1790,8 @@ Notes).
     dictation and ends only a session opened by a matching request. A
     newer unrelated request takes precedence. A voice note still capturing
     protects its session. A note already saving does not block cancelling
-    the practice recording. Keep
-    practice text in memory only and clear on exit. Ready is part of step
+    the practice recording. Keep practice text in memory only and clear
+    on exit. Ready is part of step
     four. The main pill stays pinned, small screens and accessibility sizes
     give space to text before artwork. Finishing cross-fades to Home.
   - Home: the session card as the Live Activity's Lock Screen shows a

@@ -374,10 +374,10 @@ struct KeyboardSetupScreen: View {
         ScrollView {
             VStack(spacing: 20) {
                 KeyboardSetupSteps { host.keyboardHasFullAccess }
-                Button("Replay Setup") { showingSetup = true }
-                    .buttonStyle(PrimaryButtonStyle())
                 Button("Open Settings") { AppIdentity.openSettings() }
                     .buttonStyle(PrimaryButtonStyle())
+                Button("Replay Setup") { showingSetup = true }
+                    .buttonStyle(SecondaryButtonStyle())
             }
             .padding(20)
         }

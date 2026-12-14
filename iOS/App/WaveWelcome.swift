@@ -11,7 +11,14 @@ struct WaveWelcome: View {
         VStack(spacing: 14) {
             Spacer(minLength: 0)
             ZStack {
-                SetupArtwork.wave.resizable().accessibilityHidden(true).allowsHitTesting(false)
+                Color.clear.overlay {
+                    SetupArtwork.wave.resizable().scaledToFill()
+                }
+                .clipped()
+                .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .white, location: 0.12),
+                                             .init(color: .white, location: 0.88), .init(color: .clear, location: 1)],
+                                     startPoint: .top, endPoint: .bottom))
+                .accessibilityHidden(true).allowsHitTesting(false)
                 Button(action: toggle) {
                     if let playback {
                         HStack(spacing: 12) {
@@ -26,12 +33,12 @@ struct WaveWelcome: View {
                         SetupStart(large: true)
                     }
                 }
-                .buttonStyle(.plain).accessibilityLabel(playback == nil ? "Play example" : "Stop example")
+                .buttonStyle(.plain).accessibilityHidden(true)
                 .dynamicTypeSize(...DynamicTypeSize.xxLarge)
             }
-            .frame(height: compact ? 115 : min(312, height * 0.5))
+            .frame(height: compact ? min(195, height * 0.4) : min(312, height * 0.5))
             Text("Sorello").displayType(.largeTitle, size: compact ? 40 : 58)
-                .accessibilityAddTraits(.isHeader)
+                .lineLimit(1).minimumScaleFactor(0.65).accessibilityAddTraits(.isHeader)
             Group {
                 if playback != nil {
                     Text("“I’ll bring the coffee.”")

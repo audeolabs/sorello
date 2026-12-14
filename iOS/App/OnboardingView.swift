@@ -15,6 +15,7 @@ struct OnboardingView: View {
     @State private var requesting = false
     @State private var returningToPractice = false
     @State private var words: String?
+    @AccessibilityFocusState private var resultFocused: Bool
 
     private var preAlert: Bool { step == .microphone && permission == .undetermined }
     private var practicing: Bool { step == .practice && words == nil }
@@ -24,12 +25,13 @@ struct OnboardingView: View {
             header
             if practicing {
                 OnboardingPractice(transcriber: transcriber, permission: permission,
-                                   microphone: { returningToPractice = true; go(.microphone) }, keyboard: { go(.keyboard) },
+                                   microphone: { go(.microphone, fromPractice: true) },
+                                   keyboard: { go(.keyboard, fromPractice: true) },
                                    finish: onFinish, delivered: { words = $0 })
             } else {
                 GeometryReader { size in
                     ScrollView {
-                        pages(height: size.size.height, compact: size.size.height < 430 || typeSize.isAccessibilitySize)
+                        pages(height: size.size.height, compact: size.size.height < 560 || typeSize.isAccessibilitySize)
                             .frame(maxWidth: .infinity, minHeight: size.size.height)
                             .multilineTextAlignment(.center)
                             .id(step)
@@ -44,6 +46,7 @@ struct OnboardingView: View {
         }
         .background(Theme.screenBackground.ignoresSafeArea())
         .onAppear { permission = host.microphonePermission }
+        .onDisappear { words = nil }
         .onChange(of: scenePhase) {
             guard scenePhase == .active else { return }
             permission = host.microphonePermission
@@ -73,8 +76,7 @@ struct OnboardingView: View {
                 if step != .welcome && !preAlert {
                     Button {
                         if words != nil { words = nil }
-                        else if returningToPractice { advanceFromMicrophone() }
-                        else { go(OnboardingStep(rawValue: step.rawValue - 1) ?? .welcome) }
+                        else { go(step.back(fromPractice: returningToPractice)) }
                     } label: {
                         Image(systemName: "chevron.left").font(.body.weight(.semibold))
                             .frame(width: 44, height: 44)
@@ -86,9 +88,17 @@ struct OnboardingView: View {
                     if transcriber.modelState == .preparing, let start = transcriber.preparationStartedAt {
                         PreparationProgress(startedAt: start, estimate: transcriber.estimatedPreparationSeconds)
                             .frame(width: 96)
+                    } else if transcriber.modelState == .failed && !practicing {
+                        if preAlert {
+                            Text("Setup paused").font(.caption).foregroundStyle(Theme.ember)
+                        } else {
+                            Button("Retry Model") { host.prepareModel() }
+                                .font(.caption.weight(.semibold)).frame(minHeight: 44)
+                        }
                     } else if transcriber.modelState == .ready && !practicing {
                         Label("Model ready", systemImage: "checkmark")
                             .font(.caption.weight(.medium)).foregroundStyle(Theme.aurora)
+                            .lineLimit(1).minimumScaleFactor(0.8).frame(maxWidth: 98, alignment: .trailing)
                     }
                 }
             }
@@ -113,7 +123,7 @@ struct OnboardingView: View {
                 heading(permission == .denied ? "Microphone off" :
                         (permission == .granted ? "Microphone ready" : LocalizedStringKey(OnboardingMicrophoneStep.title)))
                 if permission == .denied {
-                    StepLine("You can still type with Sorello. To dictate, turn on Microphone for Sorello in Settings.")
+                    StepLine("You can still type. To dictate, turn on Microphone for \(AppIdentity.displayName) in Settings.")
                 } else {
                     #if SORELLO_KEYBOARD_DICTATION
                     StepLine(LocalizedStringKey(OnboardingMicrophoneStep.explanation(keyboardDictationAvailable: true)))
@@ -130,7 +140,11 @@ struct OnboardingView: View {
             .padding(.horizontal, 26).padding(.top, compact ? 18 : height * 0.07)
         case .keyboard:
             VStack(spacing: 20) {
-                if !compact { SetupKeyboardArt(leftHanded: host.settings.leftHanded) }
+                if !compact {
+                    SetupKeyboardArt(leftHanded: host.settings.leftHanded)
+                } else if !typeSize.isAccessibilitySize && height > 420 {
+                    SetupStartBar(leftHanded: host.settings.leftHanded)
+                }
                 heading("Add the keyboard").padding(.horizontal, 18)
                 KeyboardSetupSteps().padding(.horizontal, 28)
             }
@@ -143,6 +157,9 @@ struct OnboardingView: View {
                     Text(verbatim: words).displayType(.largeTitle)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("onboarding.result")
+                        .accessibilityLabel(Text("Inserted. \(Text(verbatim: words))"))
+                        .accessibilityFocused($resultFocused)
+                        .onAppear { resultFocused = true }
                     heading("You’re ready to dictate!").padding(.top, compact ? 6 : 32)
                     StepLine(host.session == .active
                              ? "Your session is active. Open another app and tap Start on the Sorello keyboard."
@@ -168,8 +185,13 @@ struct OnboardingView: View {
                 Button("Done", action: onFinish).buttonStyle(PrimaryButtonStyle.setup)
                     .accessibilityIdentifier("onboarding.finish")
             } else {
-                ForEach(actions, id: \.self) { action in
-                    actionButton(action)
+                if let primary = actions.first { actionButton(primary) }
+                let row = typeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 12))
+                row {
+                    ForEach(actions.dropFirst(), id: \.self) { action in
+                        actionButton(action)
+                    }
                 }
             }
             if actions.count == 1 && !typeSize.isAccessibilitySize { Color.clear.frame(height: 44) }
@@ -187,6 +209,10 @@ struct OnboardingView: View {
             }
             .buttonStyle(PrimaryButtonStyle.setup)
             .accessibilityIdentifier("onboarding.start")
+        case .tryNow:
+            Button("Try It Now") { go(.practice) }
+                .buttonStyle(SecondaryButtonStyle(tint: .white))
+                .accessibilityIdentifier("onboarding.tryNow")
         case .later:
             Button(step == .welcome ? "Set Up Later" : "Finish Later", action: onFinish)
                 .buttonStyle(SecondaryButtonStyle())
@@ -217,10 +243,11 @@ struct OnboardingView: View {
 
     private func advanceFromMicrophone() {
         go(returningToPractice ? .practice : .keyboard)
-        returningToPractice = false
     }
 
-    private func go(_ next: OnboardingStep) {
+    private func go(_ next: OnboardingStep, fromPractice: Bool = false) {
+        visitingSettings = false
+        returningToPractice = fromPractice
         permission = host.microphonePermission
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { step = next }
     }

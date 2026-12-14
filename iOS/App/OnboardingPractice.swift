@@ -21,14 +21,14 @@ struct OnboardingPractice: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(spacing: 16) {
-                    Text(host.dictation?.phase == .recording ? "Listening" : "Try a sentence").displayType(.largeTitle).accessibilityAddTraits(.isHeader)
+                    Text(host.dictation?.phase == .recording ? "Listening" : "Try a sentence")
+                        .displayType(.largeTitle).multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
                     if permission != .granted {
                         StepLine("You can type here. To try dictation, set up the microphone first.")
                         Button("Microphone Setup", action: microphone).buttonStyle(CompactPillStyle())
                     } else if [.notPrepared, .unavailable, .failed].contains(transcriber.modelState) {
                         ModelStatusRow(transcriber: transcriber)
-                    } else if transcriber.modelState == .preparing && host.dictation?.phase != .recording {
-                        StepLine("Preparing offline dictation. The first time can take a few minutes.")
                     } else if host.isDictationInProgress {
                         StepLine(host.dictation?.phase == .recording ? "Speak now. Tap the square to finish." :
                                     (host.dictation?.phase == .starting ? "Getting ready…" : "Transcribing…"))
@@ -37,13 +37,16 @@ struct OnboardingPractice: View {
                     } else {
                         StepLine("Hold the globe on your keyboard and choose **\(AppIdentity.displayName)**.")
                     }
-                    PracticeField(active: phase == .active, focused: { focused in
+                    if transcriber.modelState == .preparing && !host.isDictationInProgress {
+                        Text("Preparing offline dictation. The first time can take a few minutes.")
+                            .font(.footnote).foregroundStyle(Theme.secondaryInk).multilineTextAlignment(.center)
+                    }
+                    PracticeField(phase: host.bounceVisible ? .background : phase, focused: { focused in
                         trial = focused ? OnboardingTrial(focusedAt: Date()) : nil
                         connected = false
                     }, edited: { replacement, isEmpty in
                         empty = isEmpty
                         trial?.edited(replacement, at: Date())
-                        checkInsertion()
                     })
                     .frame(height: 112)
                     .overlay(alignment: .topLeading) {
@@ -63,41 +66,61 @@ struct OnboardingPractice: View {
                 .padding(.horizontal, 24).padding(.vertical, 12)
             }
             .scrollBounceBehavior(.basedOnSize)
-            HStack {
+            HStack(spacing: 16) {
                 Button("Keyboard Help", action: keyboard)
-                Spacer()
                 Button("Finish Later", action: finish)
             }
             .buttonStyle(SecondaryButtonStyle())
             .dynamicTypeSize(...DynamicTypeSize.xxLarge)
             .padding(.horizontal, 22)
         }
-        .onReceive(host.$dictation) { current in
-            guard phase == .active, let trial, let current, current.startedAt >= trial.focusedAt,
-                  !current.phase.isTerminal, !host.bounceVisible else { return }
+        // Read the completed refresh, including the bounce decision. @Published emits before it.
+        .onChange(of: host.dictation?.requestID) {
+            guard phase != .background, let current = host.dictation,
+                  trial?.includes(current, bounceShown: host.bounceVisible) == true else { return }
             requests.insert(current.requestID)
         }
-        .onDisappear { host.endPractice(requests: requests) }
-        .task(id: trial?.focusedAt) {
+        .onChange(of: host.dictation?.phase) {
+            guard let current = host.dictation, requests.contains(current.requestID) else { return }
+            switch current.phase {
+            case .recording: AccessibilityNotification.Announcement(String(localized: "Listening")).post()
+            case .transcribing: AccessibilityNotification.Announcement(String(localized: "Transcribing")).post()
+            default: break
+            }
+        }
+        .onChange(of: connected) {
+            if connected { AccessibilityNotification.Announcement(String(localized: "Keyboard connected")).post() }
+        }
+        .onDisappear { endPractice() }
+        .task(id: phase == .active ? trial?.focusedAt : nil) {
+            guard phase == .active else { return }
             while trial != nil && !Task.isCancelled {
-                checkInsertion()
+                let presence = await host.keyboardPresence()
+                guard !Task.isCancelled else { return }
+                if !host.bounceVisible {
+                    let now = Date()
+                    connected = trial?.connected(presence, now: now) == true
+                    if let words = trial?.delivered(presence, host.dictation, now: now) {
+                        endPractice()
+                        delivered(words)
+                        return
+                    }
+                }
                 do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             }
         }
     }
 
-    private func checkInsertion() {
-        guard trial != nil, phase == .active else { return }
-        let presence = host.keyboardPresence
-        let now = Date()
-        connected = trial?.connected(presence, now: now) == true
-        if let words = trial?.delivered(presence, host.dictation, now: now) { delivered(words) }
+    private func endPractice() {
+        guard !requests.isEmpty else { return }
+        host.endPractice(requests: requests)
+        requests.removeAll()
     }
 }
 
 /// Keep the draft in UIKit. Report the replacement only once the document actually changed.
 private struct PracticeField: UIViewRepresentable {
-    var active: Bool
+    var phase: ScenePhase
     var focused: (Bool) -> Void
     var edited: (String, Bool) -> Void
 
@@ -121,18 +144,31 @@ private struct PracticeField: UIViewRepresentable {
     func updateUIView(_ view: UITextView, context: Context) {
         let coordinator = context.coordinator
         coordinator.field = self
+        // System prompts briefly make the scene inactive. Hiding the keyboard would lose
+        // the extension's binding to this field while a dictation is in flight.
+        guard phase != .inactive else { return }
+        let active = phase == .active
         guard active != coordinator.active else { return }
         coordinator.active = active
         // Wait for the window to become key on return from Settings. First responder alone
         // can otherwise leave an insertion point with no software keyboard.
         coordinator.focusTask?.cancel()
         coordinator.focusTask = Task { @MainActor [weak view] in
+            guard !Task.isCancelled else { return }
             guard active else { view?.resignFirstResponder(); return }
             for _ in 0..<20 {
                 if let view, view.window?.isKeyWindow == true, view.becomeFirstResponder() { return }
                 do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
             }
         }
+    }
+
+    static func dismantleUIView(_ view: UITextView, coordinator: Coordinator) {
+        coordinator.focusTask?.cancel()
+        view.delegate = nil
+        view.undoManager?.removeAllActions(withTarget: view)
+        view.text = nil
+        view.resignFirstResponder()
     }
 
     final class Coordinator: NSObject, UITextViewDelegate {

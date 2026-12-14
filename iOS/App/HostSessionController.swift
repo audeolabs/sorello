@@ -299,7 +299,9 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
         return await capture.requestPermission()
     }
 
-    var keyboardPresence: KeyboardPresence? { store?.readPresence().value }
+    func keyboardPresence() async -> KeyboardPresence? {
+        await Task.detached(priority: .utility) { [store] in store?.readPresence().value }.value
+    }
 
     /// A keyboard with Full Access was visible within `keyboardPresenceTimeout`, so setup can show it as
     /// working. A presence file that merely exists proves nothing.

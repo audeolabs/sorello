@@ -5,7 +5,7 @@ enum OnboardingStep: Int, CaseIterable {
     case welcome, microphone, keyboard, practice
 
     enum Action {
-        case prepare, later, request, settings, skipMicrophone, next
+        case prepare, later, request, settings, skipMicrophone, next, tryNow
     }
 
     static func afterWelcome(permission: CapturePermission) -> Self {
@@ -21,9 +21,13 @@ enum OnboardingStep: Int, CaseIterable {
             case .denied: return [.settings, .skipMicrophone]
             case .granted: return [.next]
             }
-        case .keyboard: return [.settings, .later]
+        case .keyboard: return [.settings, .tryNow, .later]
         case .practice: return [.later]
         }
+    }
+
+    func back(fromPractice: Bool) -> Self {
+        fromPractice ? .practice : Self(rawValue: rawValue - 1) ?? .welcome
     }
 
     func returnFromSettings(permission: CapturePermission) -> Self {
@@ -44,6 +48,11 @@ struct OnboardingTrial {
 
     init(focusedAt: Date) {
         self.focusedAt = focusedAt
+    }
+
+    /// Include a retry that failed at admission, even if its first published state is terminal.
+    func includes(_ request: DictationStatus, bounceShown: Bool) -> Bool {
+        !bounceShown && request.startedAt >= focusedAt
     }
 
     mutating func edited(_ replacement: String, at now: Date) {
