@@ -16,9 +16,9 @@ git config user.name Test
 git config user.email test@example.invalid
 git remote add origin ../origin.git
 echo 'build/' > .gitignore
-mkdir -p iOS/Resources Resources/Fonts
+mkdir -p iOS/Resources Resources/Fonts Sources/SorelloUI/Screens
 touch iOS/Resources/AppIcon-Source.png Resources/Fonts/Urbanist-Medium.ttf Resources/Fonts/Urbanist-OFL.txt
-touch Package.swift Package.resolved iOS/App/Main.swift Sources/TextRules/Rule.swift
+touch Package.swift Package.resolved iOS/App/Main.swift Sources/TextRules/Rule.swift Sources/SorelloUI/Screens/SetupArtwork.swift
 git add .
 git commit -qm first
 first=$(git rev-parse HEAD)
@@ -38,6 +38,11 @@ source-state:
 MAKE
 }
 [ "$(state)" = "$head" ] || fail "clean build did not name HEAD"
+artwork=../Sources/SorelloUI/Screens/SetupArtwork.swift
+echo '// edited' > "$artwork"
+[ "$(state)" = "$head-dirty" ] || fail "changed shared setup artwork looked clean"
+: > "$artwork"
+[ "$(state)" = "$head" ] || fail "restored shared setup artwork looked dirty"
 for dir in App ../Sources/TextRules; do
     mkdir -p "$dir/build"
     touch "$dir/build/Ignored.swift"

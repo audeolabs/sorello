@@ -1,10 +1,9 @@
-import DesignCore
 import SwiftUI
 
 /// The dotted backdrop is a still. Rasterize it once so replaying the example only animates the pill.
 enum SetupArtwork {
-    static var wave: some View {
-        Image(decorative: ribbons, scale: 2).accessibilityHidden(true).allowsHitTesting(false)
+    static var wave: Image {
+        Image(decorative: ribbons, scale: 2)
     }
 
     private static let ribbons: CGImage = {
@@ -75,7 +74,7 @@ enum SetupArtwork {
                     let angle = Double(column) * .pi / 19, r = 1.08 + 0.23 * cos(angle)
                     let rect = CGRect(x: radius * sin(angle) - r, y: y - r, width: 2 * r, height: 2 * r)
                     let light = 0.32 + 0.67 * pow(0.5 + 0.5 * cos(angle * 2 + y * 0.038 + 0.7), 2)
-                    context.fill(Path(ellipseIn: rect), with: .color((row > 6 ? Theme.aurora : Theme.ink).opacity(light)))
+                    context.fill(Path(ellipseIn: rect), with: .color((row > 6 ? Theme.aurora : Color.white).opacity(light)))
                 }
             }
             var stand = Path()
@@ -87,51 +86,7 @@ enum SetupArtwork {
             stand.addLine(to: CGPoint(x: 0, y: 58))
             stand.move(to: CGPoint(x: -13, y: 58))
             stand.addLine(to: CGPoint(x: 13, y: 58))
-            context.stroke(stand, with: .color(Theme.ink.opacity(0.83)), style: .init(lineWidth: 2.2, lineCap: .round))
+            context.stroke(stand, with: .color(Color.white.opacity(0.83)), style: .init(lineWidth: 2.2, lineCap: .round))
         }.accessibilityHidden(true)
-    }
-}
-
-/// Drive the real speaking surface with a short synthetic level envelope. No capture session or microphone.
-struct SpeakingExample: NSViewRepresentable {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    @Environment(\.displayScale) private var scale
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    final class Coordinator {
-        var playback: Task<Void, Never>?
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeNSView(context: Context) -> PillView {
-        let levels = LevelFeed()
-        let view = PillView(levels: levels, clock: { CACurrentMediaTime() })
-        let screen = ScreenTopology(frame: CGRect(x: 0, y: 0, width: 600, height: 500), safeAreaTop: 0,
-                                    housing: nil, menuBarHeight: 24, scale: scale)
-        let scene = PillScene(display: .listening(.init(trigger: .hold, started: CACurrentMediaTime())), screen: screen)
-        let box = scene.layout.body.frame
-        view.origin = CGPoint(x: box.midX - 100, y: box.midY - 24)
-        let appearance = PillAppearance(reduceMotion: reduceMotion, increaseContrast: contrast == .increased)
-        view.update(scene, appearance: appearance, animated: false)
-        context.coordinator.playback = Task { [weak view] in
-            let envelope: [Float] = [1, 8, 4, 1, 3, 11, 8, 4, 1, 6, 3, 1, 9, 15, 9, 4, 7, 4, 1, 0]
-            for amplitude in envelope {
-                levels.heard(Array(repeating: amplitude / 100, count: LevelMeter.blockSize),
-                             at: CACurrentMediaTime(), capture: 1)
-                // Keep sampling even when AppKit throttles the window’s display link.
-                view?.needsLayout = true
-                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-            }
-        }
-        return view
-    }
-
-    func updateNSView(_ view: PillView, context: Context) {}
-
-    static func dismantleNSView(_ view: PillView, coordinator: Coordinator) {
-        coordinator.playback?.cancel()
-        view.reset()
     }
 }

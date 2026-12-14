@@ -152,6 +152,7 @@ final class KeyboardDictationClient: ObservableObject {
     private var levels: [Float] = []
     private var levelSerial = 0
     private var lastInsertedRequestID: UUID?
+    private var automaticInsertion: KeyboardInsertion?
     private var levelSampledAt: Date?
     private var lastLevelSequence: UInt64?
     /// The word handed to the app and the record's id, until its outcome arrives or the keyboard hides
@@ -322,6 +323,7 @@ final class KeyboardDictationClient: ObservableObject {
         addedWordPurge = nil
         // No field identity outlives the keyboard being visible: a request bound to a field is never
         // auto-inserted after hiding (it stays available as "Insert last dictation").
+        automaticInsertion = nil
         ledger.forgetFieldBindings()
         offeredChip = .none
         // No transcript stays in memory while hidden; the next appearance reads the files again.
@@ -436,7 +438,7 @@ final class KeyboardDictationClient: ObservableObject {
                     local.dropText(shownChip)
                 } else if let result = local.takeOfferedText(shownChip) {
                     var context = target.contextBeforeInput
-                    insertLocal(result, context: &context)
+                    insertLocal(result, context: &context, automatic: false)
                 }
             }
             return refresh()
@@ -447,7 +449,7 @@ final class KeyboardDictationClient: ObservableObject {
             if let result = read.value,
                ledger.disposition(of: result, documentID: target.documentID, now: Date()) != .ignore {
                 var context = target.contextBeforeInput
-                insert(result, context: &context)
+                insert(result, context: &context, automatic: false)
             } else if read == .absent {
                 // Removed elsewhere: stop offering it, so the pass below offers the next result.
                 resultInbox.discard([requestID])
@@ -784,11 +786,16 @@ final class KeyboardDictationClient: ObservableObject {
     }
 
     /// An in-keyboard text, inserted as a host result is, without a correction watch.
-    private func insertLocal(_ result: DictationResult, context: inout String?) {
+    private func insertLocal(_ result: DictationResult, context: inout String?, automatic: Bool) {
         guard let target else { return }
         let text = TextInsertionFormatter.text(for: result, contextBefore: context, contextAfter: target.contextAfterInput)
         guard !text.isEmpty else { return show(KeyboardMessages.noSpeech) }
+        let sentAt = Date()
         target.insert(text, watching: nil)
+        if automatic {
+            automaticInsertion = KeyboardInsertion(hostRequestID: nil, createdAt: result.createdAt, sentAt: sentAt)
+            writePresence()
+        }
         lastInsertedRequestID = result.requestID
         context = (context ?? "") + text
         local?.inserted(result.requestID)
@@ -858,7 +865,9 @@ final class KeyboardDictationClient: ObservableObject {
     /// On the side queue: the main thread never waits for the write.
     private func writePresence() {
         guard isVisible, access == .fullAccess, let io else { return }
-        let presence = KeyboardPresence(keyboardInstanceID: instanceID, seenAt: Date())
+        let now = Date()
+        if automaticInsertion?.isRecent(at: now) == false { automaticInsertion = nil }
+        let presence = KeyboardPresence(keyboardInstanceID: instanceID, seenAt: now, insertion: automaticInsertion)
         io.sideQueue.async { try? io.store.writePresence(presence) }
     }
 
@@ -1046,7 +1055,7 @@ final class KeyboardDictationClient: ObservableObject {
                 local.dropText(next.requestID)
             } else if let result = local.takeBoundText(next.requestID) {
                 var context = target.contextBeforeInput
-                insertLocal(result, context: &context)
+                insertLocal(result, context: &context, automatic: true)
             }
             // Expired between the choice and the take: the next pass chooses again.
             return
@@ -1062,7 +1071,7 @@ final class KeyboardDictationClient: ObservableObject {
         if let next = plan.autoInsert.first, let target, !target.isEditingBusy,
            ledger.disposition(of: next, documentID: target.documentID, now: Date()) == .autoInsert {
             var context = target.contextBeforeInput
-            insert(next, context: &context)
+            insert(next, context: &context, automatic: true)
         }
         // A consumed request's file is gone, whoever removed it.
         resultInbox.discard(ledger.consumed)
@@ -1070,7 +1079,7 @@ final class KeyboardDictationClient: ObservableObject {
 
     /// Claim before insert: the result is inserted only if this call deleted its file, so it lands
     /// at most once across keyboard instances and processes.
-    private func insert(_ result: DictationResult, context: inout String?) {
+    private func insert(_ result: DictationResult, context: inout String?, automatic: Bool) {
         guard let store, let target, ledger.claim(requestID: result.requestID, in: store) else { return }
         // Already ends in "\n" when the result presses Enter, even for an empty transcript.
         let text = TextInsertionFormatter.text(for: result, contextBefore: context, contextAfter: target.contextAfterInput)
@@ -1079,7 +1088,12 @@ final class KeyboardDictationClient: ObservableObject {
             return
         }
         // A result that presses Return is not watched for a correction.
+        let sentAt = Date()
         target.insert(text, watching: result.pressEnter ? nil : result.requestID)
+        if automatic {
+            automaticInsertion = KeyboardInsertion(hostRequestID: result.requestID, createdAt: result.createdAt, sentAt: sentAt)
+            writePresence()
+        }
         lastInsertedRequestID = result.requestID
         // The proxy may not reflect the insertion yet, and a following result's spacing needs it.
         context = (context ?? "") + text

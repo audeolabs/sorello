@@ -42,6 +42,11 @@ enum DictationProtocolTests {
     private static func testRecordsRoundTripThroughJSON() {
         for action in [KeyboardIntent.Action.record, .finish, .cancel, .stopNote] { roundTrip(Fixture.intent(action)) }
         roundTrip(Fixture.presence())
+        var presence = Fixture.presence()
+        for id in [Fixture.requestID, nil] {
+            presence.insertion = KeyboardInsertion(hostRequestID: id, createdAt: Fixture.now - 1, sentAt: Fixture.now)
+            roundTrip(presence)
+        }
         roundTrip(Fixture.status(.inactive, captureReady: false))
         roundTrip(Fixture.status(.starting, error: .microphonePermissionDenied))
         for phase in [DictationStatus.Phase.starting, .recording, .transcribing, .completed, .failed, .cancelled] {

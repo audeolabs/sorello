@@ -182,7 +182,7 @@ it on `Sorello-E2E` (`E2E_SIM_DEVICE`). It generates the invented
 real-time-paced synthetic source. The Mac microphone is never used, and a
 requested but unusable synthetic source fails closed rather than falling back
 to the real microphone. `E2E_SCREEN` accepts `onboarding`,
-`onboarding-microphone|keyboard|model`, `home`, `keyboard-setup` and
+`onboarding-microphone|keyboard|practice`, `home`, `keyboard-setup` and
 `diagnostics`. `E2E_HEADPHONES` sets the route the synthetic microphone
 reports: `bluetooth` stands in for AirPods, with the input following "Use
 iPhone microphone" as iOS routes them, and `none` for the iPhone microphone

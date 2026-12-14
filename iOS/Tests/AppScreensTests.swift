@@ -8,6 +8,9 @@ enum AppScreensTests {
         [
             ("swipeCueFollowsTheBottomInset", testSwipeCueFollowsTheBottomInset),
             ("swipeCueDemonstratesOnceUnlessReduceMotion", testSwipeCueDemonstratesOnceUnlessReduceMotion),
+            ("waveSetupRespectsPermissionAndReturnsFromSettings", testWaveSetup),
+            ("practiceRequiresFreshAutomaticInsertion", testPractice),
+            ("practiceIsBoundToFocus", testPracticeBoundaries),
             ("onboardingProgressIsSpoken", testOnboardingProgressIsSpoken),
             ("microphoneStepNeverAsksToAllow", testMicrophoneStepNeverAsksToAllow),
             ("microphoneStepDisclosesTheKeyboardHold", testMicrophoneStepDisclosesTheKeyboardHold),
@@ -35,6 +38,58 @@ enum AppScreensTests {
     private static func testSwipeCueDemonstratesOnceUnlessReduceMotion() {
         TestSupport.expectEqual(SwipeBackCue.demonstrations(reduceMotion: false), 1)
         TestSupport.expectEqual(SwipeBackCue.demonstrations(reduceMotion: true), 0)
+    }
+
+    private static func testWaveSetup() {
+        TestSupport.expectEqual(OnboardingStep.afterWelcome(permission: .granted), .keyboard)
+        TestSupport.expectEqual(OnboardingStep.afterWelcome(permission: .denied), .microphone)
+        TestSupport.expectEqual(OnboardingStep.afterWelcome(permission: .undetermined), .microphone)
+        TestSupport.expectEqual(OnboardingStep.allCases, [.welcome, .microphone, .keyboard, .practice])
+        TestSupport.expectEqual(OnboardingStep.microphone.actions(permission: .undetermined), [.request])
+        TestSupport.expectEqual(OnboardingStep.microphone.actions(permission: .denied), [.settings, .skipMicrophone])
+        TestSupport.expectEqual(OnboardingStep.microphone.actions(permission: .granted), [.next])
+        TestSupport.expectEqual(OnboardingStep.welcome.actions(permission: .undetermined), [.prepare, .later])
+        TestSupport.expectEqual(OnboardingStep.keyboard.actions(permission: .granted), [.settings, .later])
+        TestSupport.expectEqual(OnboardingStep.keyboard.returnFromSettings(permission: .denied), .practice)
+        TestSupport.expectEqual(OnboardingStep.microphone.returnFromSettings(permission: .granted), .keyboard)
+        TestSupport.expectEqual(OnboardingStep.microphone.returnFromSettings(permission: .denied), .microphone)
+    }
+
+    private static func testPractice() {
+        let now = Fixture.now
+        let complete = Fixture.dictation(.completed)
+        var trial = OnboardingTrial(focusedAt: now - 3)
+        var presence = Fixture.presence()
+        trial.edited("Ordinary paste", at: now - 1)
+        TestSupport.expectEqual(trial.delivered(presence, complete, now: now), nil)
+        presence.insertion = KeyboardInsertion(hostRequestID: Fixture.requestID, createdAt: now, sentAt: now)
+        TestSupport.expectEqual(trial.delivered(presence, complete, now: now), nil)
+        trial.edited("  Fresh words. ", at: now + 0.05)
+        TestSupport.expectEqual(trial.delivered(nil, complete, now: now + 0.1), nil)
+        TestSupport.expectEqual(trial.delivered(presence, Fixture.dictation(.failed), now: now + 0.1), nil)
+        TestSupport.expectEqual(trial.delivered(presence, Fixture.dictation(.completed, Fixture.otherRequestID), now: now + 0.1), nil)
+        TestSupport.expectEqual(trial.delivered(presence, complete, now: now + 0.1), "Fresh words.")
+        TestSupport.expectEqual(trial.delivered(presence, complete, now: now + 3), nil)
+        presence.insertion?.hostRequestID = nil
+        TestSupport.expectEqual(trial.delivered(presence, nil, now: now + 0.1), "Fresh words.")
+        trial.edited("Typed later", at: now + 0.2)
+        TestSupport.expectEqual(trial.delivered(presence, complete, now: now + 0.3), nil)
+    }
+
+    private static func testPracticeBoundaries() {
+        let now = Fixture.now
+        var presence = Fixture.presence()
+        presence.insertion = KeyboardInsertion(hostRequestID: nil, createdAt: now - 5, sentAt: now)
+        var trial = OnboardingTrial(focusedAt: now - 3)
+        trial.edited("Earlier dictation", at: now)
+        TestSupport.expectEqual(trial.delivered(presence, nil, now: now), nil)
+        var again = OnboardingTrial(focusedAt: now + 1)
+        TestSupport.expect(!again.connected(presence, now: now + 1), "earlier keyboard counted as connected")
+        presence.seenAt = now + 2
+        TestSupport.expect(again.connected(presence, now: now + 2), "fresh connection missed")
+        presence.insertion = KeyboardInsertion(hostRequestID: nil, createdAt: now + 2, sentAt: now + 2)
+        again.edited("  \n", at: now + 2)
+        TestSupport.expectEqual(again.delivered(presence, nil, now: now + 2), nil)
     }
 
     private static func testOnboardingProgressIsSpoken() {

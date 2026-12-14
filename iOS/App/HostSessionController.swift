@@ -256,6 +256,10 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
         core?.userCancelDictation()
     }
 
+    func endPractice(requests: Set<UUID>) {
+        core?.endPractice(requests: requests)
+    }
+
     func prepareModel() {
         transcriber.prepare()
     }
@@ -294,6 +298,8 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
         guard let capture = core?.capture, UIApplication.shared.applicationState != .background else { return false }
         return await capture.requestPermission()
     }
+
+    var keyboardPresence: KeyboardPresence? { store?.readPresence().value }
 
     /// A keyboard with Full Access was visible within `keyboardPresenceTimeout`, so setup can show it as
     /// working. A presence file that merely exists proves nothing.

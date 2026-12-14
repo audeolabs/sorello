@@ -367,12 +367,15 @@ private struct FullAccessToggle: View {
 }
 
 struct KeyboardSetupScreen: View {
+    @State private var showingSetup = false
     @EnvironmentObject private var host: HostSessionController
 
     var body: some View {
         ScrollView {
             VStack(spacing: 20) {
                 KeyboardSetupSteps { host.keyboardHasFullAccess }
+                Button("Replay Setup") { showingSetup = true }
+                    .buttonStyle(PrimaryButtonStyle())
                 Button("Open Settings") { AppIdentity.openSettings() }
                     .buttonStyle(PrimaryButtonStyle())
             }
@@ -380,6 +383,9 @@ struct KeyboardSetupScreen: View {
         }
         .background(Theme.screenBackground.ignoresSafeArea())
         .navigationTitle("Keyboard setup")
+        .fullScreenCover(isPresented: $showingSetup) {
+            OnboardingView(transcriber: host.transcriber, step: .welcome) { showingSetup = false }
+        }
         .navigationBarTitleDisplayMode(.inline)
     }
 }

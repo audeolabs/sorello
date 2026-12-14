@@ -119,8 +119,8 @@ enum DisplayFace {
 extension View {
     /// Sets this text as display text in `style`: the display face at `style`'s size and its tracking at that size,
     /// both scaled with Dynamic Type, so display text is never drawn without its tracking.
-    func displayType(_ style: Font.TextStyle) -> some View {
-        modifier(DisplayType(style: style))
+    func displayType(_ style: Font.TextStyle, size: CGFloat? = nil) -> some View {
+        modifier(DisplayType(style: style, size: size))
     }
 }
 
@@ -130,8 +130,8 @@ private struct DisplayType: ViewModifier {
     private let font: Font
     @ScaledMetric private var tracking: CGFloat
 
-    init(style: Font.TextStyle) {
-        let size = DisplayFace.size(style)
+    init(style: Font.TextStyle, size override: CGFloat?) {
+        let size = override ?? DisplayFace.size(style)
         font = DisplayFace.isAvailable ? .custom(DisplayFace.name, size: size, relativeTo: style) : .system(style)
         _tracking = ScaledMetric(wrappedValue: DisplayFace.trackingPerEm * size, relativeTo: style)
     }
@@ -167,15 +167,22 @@ enum AppIdentity {
 /// shrink or truncate.
 struct PrimaryButtonStyle: ButtonStyle {
     var accent: Color?
+    var gradient: LinearGradient?
+
+    static var setup: Self {
+        Self(gradient: LinearGradient(colors: [Color(white: 0.16), Theme.cardBackground],
+                                      startPoint: .top, endPoint: .bottom))
+    }
 
     func makeBody(configuration: Configuration) -> some View {
-        PillLabel(configuration: configuration, accent: accent)
+        PillLabel(configuration: configuration, accent: accent, gradient: gradient)
     }
 }
 
 private struct PillLabel: View {
     let configuration: ButtonStyleConfiguration
     let accent: Color?
+    let gradient: LinearGradient?
     @ScaledMetric(relativeTo: .body) private var height: CGFloat = 50
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -193,6 +200,7 @@ private struct PillLabel: View {
             .opacity(configuration.isPressed ? 0.6 : 1)
             .frame(maxWidth: .infinity, minHeight: height)
             .contentShape(Capsule())
+            .background { if let gradient { Capsule().fill(gradient) } }
             .islandSurface()
             .opacity(isEnabled ? 1 : 0.45)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: configuration.isPressed)

@@ -387,6 +387,13 @@ struct KeyboardPresence: Codable, Equatable, Sendable {
     var schema: Int = DictationProtocol.schema
     var keyboardInstanceID: UUID
     var seenAt: Date
+    var insertion: KeyboardInsertion?  // optional, see Keyboard presence
+}
+
+struct KeyboardInsertion: Codable, Equatable, Sendable {
+    var hostRequestID: UUID?  // nil for in-keyboard dictation
+    var createdAt: Date
+    var sentAt: Date
 }
 
 struct HostStatus: Codable, Equatable, Sendable {
@@ -515,7 +522,13 @@ How the host applies the actions is in [Admission](#admission).
 
 While visible, and only with Full Access, the keyboard rewrites
 `presence.json` every `keyboardPresenceInterval`. The host's watchdog uses it
-([Recording](#recording)).
+([Recording](#recording)). Automatic insertion of a nonempty dictation also
+requests a presence write. For up to two seconds while still shown it carries
+the request ID, result creation time and time of the proxy call. Never text,
+length, document identity or a digest. A manual chip, typing, paste and
+empty results issue no receipt. This optional field is for the onboarding
+practice field only. It cannot authorize capture, claim a result or prove
+the proxy delivered anything on its own.
 
 ### Keyboard presentation (Shared/KeyboardPresenter.swift; pure, tested)
 
@@ -1744,18 +1757,35 @@ Notes).
     a word would break; pills wrap to a second line rather than truncate. What
     each screen shows for a state is in `HostCore/AppScreens.swift` (pure,
     tested).
-  - Onboarding: the privacy promise as three glyphs, microphone permission
-    (the step's pill reads Continue, never "Allow": the system prompt that
-    follows asks, as App Review guideline 5.1.1(iv) requires; Open Settings
-    once access is off). In a build with in-keyboard dictation, this screen
-    explains before the system prompt that Bluetooth headphones can cause
-    the visible keyboard to ready the microphone before Start and that
-    dictation audio is only taken from the tap. Onboarding also covers
-    enabling the keyboard and Full Access, and model preparation with
-    progress and an estimate from the last preparation; the user can finish
-    onboarding while it continues. A short explanation under each headline; no step
-    glyph on a small iPhone or at accessibility sizes. The main pill sits at
-    one height on every step. Finishing cross-fades to Home.
+  - Onboarding has four steps. Welcome shows the keyboard island on a still
+    dotted wave. Play example uses invented levels and words for two seconds,
+    without opening the microphone. Set Up Dictation starts preparation of
+    the bundled model and advances immediately. Show progress across setup,
+    an estimate when known and a retry on failure. Set Up Later and Finish
+    Later go to Home, where Keyboard setup can reopen the walkthrough.
+  - Microphone explains session capture and disposal of audio. Experiment
+    builds also disclose early microphone readiness with Bluetooth headphones
+    before Start. While permission is undetermined the only action on this
+    screen is Continue, which requests access. A denial offers Settings or
+    continuing without dictation. Permission alone never starts a session.
+  - Keyboard shows Start where it lives, explains both switches and that
+    typing works without Full Access. Returning from Settings opens Try it.
+    Only a recent presence since the field gained focus confirms a connection.
+    The field accepts regular edits. Ready requires the first nonblank
+    insertion after a fresh automatic keyboard receipt in that focus, with
+    both result and delivery in that focus. Allow two seconds for the proxy
+    and presence write to arrive in either order. A host result must also
+    match the completed dictation started during practice. The optional
+    in-keyboard path has no host request. Show only the inserted words.
+    Try Again clears and refocuses. End a session started by practice on
+    exit, never an existing session or someone else's later session.
+    The field tracks the requests it sees start while focused. On exit
+    `HostSessionCore.endPractice(requests:)` cancels only a matching current
+    dictation and ends only a session opened by a matching request. A
+    voice note or a newer unrelated request takes precedence. Keep
+    practice text in memory only and clear on exit. Ready is part of step
+    four. The main pill stays pinned, small screens and accessibility sizes
+    give space to text before artwork. Finishing cross-fades to Home.
   - Home: the session card as the Live Activity's Lock Screen shows a
     session (with no session, the Start pill with the mark on the
     background; during one, a card with the state, the idle time left beside

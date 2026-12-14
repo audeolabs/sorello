@@ -177,7 +177,7 @@ private struct WelcomeStep: View {
         }
         .font(.system(size: 17))
         .padding(.horizontal, 20)
-        .background(alignment: .top) { SetupArtwork.wave }
+        .background(alignment: .top) { SetupArtwork.wave.accessibilityHidden(true).allowsHitTesting(false) }
         .task(id: example) {
             guard example == .playing else { return }
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
