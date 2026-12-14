@@ -1,502 +1,246 @@
 import SwiftUI
 
-/// What setup asks of the app layer.
-public struct SetupActions {
-    /// Ask for the microphone; the system shows its prompt.
-    public var requestMicrophone: () -> Void
-    /// Open the microphone pane of System Settings, after access was denied.
-    public var openMicrophoneSettings: () -> Void
-    /// Open System Settings with the card to drag into the Accessibility list.
-    public var openAccessibilitySettings: () -> Void
-    /// Open the Keyboard pane of System Settings, for the fn key's own action.
-    public var openKeyboardSettings: () -> Void
-    /// Load the speech model again after a failure.
-    public var retryModel: () -> Void
-    /// Start the speech model's download, or go on with it after it stopped.
-    public var downloadModel: () -> Void
-    /// Record Hold to Talk's shortcut.
-    public var recorder: ShortcutRecorderActions
-    /// Setup is done; the window closes.
-    public var finish: () -> Void
-
-    /// Actions that each do nothing unless given.
-    public init(requestMicrophone: @escaping () -> Void = {}, openMicrophoneSettings: @escaping () -> Void = {},
-                openAccessibilitySettings: @escaping () -> Void = {}, openKeyboardSettings: @escaping () -> Void = {},
-                retryModel: @escaping () -> Void = {}, downloadModel: @escaping () -> Void = {},
-                recorder: ShortcutRecorderActions = ShortcutRecorderActions(), finish: @escaping () -> Void = {}) {
-        self.requestMicrophone = requestMicrophone
-        self.openMicrophoneSettings = openMicrophoneSettings
-        self.openAccessibilitySettings = openAccessibilitySettings
-        self.openKeyboardSettings = openKeyboardSettings
-        self.retryModel = retryModel
-        self.downloadModel = downloadModel
-        self.recorder = recorder
-        self.finish = finish
-    }
-}
-
-/// Setup's values.
-@Observable
-public final class SetupModel {
-    /// The app's name as installed.
-    public var appName: String
-    /// The step showing, which is always one of `steps`. The view moves it; the app layer may set it, and a step
-    /// setup does not have yet joins `steps` in its place.
-    public var step: SetupStep {
-        didSet { if !steps.contains(step) { steps = Self.steps(steps, with: step) } }
-    }
-    /// The steps this setup has, in order: the model's is among them only when the model was not on the Mac as
-    /// setup opened, or setup, already open, was brought forward to the model's step. The app layer sets it when
-    /// setup opens, and it stays for that setup. Steps that lack the one showing move `step` to their first; none at
-    /// all keep just the step showing.
-    public var steps: [SetupStep] {
-        didSet {
-            if steps.isEmpty { steps = [step] } else if !steps.contains(step) { step = steps[0] }
-        }
-    }
-    /// Microphone access, kept current by the app layer.
-    public var microphone: MicrophoneStatus
-    /// Accessibility access, kept current by the app layer.
-    public var accessibility: AccessibilityStatus
-    /// The speech model, for its step and the live test.
-    public var model: ModelStatus
-    /// The size of the model's download in bytes, which its step states.
-    public var modelSize: Int64
-    /// Hold to Talk's recorder.
-    public var holdToTalk: ShortcutRecorderState
-    /// What the live test's field holds: what the user dictated into it, or typed.
-    public var testText: String
-    /// What setup asks of the app layer.
-    public var actions: SetupActions
-
-    /// Setup's values, starting at `step`, with `steps`: every step but the model's unless they are given.
-    public init(appName: String, step: SetupStep = .welcome,
-                steps: [SetupStep] = SetupStep.steps(includingModel: false), microphone: MicrophoneStatus,
-                accessibility: AccessibilityStatus, model: ModelStatus, modelSize: Int64 = 0,
-                holdToTalk: ShortcutRecorderState, testText: String = "", actions: SetupActions = SetupActions()) {
-        self.appName = appName
-        self.step = step
-        self.steps = Self.steps(steps, with: step)
-        self.modelSize = modelSize
-        self.microphone = microphone
-        self.accessibility = accessibility
-        self.model = model
-        self.holdToTalk = holdToTalk
-        self.testText = testText
-        self.actions = actions
-    }
-
-    /// `steps` with `step` among them, in setup's order.
-    private static func steps(_ steps: [SetupStep], with step: SetupStep) -> [SetupStep] {
-        steps.contains(step) ? steps : SetupStep.allCases.filter { steps.contains($0) || $0 == step }
-    }
-}
-
-/// Setup: welcome, the speech model when it is not on the Mac yet, the microphone, Accessibility, the shortcut, and a
-/// live test into a field of its own. Each step says in one sentence why it is needed, and every step can be left for
-/// later. The window is one size at every step and in every state.
+/// The four steps share navigation. The trial owns Return, including after a paste.
 public struct SetupView: View {
-    @Bindable private var model: SetupModel
+    let model: SetupModel
+    @State private var confirmation: SetupSkip?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// Setup drawn from `model`.
     public init(model: SetupModel) {
         self.model = model
     }
 
     public var body: some View {
         VStack(spacing: 0) {
-            progress
-                .padding(.top, 18)
-            ZStack {
-                step
-                    .id(model.step)
-                    .transition(reduceMotion ? .opacity
-                                : .asymmetric(insertion: .opacity.combined(with: .offset(x: 24)),
-                                              removal: .opacity.combined(with: .offset(x: -24))))
+            switch model.step {
+            case .welcome: WelcomeStep(model: model)
+            case .access: AccessStep(model: model)
+            case .shortcut: ShortcutStep(model: model)
+            case .test: TrialStep(model: model)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            buttons
-                .padding(.horizontal, 24)
-                .padding(.vertical, 20)
+            Spacer(minLength: 0)
+            footer.padding(.bottom, model.skip == nil ? 31 : 21)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .top) { header }
         .background(Theme.screen)
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
         .tint(Theme.ink)
+        .foregroundStyle(Theme.ink)
+        .multilineTextAlignment(.center)
+        .alert(confirmation?.title ?? "", isPresented: Binding(
+            get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
+        ), presenting: confirmation) { _ in
+            Button("Go Back", role: .cancel) {}
+            Button(model.step == .test ? "Finish Later" : "Skip for Now") { advance() }
+        } message: { Text($0.message) }
     }
 
-    // MARK: Chrome
-
-    private var progress: some View {
-        HStack(spacing: 6) {
-            ForEach(model.steps, id: \.self) { item in
-                Capsule()
-                    .fill(Color.white.opacity(item == model.step ? 1 : item.rawValue < model.step.rawValue ? 0.5 : 0.2))
-                    .frame(width: item == model.step ? 22 : 6, height: 6)
+    private var header: some View {
+        ZStack {
+            HStack(spacing: 6) {
+                ForEach(SetupStep.allCases, id: \.self) { item in
+                    Capsule()
+                        .fill(Color.white.opacity(item == model.step ? 1 : item.rawValue < model.step.rawValue ? 0.5 : 0.2))
+                        .frame(width: item == model.step ? 22 : 6, height: 6)
+                }
             }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: model.step)
+            .accessibilityElement()
+            .accessibilityLabel(model.step.spokenPosition)
+            HStack {
+                if let previous = model.step.previous {
+                    Button { model.step = previous } label: { Label("Back", systemImage: "chevron.left") }
+                        .buttonStyle(QuietButtonStyle())
+                }
+                Spacer()
+                switch model.model {
+                case .notDownloaded(.downloading(let received, let size)):
+                    ProgressView(value: ModelSize.fraction(received: received, of: size))
+                        .progressViewStyle(.circular).controlSize(.small)
+                    Text(ModelSize.progress(received: received, of: size)).monospacedDigit()
+                case .ready: Label("Model ready", systemImage: "checkmark").foregroundStyle(Theme.aurora)
+                case .preparing: Text("Preparing model…")
+                case .notDownloaded(.failed):
+                    Button { model.step = .welcome } label: {
+                        Label("Download failed", systemImage: "exclamationmark.triangle.fill")
+                    }
+                    .buttonStyle(QuietButtonStyle(size: .compact))
+                    .accessibilityHint("Return to Welcome to retry the download.")
+                case .failed, .notDownloaded(.unavailable): Text("Model unavailable")
+                default: EmptyView()
+                }
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Theme.secondaryInk)
+            .padding(.leading, 70).padding(.trailing, 24)
         }
-        .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88), value: model.step)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(String(localized: "Setup"))
-        .accessibilityValue(model.step.spokenPosition(in: model.steps))
+        .frame(height: 58)
     }
 
-    private var buttons: some View {
-        let buttons = SetupButtons.forStep(model.step, microphone: model.microphone, accessibility: model.accessibility,
-                                           model: model.model)
-        return HStack(spacing: 10) {
-            if let previous = model.step.previous(in: model.steps) {
-                Button { go(to: previous) } label: { Label(String(localized: "Back"), systemImage: "chevron.left") }
-                    .buttonStyle(QuietButtonStyle())
-            }
-            Spacer()
-            if let secondary = buttons.secondary {
-                Button(secondary.title) { perform(secondary.action) }
-                    .buttonStyle(QuietButtonStyle())
-            }
-            primary(buttons.primary)
-        }
+    private func advance() {
+        if let next = model.step.next { model.step = next } else { model.actions.finish() }
     }
 
-    /// The main button answers Return, except on the live test: a dictation ending in "press enter" posts Return
-    /// into the test field, and that must not close setup.
-    @ViewBuilder
-    private func primary(_ button: SetupButton) -> some View {
-        let view = Button(button.title) { perform(button.action) }
-            .buttonStyle(PrimaryButtonStyle(size: .large))
+    @ViewBuilder private var footer: some View {
         if model.step == .test {
-            view
-        } else {
-            view.keyboardShortcut(.defaultAction)
-        }
-    }
-
-    private func perform(_ action: SetupAction) {
-        switch action {
-        case .advance: if let next = model.step.next(in: model.steps) { go(to: next) }
-        case .downloadModel: model.actions.downloadModel()
-        case .requestMicrophone: model.actions.requestMicrophone()
-        case .openMicrophoneSettings: model.actions.openMicrophoneSettings()
-        case .openAccessibilitySettings: model.actions.openAccessibilitySettings()
-        case .finish: model.actions.finish()
-        }
-    }
-
-    private func go(to step: SetupStep) {
-        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.3, dampingFraction: 0.9)) {
-            model.step = step
-        }
-    }
-
-    // MARK: Steps
-
-    @ViewBuilder
-    private var step: some View {
-        switch model.step {
-        case .welcome: WelcomeStep(appName: model.appName)
-        case .model: ModelStep(model: model)
-        case .microphone: MicrophoneStep(model: model)
-        case .accessibility: AccessibilityStep(model: model)
-        case .shortcut: ShortcutStep(model: model)
-        case .test: TestStep(model: model)
-        }
-    }
-}
-
-/// A step's glyph, headline and one sentence, centred, then its content.
-private struct StepLayout<Content: View>: View {
-    let symbol: String?
-    let title: String
-    let line: String
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        VStack(spacing: 0) {
-            if let symbol {
-                Image(systemName: symbol)
-                    .font(.system(size: 34, weight: .light))
-                    .foregroundStyle(Theme.ink)
-                    .frame(height: 44)
-                    .padding(.bottom, 18)
-                    .accessibilityHidden(true)
+            if model.isReady {
+                Button(action: model.actions.finish) { Text("Done").frame(minWidth: 140) }
+                    .buttonStyle(SetupButtonStyle())
+            } else {
+                Button("Finish Later") {
+                    if let reason = model.skip { confirmation = reason } else { model.actions.finish() }
+                }.buttonStyle(QuietButtonStyle())
             }
-            Text(title)
-                .displayType(.stepTitle)
-                .foregroundStyle(Theme.ink)
-                .multilineTextAlignment(.center)
-                .accessibilityAddTraits(.isHeader)
-            Text(line)
-                .font(.system(size: 14))
-                .foregroundStyle(Theme.secondaryInk)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 10)
-            content
-                .padding(.top, 28)
+        } else if model.draft != nil {
+            HStack(spacing: 16) {
+                Button("Cancel", action: model.cancelCustom)
+                    .keyboardShortcut(.cancelAction).buttonStyle(QuietButtonStyle())
+                Button("Use Shortcut", action: model.saveCustom)
+                    .buttonStyle(SetupButtonStyle())
+                    .disabled(model.draft == SetupChord() || model.refusal != nil)
+            }
+        } else {
+            VStack(spacing: 6) {
+                if model.step == .welcome {
+                    modelNote.font(.system(size: 13.5)).foregroundStyle(Theme.secondaryInk)
+                        .padding(.horizontal, 36).padding(.bottom, 10)
+                }
+                if model.step == .welcome, let title = model.installTitle {
+                    Button(action: model.install) { Text(title).frame(minWidth: 164) }
+                        .keyboardShortcut(.defaultAction).buttonStyle(SetupButtonStyle())
+                } else if model.skip == nil {
+                    Button(action: advance) { Text("Continue").frame(minWidth: 140) }
+                        .keyboardShortcut(.defaultAction).buttonStyle(SetupButtonStyle())
+                }
+                if let reason = model.skip {
+                    Button("Not Now") { confirmation = reason }.buttonStyle(QuietButtonStyle())
+                }
+            }
         }
-        .frame(maxWidth: 440)
-        .padding(.horizontal, 32)
+    }
+
+    @ViewBuilder private var modelNote: some View {
+        switch model.model {
+        case .notDownloaded(.failed(let problem, let size)): Text(problem.explanation(size: size))
+        case .notDownloaded(.unavailable): Text(ModelDownloadWords.unavailable)
+        case .failed(let problem): Text(problem.explanation)
+        default: if let line = model.modelLine { Text(line) }
+        }
     }
 }
 
 private struct WelcomeStep: View {
-    let appName: String
+    let model: SetupModel
+    private enum Example { case idle, playing, finished }
+    @State private var example = Example.idle
+
+    var body: some View {
+        VStack(spacing: 12) {
+            ZStack {
+                if example == .playing {
+                    SpeakingExample().frame(width: 200, height: 48).accessibilityHidden(true)
+                } else {
+                    MarkEmblem(scale: 1.65)
+                }
+            }
+            .shadow(color: .black.opacity(0.55), radius: 15, y: 8)
+            .frame(height: 68).padding(.top, 141)
+            Spacer().frame(height: 58)
+            Group {
+                switch example {
+                case .idle: Text(model.appName)
+                case .playing: Text("“I’ll bring the coffee.”")
+                case .finished: Text("I’ll bring the coffee.")
+                }
+            }
+            .displayType(DisplayType(size: example == .idle ? 60 : 42))
+            .lineLimit(1).minimumScaleFactor(0.7).frame(height: 68)
+            if example == .finished {
+                Text("Your words appear when you let go.").foregroundStyle(Theme.secondaryInk)
+            } else {
+                HStack(spacing: 5) {
+                    Text(example == .playing ? "Holding" : "Hold")
+                    KeyCaps(model.combo(model.holdToTalk), wraps: true)
+                    if example == .idle { Text("to speak. Let go to type.") }
+                }.foregroundStyle(Theme.secondaryInk)
+            }
+            Button { example = .playing } label: {
+                switch example {
+                case .idle: Label("Play example", systemImage: "play.circle")
+                case .playing: Label("Playing example…", systemImage: "waveform")
+                case .finished: Label("Play again", systemImage: "arrow.counterclockwise")
+                }
+            }
+            .buttonStyle(QuietButtonStyle()).disabled(example == .playing)
+        }
+        .font(.system(size: 17))
+        .padding(.horizontal, 20)
+        .background(alignment: .top) { SetupArtwork.wave }
+        .task(id: example) {
+            guard example == .playing else { return }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            example = .finished
+            AccessibilityNotification.Announcement(String(localized: "I’ll bring the coffee.")).post()
+        }
+    }
+}
+
+private struct AccessStep: View {
+    let model: SetupModel
 
     var body: some View {
         VStack(spacing: 0) {
-            MarkEmblem(scale: 1.4)
-                .padding(.bottom, 30)
-            Text(verbatim: appName)
-                .displayType(DisplayType(size: 52))
-                .foregroundStyle(Theme.ink)
-                .accessibilityAddTraits(.isHeader)
-            HStack(alignment: .top, spacing: 8) {
-                Promise(symbol: "laptopcomputer", text: String(localized: "On this Mac"))
-                Promise(symbol: "eye.slash", text: String(localized: "Nothing sent"))
-                Promise(symbol: "lock", text: String(localized: "Kept only here"))
+            SetupArtwork.microphone.frame(height: 216)
+            Text("Dictate in your apps").displayType(DisplayType(size: 40)).padding(.bottom, 22)
+            row("mic", "Microphone", model.microphone == .denied
+                ? String(localized: "Turn on \(model.appName) in Privacy & Security → Microphone.")
+                : String(localized: "Lets \(model.appName) hear you while you dictate."), model.microphoneButton)
+            Divider()
+            row("text.cursor", "Accessibility",
+                String(localized: "Use your shortcut in any app to paste words at the cursor."), model.accessibilityButton)
+        }.frame(width: 486)
+    }
+
+    private func row(_ symbol: String, _ title: LocalizedStringKey, _ detail: String, _ button: SetupButton?) -> some View {
+        HStack(spacing: 15) {
+            Image(systemName: symbol).font(.system(size: 19)).frame(width: 24).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title).font(.system(size: 15, weight: .medium))
+                Text(detail).font(.system(size: 13)).lineSpacing(3)
+                    .foregroundStyle(Theme.secondaryInk).fixedSize(horizontal: false, vertical: true)
+            }.frame(maxWidth: .infinity, alignment: .leading).multilineTextAlignment(.leading)
+            if let button {
+                Button { model.perform(button) } label: { Text(button.title).frame(minWidth: 94) }
+                    .buttonStyle(SetupButtonStyle(compact: true))
+                    .accessibilityHint(Text(title))
+            } else {
+                Label("Allowed", systemImage: "checkmark").foregroundStyle(Theme.aurora).frame(width: 126)
             }
-            .padding(.vertical, 18)
-            .padding(.horizontal, 12)
-            .frame(maxWidth: .infinity)
-            .cardSurface(radius: 16)
-            .padding(.top, 30)
-            .accessibilityElement(children: .combine)
-        }
-        .frame(maxWidth: 440)
-        .padding(.horizontal, 32)
+        }.padding(.vertical, 21)
     }
 }
 
-private struct Promise: View {
-    let symbol: String
-    let text: String
+/// The larger controls sit directly on the window background. Light the upper edge to separate them.
+struct SetupButtonStyle: ButtonStyle {
+    var compact = false
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.isFocused) private var focused
+    @State private var hovering = false
 
-    var body: some View {
-        VStack(spacing: 8) {
-            Image(systemName: symbol)
-                .font(.system(size: 18))
-                .foregroundStyle(Theme.ink)
-                .frame(height: 24)
-                .accessibilityHidden(true)
-            Text(text)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(Theme.secondaryInk)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity)
-    }
-}
-
-/// The speech model: how large the download is, and that nothing said leaves the Mac; then how much has arrived, why
-/// it stopped, or that it is here. The download goes on behind the later steps once it has started.
-private struct ModelStep: View {
-    let model: SetupModel
-
-    var body: some View {
-        StepLayout(symbol: "arrow.down.circle", title: String(localized: "Speech model"),
-                   line: SetupCopy.modelLine(size: model.modelSize)) {
-            state
-        }
-    }
-
-    @ViewBuilder
-    private var state: some View {
-        switch model.model {
-        case .notDownloaded(.notStarted):
-            EmptyView()
-        case .notDownloaded(.downloading(let received, let size)):
-            VStack(spacing: 10) {
-                GlacierBar(fraction: ModelSize.fraction(received: received, of: size))
-                Text(verbatim: ModelSize.progress(received: received, of: size))
-                    .font(.rowDetail)
-                    .monospacedDigit()
-                    .foregroundStyle(Theme.secondaryInk)
-            }
-            .frame(maxWidth: 280)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(String(localized: "Downloading the speech model"))
-            .accessibilityValue(ModelSize.progress(received: received, of: size))
-        case .notDownloaded(.failed(let problem, let size)):
-            InlineMessage(problem.explanation(size: size))
-        case .notDownloaded(.unavailable):
-            InlineMessage(ModelDownloadWords.unavailable)
-        case .preparing, .ready, .failed:
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(Theme.aurora)
-                    .accessibilityHidden(true)
-                Text("The speech model is on this Mac.")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(Theme.ink)
-            }
-            .accessibilityElement(children: .combine)
-        }
-    }
-}
-
-private struct MicrophoneStep: View {
-    let model: SetupModel
-
-    var body: some View {
-        StepLayout(symbol: "mic", title: String(localized: "Allow the microphone"),
-                   line: String(localized: "It listens only while you hold the shortcut, and the sound never leaves this Mac.")) {
-            Card {
-                MicrophonePermissionRow(status: model.microphone, actions: GeneralActions(), offersFix: false)
-            }
-        }
-    }
-}
-
-private struct AccessibilityStep: View {
-    let model: SetupModel
-
-    var body: some View {
-        StepLayout(symbol: "accessibility", title: String(localized: "Allow Accessibility"),
-                   line: String(localized: "It lets the shortcut work in every app and puts your words at the cursor.")) {
-            VStack(spacing: 12) {
-                if model.accessibility == .missing {
-                    VStack(alignment: .leading, spacing: 12) {
-                        NumberedStep(number: 1, text: String(localized: "Click Open System Settings."))
-                        NumberedStep(number: 2, text: String(localized: "Drag \(model.appName) from the card into the list."))
-                        NumberedStep(number: 3, text: String(localized: "Turn it on, then come back here."))
-                    }
-                    .padding(Metrics.rowInset + 2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .cardSurface()
-                }
-                Card {
-                    AccessibilityPermissionRow(status: model.accessibility, actions: GeneralActions(), offersFix: false)
-                }
-            }
-        }
-    }
-}
-
-/// A numbered instruction: the number on a small island disc, then the words.
-private struct NumberedStep: View {
-    let number: Int
-    let text: String
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(verbatim: "\(number)")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(Theme.ink)
-                .frame(width: 22, height: 22)
-                .islandSurface(Circle())
-                .alignmentGuide(.firstTextBaseline) { $0[.firstTextBaseline] }
-                .accessibilityHidden(true)
-            Text(text)
-                .font(.system(size: 13))
-                .foregroundStyle(Theme.ink)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(String(localized: "Step \(number): \(text)"))
-    }
-}
-
-private struct ShortcutStep: View {
-    let model: SetupModel
-
-    var body: some View {
-        StepLayout(symbol: "keyboard", title: String(localized: "Choose your shortcut"),
-                   line: String(localized: "Hold it to talk and let go to paste. Tap it twice to talk hands-free, and once more to finish. fn works on every Mac keyboard.")) {
-            VStack(spacing: 12) {
-                Card { ShortcutRecorderRow(.holdToTalk, state: model.holdToTalk, actions: model.actions.recorder) }
-                if model.holdToTalk.keys?.modifiers.contains(.function) == true {
-                    FunctionKeyNote(openKeyboardSettings: model.actions.openKeyboardSettings)
-                }
-            }
-        }
-    }
-}
-
-/// The live test: a field of its own takes the keyboard focus, so a dictation lands here by the ordinary paste and
-/// nowhere else. The pill appears at the top of the screen as it always does.
-private struct TestStep: View {
-    @Bindable var model: SetupModel
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        StepLayout(symbol: "character.cursor.ibeam", title: String(localized: "Try it"),
-                   line: SetupCopy.testInstruction(hold: model.holdToTalk.keys ?? .function)) {
-            VStack(alignment: .leading, spacing: 12) {
-                TextField(text: $model.testText,
-                          prompt: Text("Your words appear here").foregroundStyle(Theme.secondaryInk), axis: .vertical) {
-                    Text("Test field")
-                }
-                .textFieldStyle(.plain)
-                .font(.system(size: 15))
-                .foregroundStyle(Theme.ink)
-                .lineLimit(4...6)
-                .focused($focused)
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .topLeading)
-                .background(Theme.pill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(focused ? Color.white.opacity(0.6) : Theme.edge, lineWidth: focused ? 1 : 0.5))
-                .accessibilityLabel(String(localized: "Test field"))
-                .accessibilityHint(SetupCopy.testInstruction(hold: model.holdToTalk.keys ?? .function))
-                outcome
-            }
-        }
-        .onAppear { focused = true }
-    }
-
-    @ViewBuilder
-    private var outcome: some View {
-        switch model.model {
-        case .notDownloaded(let download):
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                if case .downloading = download {
-                    StatusIndicator(.preparing, size: 7)
-                    Text(SetupCopy.testWaiting(for: model.model) ?? "")
-                        .font(.rowDetail)
-                        .foregroundStyle(Theme.secondaryInk)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    InlineMessage(SetupCopy.testWaiting(for: model.model) ?? "")
-                }
-                Spacer(minLength: 8)
-                if download.offersDownload {
-                    Button(String(localized: "Download"), action: model.actions.downloadModel)
-                        .buttonStyle(PrimaryButtonStyle(size: .compact))
-                }
-            }
-            .accessibilityElement(children: .contain)
-        case .failed(let problem):
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                InlineMessage(problem.explanation)
-                Spacer(minLength: 8)
-                Button(String(localized: "Retry"), action: model.actions.retryModel)
-                    .buttonStyle(PrimaryButtonStyle(size: .compact))
-            }
-        case .preparing:
-            HStack(spacing: 8) {
-                StatusIndicator(.preparing, size: 7)
-                Text("The speech model is still preparing. Your words appear as soon as it is ready.")
-                    .font(.rowDetail)
-                    .foregroundStyle(Theme.secondaryInk)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .accessibilityElement(children: .combine)
-        case .ready:
-            if !model.testText.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(Theme.aurora)
-                        .accessibilityHidden(true)
-                    Text("It works. You’re ready.")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(Theme.ink)
-                }
-                .accessibilityElement(children: .combine)
-            }
-        }
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: compact ? 13 : 14, weight: .medium))
+            .foregroundStyle(Theme.ink)
+            .padding(.horizontal, compact ? 15 : 26)
+            .frame(minHeight: compact ? 31 : 43)
+            .background(LinearGradient(colors: [Color(white: hovering && enabled ? 0.23 : 0.16), Theme.card],
+                                       startPoint: .top, endPoint: .bottom), in: Pill())
+            .overlay(Pill().strokeBorder(.white.opacity(0.32), lineWidth: 1))
+            .contentShape(Pill())
+            .focusRing(Pill(), isFocused: focused)
+            .onHover { hovering = $0 }
+            .opacity(enabled ? (configuration.isPressed ? 0.6 : 1) : 0.45)
     }
 }

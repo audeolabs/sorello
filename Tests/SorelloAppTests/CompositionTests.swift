@@ -28,7 +28,7 @@ import Testing
         await eventually { harness.inserter.composed.count == 1 }
         let expected = TextRulesSnapshot(settings: app.settings, macros: []).process("hello world", style: .plain,
                                                                                     context: nil)
-        #expect(harness.inserter.composed == [ComposedInsertion(text: expected.text, pressEnter: false)])
+        #expect(harness.inserter.composed == [ComposedInsertion(text: expected.text, isDictation: true)])
         // The app in front was read once, for the dictionary's per-app words, and audio was kept for a suggestion.
         #expect(harness.speech.opened == [SpeechStreamOptions(appBundleID: "com.example.fieldnotes",
                                                               retainForCorrection: true)])

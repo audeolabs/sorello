@@ -12,20 +12,18 @@ Sorello lives in the menu bar. It shows in the Dock only while one of its window
 
 ## First run
 
-Setup opens and takes you through six steps:
+1. **Welcome.** Play the example without using your microphone. Choose **Install Speech Model** to download
+   the 138 MB model once from Hugging Face. Setup continues while it downloads.
+2. **Access.** Allow the microphone to dictate. For Accessibility, open System Settings, drag Sorello from
+   the card into the list and turn it on. This lets Sorello use your shortcut and paste across apps.
+3. **Shortcut.** Choose **fn**, **Right ⌥** or **Custom**. For a custom shortcut, select keys onscreen
+   or choose **Record Keys** and press your shortcut. Then choose **Use Shortcut**.
+4. **Try it.** Choose whether to keep your last 20 dictations and their audio on this Mac. Hold your
+   shortcut, speak and release. When your words appear, choose **Try Again** or **Done**.
 
-1. **Welcome.**
-2. **The speech model.** Download it: it is 138 MB, fetched once from Hugging Face. You can go on with setup while
-   it downloads.
-3. **The microphone,** so Sorello can hear you. It listens only while you dictate.
-4. **Accessibility,** so the shortcut works in every app and Sorello can paste your words. Setup opens System
-   Settings with a card: drag Sorello from the card into the list, turn it on, and come back to Sorello.
-5. **Your shortcut.** Hold to Talk is the `fn` key unless you choose another.
-6. **Try it,** in a test field of setup's own.
-
-You can skip a step with Not Now. Until you finish setup, it opens again each time Sorello starts. After that it
-opens again only when the model is not downloaded, Accessibility is off or the microphone was refused, at that
-step.
+**Not Now** explains what you’ll miss before you skip a step. Setup opens again until you finish it.
+After that, a missing speech model takes you back to Welcome. If Accessibility is off or the microphone
+was refused, setup opens at Access.
 
 On an Apple silicon Mac, the first time the model loads it is prepared for the Neural Engine, which can take a few
 minutes. You can dictate meanwhile: your words are pasted once it is ready.

@@ -395,7 +395,11 @@ public struct ComposedInsertion: Sendable, Equatable {
     /// Press Return after the text. With empty `text`, Return is posted alone and the clipboard is not touched.
     public var pressEnter: Bool
 
-    public init(text: String, pressEnter: Bool = false) {
+    /// Fresh dictation, as distinct from replaying saved text.
+    public var isDictation: Bool
+
+    public init(text: String, pressEnter: Bool = false, isDictation: Bool = false) {
+        self.isDictation = isDictation
         self.text = text
         self.pressEnter = pressEnter
     }

@@ -322,7 +322,7 @@ public final class SessionRuntime: TriggerHandling {
                 let processed = rules.process(request.speech.text, style: request.style, context: context)
                 await composition.keep(processed)
                 await hook?(request.id, processed, destination)
-                return ComposedInsertion(text: processed.text, pressEnter: processed.pressEnter)
+                return ComposedInsertion(text: processed.text, pressEnter: processed.pressEnter, isDictation: true)
             }
             let processed = await composition.processed
             self?.send(.insertion(request.id, InsertionReport(outcome: outcome, processed: processed)))

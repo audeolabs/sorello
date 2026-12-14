@@ -38,6 +38,17 @@ nonisolated public enum ModifierCap: Hashable, Sendable {
         }
     }
 
+    /// A modifier combined with an ordinary key matches on either side.
+    var eitherSide: ModifierCap {
+        switch self {
+        case .function: .function
+        case .control: .control(.either)
+        case .option: .option(.either)
+        case .command: .command(.either)
+        case .shift: .shift(.either)
+        }
+    }
+
     /// The glyph on the key cap.
     var symbol: String {
         switch self {

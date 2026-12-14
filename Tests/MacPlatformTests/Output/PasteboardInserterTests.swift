@@ -36,6 +36,20 @@ import Testing
         .post(key: KeyCode.returnKey, modifiers: [], at: time)
     }
 
+    @Test func onlyFreshDictationIntoSorelloCarriesTheSetupMarker() async {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        for (pid, fresh) in [(ownPID, true), (ownPID, false), (ownPID + 1, true)] {
+            let h = Harness()
+            h.frontmost.pid.withLock { $0 = pid }
+            let insertion = ComposedInsertion(text: Self.words, pressEnter: true, isDictation: fresh)
+            #expect(await h.run(insertion, restore: false) == .inserted)
+            #expect(await h.clock.nextDeadline() == PasteboardInserter.returnDelay)
+            h.clock.advance(to: PasteboardInserter.returnDelay)
+            await h.idle()
+            #expect(h.keys.state.withLock { $0.dictationPastes } == [fresh && pid == ownPID, false])
+        }
+    }
+
     // MARK: - The whole transaction
 
     @Test func pastesThenPressesReturnThenRestoresInOrderAndOnTime() async {

@@ -7,7 +7,7 @@ struct RawKeyEvent: Sendable, Equatable {
     var keyCode: UInt16
     var flags: CGEventFlags
     var isRepeat: Bool
-    /// The event's source user data: `SyntheticEvents.tag` marks Sorello's own events.
+    /// The event's source user data: the tags in `SyntheticEvents` mark Sorello's own events.
     var sourceUserData: Int64
 }
 

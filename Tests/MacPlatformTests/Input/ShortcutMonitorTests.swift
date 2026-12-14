@@ -161,6 +161,7 @@ struct ShortcutMonitorTests {
         rig.monitor.start()
         let commandV = CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x08)
         #expect(rig.tap.send(Rig.raw(.keyDown, kVK_ANSI_V, commandV, tag: SyntheticEvents.tag)) == false)
+        #expect(rig.tap.send(Rig.raw(.keyDown, kVK_ANSI_V, commandV, tag: SyntheticEvents.dictationPaste)) == false)
         #expect(rig.tap.send(Rig.raw(.keyDown, kVK_Escape, tag: SyntheticEvents.tag)) == false)
         #expect(rig.handler.received == [])
         #expect(rig.tap.send(Rig.raw(.flagsChanged, kVK_Command, commandV)) == false)

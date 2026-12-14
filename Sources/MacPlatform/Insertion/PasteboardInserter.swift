@@ -159,7 +159,7 @@ public final class PasteboardInserter: TextInserting {
     }
 
     private enum Key {
-        case paste, returnKey
+        case paste(dictation: Bool), returnKey
     }
 
     /// What happened at the moment a key was to be posted.
@@ -265,7 +265,7 @@ public final class PasteboardInserter: TextInserting {
             // Held keys are checked only before the first piece: the window server can go on reporting the Command of
             // the sequence's own last paste as held, and a key the user presses meanwhile does not change the keys
             // posted, which carry exactly Command.
-            switch await post(.paste, app: app, fieldConfirmed: true, checkingModifiers: pasted == 0,
+            switch await post(.paste(dictation: false), app: app, fieldConfirmed: true, checkingModifiers: pasted == 0,
                               beforePosting: read.arm) {
             case .cancelled: return ending(.stopped(pasted: pasted, why: .cancelled))
             case .blocked(let reason): return ending(.stopped(pasted: pasted, why: .blocked(reason)))
@@ -410,7 +410,8 @@ public final class PasteboardInserter: TextInserting {
                 return (.failed(.cancelled), nil)
             }
         }
-        switch await post(.paste, app: app, fieldConfirmed: confirmed, beforePosting: read?.arm) {
+        switch await post(.paste(dictation: composed.isDictation), app: app, fieldConfirmed: confirmed,
+                          beforePosting: read?.arm) {
         case .cancelled:
             clipboard.restore()
             return (.failed(.cancelled), nil)
@@ -510,8 +511,10 @@ public final class PasteboardInserter: TextInserting {
             guard let app, frontmost.frontmostProcessID() == app, fieldConfirmed else { return .blocked(.targetChanged) }
             beforePosting?()
             let posted = switch key {
-            case .paste: keys.post(key: pasteKey(), modifiers: .command)
-            case .returnKey: keys.post(key: KeyCode.returnKey, modifiers: [])
+            case .paste(let dictation):
+                keys.post(key: pasteKey(), modifiers: .command,
+                          dictation: dictation && app == ProcessInfo.processInfo.processIdentifier)
+            case .returnKey: keys.post(key: KeyCode.returnKey, modifiers: [], dictation: false)
             }
             return posted ? .posted(at: clock.now) : .eventsUnavailable
         }

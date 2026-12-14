@@ -488,7 +488,7 @@ final class VoiceIsolationCoordinator {
                 var context: InsertionContext?
                 if case .cursor(let read, _) = destination { context = read }
                 let processed = rules.process(heard, style: .plain, context: context)
-                return ComposedInsertion(text: processed.text, pressEnter: processed.pressEnter)
+                return ComposedInsertion(text: processed.text, pressEnter: processed.pressEnter, isDictation: true)
             }
             guard !Task.isCancelled, case .failed = outcome else { return }
             Diagnostics.record("voiceIsolation.recoveryNotPasted")

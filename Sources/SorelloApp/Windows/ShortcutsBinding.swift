@@ -1,3 +1,4 @@
+import AppKit
 import DictationCore
 import MacPlatform
 import Persistence
@@ -26,7 +27,7 @@ extension WindowModels {
         for kind in ShortcutKind.allCases where !kind.isScreenNotes || app.settings.screenNotes {
             recorders[kind] = ShortcutRecorderState(
                 keys: app.settings.shortcut(for: kind.action).map { KeyCombo($0, formatter: formatter) },
-                isRecording: app.live.recording == kind, refusal: app.live.refusals[kind])
+                isRecording: app.live.recording == .settings(kind), refusal: app.live.refusals[kind])
         }
         return recorders
     }
@@ -38,14 +39,14 @@ extension WindowModels {
                                 clear: { [unowned self] in clear($0) })
     }
 
-    func record(_ kind: ShortcutKind) {
+    func record(_ kind: ShortcutKind, preview: Bool = false) {
         let live = app.live, settings = app.settings, monitor = app.platform.shortcuts
         // Starting a recording ends the one before it without a binding.
         if live.recording != nil { monitor.cancelRecording() }
         recordingNumber += 1
         let number = recordingNumber
         live.refusals[kind] = nil
-        live.recording = kind
+        live.recording = preview ? .setup : .settings(kind)
         recording?.cancel()
         recording = Task { [weak self] in
             // Cancelled before it began: never take the keyboard.
@@ -53,6 +54,10 @@ extension WindowModels {
             let binding = await monitor.recordBinding()
             guard self.recordingNumber == number else { return }
             live.recording = nil
+            if preview {
+                if let binding { self.setup.preview(SetupChord(binding)) }
+                return
+            }
             guard let binding else { return }
             if let problem = ShortcutValidation.problem(with: binding, for: kind.action, among: settings.storedShortcutBindings) {
                 live.refusals[kind] = ShortcutRefusal(problem)
@@ -65,7 +70,11 @@ extension WindowModels {
     /// Ends `kind`'s recording, if it is the one recording. Safe to call any number of times: a recorder cancels
     /// itself when its screen disappears.
     func cancelRecording(_ kind: ShortcutKind) {
-        guard app.live.recording == kind else { return }
+        cancelRecorder(.settings(kind))
+    }
+
+    private func cancelRecorder(_ recorder: LiveState.Recorder) {
+        guard app.live.recording == recorder else { return }
         recordingNumber += 1
         app.live.recording = nil
         recording?.cancel()
@@ -90,6 +99,11 @@ extension WindowModels {
 }
 
 extension WindowModels {
+    static func isDictationPaste(_ event: NSEvent?) -> Bool {
+        event?.type == .keyDown
+            && event?.cgEvent?.getIntegerValueField(.eventSourceUserData) == SyntheticEvents.dictationPaste
+    }
+
     /// Setup: the permissions and the model as every window shows them, Hold to Talk's recorder, and the live test,
     /// whose field the view owns. Done marks setup finished and closes it.
     func connectSetup() {
@@ -99,20 +113,42 @@ extension WindowModels {
             setup.microphone = status.microphone
             setup.accessibility = status.accessibility
             setup.model = status.model
-            setup.holdToTalk = recorders()[.holdToTalk] ?? ShortcutRecorderState(keys: nil)
+            setup.keepRunLog = app.settings.keepRunLog
+            setup.doubleTap = DoubleTapChoice(app.settings.doubleTap)
+            setup.shortcutStatus = switch app.platform.shortcuts.status {
+            case .running: .running
+            case .pausedBySecureInput: .secureInput
+            case .stopped, .needsAccessibility: .unavailable
+            }
+            setup.holdToTalk = SetupChord(app.settings.holdToTalkShortcut ?? .function)
+            setup.keyName = formatter.keyName
+            setup.isRecording = app.live.recording == .setup
         }
-        setup.actions = SetupActions(
-            requestMicrophone: { [unowned self] in requestMicrophone(from: .setup) },
-            openMicrophoneSettings: { app.platform.system.openMicrophoneSettings() },
-            openAccessibilitySettings: { [unowned self] in grantAccessibility() },
-            openKeyboardSettings: { if let pane = SettingsPane.keyboard { app.platform.system.open(pane) } },
-            retryModel: { app.runtime.retryPreparation() },
-            downloadModel: { app.startDownload() },
-            recorder: recorderActions,
-            finish: {
-                app.settings.setupCompleted = true
-                app.navigation.closeSetup()
-            })
+        setup.isDictationPaste = { Self.isDictationPaste(NSApp?.currentEvent) }
+        setup.actions.requestMicrophone = { [unowned self] in requestMicrophone(from: .setup) }
+        setup.actions.openMicrophoneSettings = { app.platform.system.openMicrophoneSettings() }
+        setup.actions.openAccessibilitySettings = { [unowned self] in grantAccessibility() }
+        setup.actions.openKeyboardSettings = { if let pane = SettingsPane.keyboard { app.platform.system.open(pane) } }
+        setup.actions.retryModel = { app.runtime.retryPreparation() }
+        setup.actions.downloadModel = { app.startDownload() }
+        setup.actions.setKeepRunLog = { app.settings.keepRunLog = $0 }
+        setup.actions.record = { [unowned self] in
+            if app.platform.shortcuts.status == .running { record(.holdToTalk, preview: true) }
+        }
+        setup.actions.cancelRecording = { [unowned self] in cancelRecorder(.setup) }
+        setup.actions.retryShortcuts = {
+            app.refreshAccessibility()
+            if app.live.accessibilityTrusted { app.platform.shortcuts.start() }
+        }
+        setup.actions.validate = { chord in
+            ShortcutValidation.problem(with: chord.binding, for: .holdToTalk,
+                                       among: app.settings.storedShortcutBindings).map(ShortcutRefusal.init)
+        }
+        setup.actions.save = { app.settings.holdToTalkShortcut = $0.binding }
+        setup.actions.finish = {
+            app.settings.setupCompleted = true
+            app.navigation.closeSetup()
+        }
     }
 
     /// Whether setup should open at launch: the first time, whenever a permission is missing, and while the model
@@ -124,27 +160,13 @@ extension WindowModels {
             || status.microphone == .denied
     }
 
-    /// The step setup opens at: the start the first time, otherwise the model's step while it can be downloaded, then
-    /// the first permission that is missing.
+    /// First launch and a missing model start at Welcome. Both permission repairs live on Access.
     var setupStartStep: SetupStep {
-        let status = self.status
-        guard app.settings.setupCompleted else { return .welcome }
-        if modelCanBeDownloaded { return .model }
-        if status.microphone == .denied { return .microphone }
-        if status.accessibility == .missing { return .accessibility }
-        return .welcome
+        guard app.settings.setupCompleted, !modelCanBeDownloaded else { return .welcome }
+        return status.microphone == .denied || status.accessibility == .missing ? .access : .welcome
     }
 
-    /// The steps a setup opening now has: the model's only when the model is not on the Mac.
-    var setupSteps: [SetupStep] {
-        let here = app.download.map { $0.current == .installed } ?? true
-        return SetupStep.steps(includingModel: !here)
-    }
-
-    /// Readies setup to be shown, at the step it opens at. The steps are fixed as setup opens; setup already open and
-    /// brought forward to the model's step gains it. Once the model's step is there, it stays for that setup.
-    func prepareSetup(alreadyOpen: Bool) {
-        if !alreadyOpen { setup.steps = setupSteps }
+    func prepareSetup() {
         setup.step = setupStartStep
     }
 

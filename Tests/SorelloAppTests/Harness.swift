@@ -221,6 +221,7 @@ final class FakeTrust: AccessibilityTrust {
 @Observable
 final class FakeShortcuts: ShortcutService {
     var status: ShortcutMonitor.Status = .stopped
+    @ObservationIgnored var startStatus: ShortcutMonitor.Status = .running
     @ObservationIgnored weak var handler: (any TriggerHandling)?
     @ObservationIgnored var pollsSecureInputWhenIdle = false
     @ObservationIgnored var bindings: [[ShortcutAction: ShortcutBinding]] = []
@@ -232,7 +233,7 @@ final class FakeShortcuts: ShortcutService {
 
     func start() {
         starts += 1
-        status = .running
+        status = startStatus
     }
 
     func stop() {
