@@ -10,6 +10,7 @@ enum AppScreensTests {
             ("swipeCueDemonstratesOnceUnlessReduceMotion", testSwipeCueDemonstratesOnceUnlessReduceMotion),
             ("waveSetupRespectsPermissionAndReturnsFromSettings", testWaveSetup),
             ("practiceRequiresFreshAutomaticInsertion", testPractice),
+            ("delayedReceiptKeepsTheFirstInsertion", testDelayedReceipt),
             ("practiceIsBoundToFocus", testPracticeBoundaries),
             ("onboardingProgressIsSpoken", testOnboardingProgressIsSpoken),
             ("microphoneStepNeverAsksToAllow", testMicrophoneStepNeverAsksToAllow),
@@ -68,12 +69,30 @@ enum AppScreensTests {
         TestSupport.expectEqual(trial.delivered(nil, complete, now: now + 0.1), nil)
         TestSupport.expectEqual(trial.delivered(presence, Fixture.dictation(.failed), now: now + 0.1), nil)
         TestSupport.expectEqual(trial.delivered(presence, Fixture.dictation(.completed, Fixture.otherRequestID), now: now + 0.1), nil)
+        var local = trial
         TestSupport.expectEqual(trial.delivered(presence, complete, now: now + 0.1), "Fresh words.")
         TestSupport.expectEqual(trial.delivered(presence, complete, now: now + 3), nil)
         presence.insertion?.hostRequestID = nil
-        TestSupport.expectEqual(trial.delivered(presence, nil, now: now + 0.1), "Fresh words.")
+        TestSupport.expectEqual(local.delivered(presence, nil, now: now + 0.1), "Fresh words.")
         trial.edited("Typed later", at: now + 0.2)
         TestSupport.expectEqual(trial.delivered(presence, complete, now: now + 0.3), nil)
+    }
+
+    private static func testDelayedReceipt() {
+        let now = Fixture.now
+        var trial = OnboardingTrial(focusedAt: now - 2)
+        trial.edited("Earlier typing", at: now - 1)
+        trial.edited("Delivered sentence.", at: now + 0.01)
+        trial.edited("x", at: now + 0.04)
+        var presence = Fixture.presence()
+        let complete = Fixture.dictation(.completed)
+        TestSupport.expectEqual(trial.delivered(presence, complete, now: now + 0.06), nil)
+        presence.insertion = KeyboardInsertion(hostRequestID: Fixture.requestID, createdAt: now, sentAt: now)
+        var expired = trial
+        TestSupport.expectEqual(trial.delivered(presence, complete, now: now + 0.2), "Delivered sentence.")
+        TestSupport.expectEqual(trial.delivered(presence, complete, now: now + 0.3), nil)
+        presence.seenAt = now + 3
+        TestSupport.expectEqual(expired.delivered(presence, complete, now: now + 3), nil)
     }
 
     private static func testPracticeBoundaries() {
@@ -90,6 +109,8 @@ enum AppScreensTests {
         presence.insertion = KeyboardInsertion(hostRequestID: nil, createdAt: now + 2, sentAt: now + 2)
         again.edited("  \n", at: now + 2)
         TestSupport.expectEqual(again.delivered(presence, nil, now: now + 2), nil)
+        again.edited("Typing after a blank edit", at: now + 2.1)
+        TestSupport.expectEqual(again.delivered(presence, nil, now: now + 2.2), nil)
     }
 
     private static func testOnboardingProgressIsSpoken() {

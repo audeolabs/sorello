@@ -1774,7 +1774,9 @@ Notes).
     The field accepts regular edits. Ready requires the first nonblank
     insertion after a fresh automatic keyboard receipt in that focus, with
     both result and delivery in that focus. Allow two seconds for the proxy
-    and presence write to arrive in either order. A host result must also
+    and presence write to arrive in either order. Keep the first replacement
+    after the proxy call eligible even if another edit beats the receipt.
+    Consume it once. A host result must also
     match the completed dictation started during practice. The optional
     in-keyboard path has no host request. Show only the inserted words.
     Try Again clears and refocuses. End a session started by practice on
@@ -1782,7 +1784,9 @@ Notes).
     The field tracks the requests it sees start while focused. On exit
     `HostSessionCore.endPractice(requests:)` cancels only a matching current
     dictation and ends only a session opened by a matching request. A
-    voice note or a newer unrelated request takes precedence. Keep
+    newer unrelated request takes precedence. A voice note still capturing
+    protects its session. A note already saving does not block cancelling
+    the practice recording. Keep
     practice text in memory only and clear on exit. Ready is part of step
     four. The main pill stays pinned, small screens and accessibility sizes
     give space to text before artwork. Finishing cross-fades to Home.
@@ -1821,7 +1825,7 @@ Notes).
     (`BackgroundCover`), so the snapshot iOS zooms after the keyboard's Start
     (and the app switcher's card) never shows Home or Notes; only the background
     raises it, not the inactive state of iOS's own prompts. A sheet left
-    open (Add word, Edit word, Find strength) shows the same surface, without
+    open (Add word, Edit word, Find strength, Replay Setup) shows the same surface, without
     the mark, and closes at once, without animation, when the screen is
     requested (`StartSessionSheets`), so the screen is never hidden behind it;
     Find strength's recording has already stopped when the app left the
@@ -1831,7 +1835,7 @@ Notes).
     while the buttons and the cue stay on screen. It stays up after the swipe back only while its dictation is in
     progress, so a later return to Sorello shows Home, not an old outcome.
     It is not shown for a Start tapped in the app's own fields (the
-    Dictionary editor, a note), where it would cover the editor;
+    Dictionary editor, a note, setup practice), where it would cover the editor;
     a Start in another app shows it even with the editor left on screen:
     a request issued before the app was last active came from another
     app, and one whose issue time is unknown shows it

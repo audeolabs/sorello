@@ -385,7 +385,9 @@ struct KeyboardSetupScreen: View {
         .navigationTitle("Keyboard setup")
         .fullScreenCover(isPresented: $showingSetup) {
             OnboardingView(transcriber: host.transcriber, step: .welcome) { showingSetup = false }
+                .sheetBackgroundCover()
         }
+        .closesSheetsForStartSession { showingSetup = false }
         .navigationBarTitleDisplayMode(.inline)
     }
 }

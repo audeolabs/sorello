@@ -39,14 +39,15 @@ enum OnboardingStep: Int, CaseIterable {
 /// Only the first edit after that call is eligible. The field supplies the replacement, never the whole draft.
 struct OnboardingTrial {
     let focusedAt: Date
-    private var edit: (since: Date, at: Date, words: String)?
+    private var edits: [(at: Date, words: String)] = []
+    private var consumedThrough: Date?
 
     init(focusedAt: Date) {
         self.focusedAt = focusedAt
     }
 
     mutating func edited(_ replacement: String, at now: Date) {
-        edit = (edit?.at ?? focusedAt, now, replacement.trimmingCharacters(in: .whitespacesAndNewlines))
+        edits.append((now, replacement.trimmingCharacters(in: .whitespacesAndNewlines)))
     }
 
     func connected(_ presence: KeyboardPresence?, now: Date) -> Bool {
@@ -54,15 +55,18 @@ struct OnboardingTrial {
         return seen >= focusedAt && seen <= now && now.timeIntervalSince(seen) <= 2 * DictationProtocol.keyboardPresenceInterval
     }
 
-    func delivered(_ presence: KeyboardPresence?, _ dictation: DictationStatus?, now: Date) -> String? {
+    mutating func delivered(_ presence: KeyboardPresence?, _ dictation: DictationStatus?, now: Date) -> String? {
+        edits.removeAll { now.timeIntervalSince($0.at) > KeyboardInsertion.lifetime }
         guard connected(presence, now: now), let receipt = presence?.insertion,
               receipt.createdAt >= focusedAt, receipt.createdAt <= receipt.sentAt, receipt.isRecent(at: now),
-              let edit, !edit.words.isEmpty, edit.since < receipt.sentAt, receipt.sentAt <= edit.at, edit.at <= now
+              receipt.sentAt > (consumedThrough ?? focusedAt),
+              let edit = edits.first(where: { $0.at >= receipt.sentAt }), edit.at <= now, !edit.words.isEmpty
         else { return nil }
         if let id = receipt.hostRequestID {
             guard let dictation, dictation.requestID == id, dictation.phase == .completed,
                   dictation.startedAt >= focusedAt else { return nil }
         }
+        consumedThrough = edit.at
         return edit.words
     }
 }

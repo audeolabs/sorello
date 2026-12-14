@@ -70,12 +70,13 @@ struct KeyboardPresence: Codable, Equatable, Sendable, SchemaVersionedRecord {
 
 /// Content-free evidence of an automatic proxy call. Only used by the practice field.
 struct KeyboardInsertion: Codable, Equatable, Sendable {
+    static let lifetime: TimeInterval = 2
     var hostRequestID: UUID?  // nil for in-keyboard dictation
     var createdAt: Date
     var sentAt: Date
 
     func isRecent(at now: Date) -> Bool {
-        (0...2).contains(now.timeIntervalSince(sentAt))
+        (0...Self.lifetime).contains(now.timeIntervalSince(sentAt))
     }
 }
 

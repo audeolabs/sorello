@@ -383,10 +383,10 @@ final class HostSessionCore {
     /// Leaving the practice field cancels the attempt, including on a retry, without taking
     /// down a session the user started independently, a newer dictation or a voice note.
     func endPractice(requests: Set<UUID>) {
-        guard let current, requests.contains(current.requestID), voiceNote == nil else { return }
+        guard let current, requests.contains(current.requestID) else { return }
         let now = environment.now()
         endInProgress(.cancelled, now)
-        if let sessionOpeningRequest, requests.contains(sessionOpeningRequest) {
+        if !isNoteInProgress, let sessionOpeningRequest, requests.contains(sessionOpeningRequest) {
             endSession(.user, now)
         }
         flush(now)

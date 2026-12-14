@@ -87,11 +87,11 @@ struct OnboardingPractice: View {
     }
 
     private func checkInsertion() {
-        guard let trial, phase == .active else { return }
+        guard trial != nil, phase == .active else { return }
         let presence = host.keyboardPresence
         let now = Date()
-        connected = trial.connected(presence, now: now)
-        if let words = trial.delivered(presence, host.dictation, now: now) { delivered(words) }
+        connected = trial?.connected(presence, now: now) == true
+        if let words = trial?.delivered(presence, host.dictation, now: now) { delivered(words) }
     }
 }
 
