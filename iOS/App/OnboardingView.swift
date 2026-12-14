@@ -1,68 +1,65 @@
 import SwiftUI
 
-enum OnboardingStep: Int, CaseIterable {
-    case welcome, microphone, keyboard, model
-}
-
-/// First run: the privacy promise, microphone permission, enabling the keyboard, and preparing the model. It ends on
-/// Home.
+/// Wave. Ready replaces the practice field. Only the system prompt can grant microphone access.
 struct OnboardingView: View {
     @EnvironmentObject private var host: HostSessionController
     @ObservedObject var transcriber: ParakeetTranscriber
     @State var step: OnboardingStep
     var onFinish: () -> Void
 
-    @State private var permission = CapturePermission.undetermined
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var permission = CapturePermission.undetermined
+    @State private var visitingSettings = false
+    @State private var requesting = false
+    @State private var returningToPractice = false
+    @State private var words: String?
+    @AccessibilityFocusState private var resultFocused: Bool
+
+    private var preAlert: Bool { step == .microphone && permission == .undetermined }
+    private var practicing: Bool { step == .practice && words == nil }
 
     var body: some View {
-        GeometryReader { proxy in
-            // A small iPhone (the SE) or large text: no step glyph, so the instructions and the action fit.
-            let compact = proxy.size.height < 700 || typeSize.isAccessibilitySize
-            ScrollView {
-                content(compact: compact)
-                    .padding(.horizontal, 24)
-                    .padding(.top, compact ? 8 : 28)
-                    .padding(.bottom, 16)
-                    .frame(maxWidth: .infinity)
-                    .id(step)
-                    .transition(reduceMotion ? .opacity
-                                : .asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity),
-                                              removal: .move(edge: .leading).combined(with: .opacity)))
-            }
-            .scrollBounceBehavior(.basedOnSize)
-            .safeAreaInset(edge: .top, spacing: 0) { header.background(Theme.screenBackground) }
-            // What scrolls under the buttons fades out above them.
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+        VStack(spacing: 0) {
+            header
+            if practicing {
+                OnboardingPractice(transcriber: transcriber, permission: permission,
+                                   microphone: { go(.microphone, fromPractice: true) },
+                                   keyboard: { go(.keyboard, fromPractice: true) },
+                                   finish: onFinish, delivered: { words = $0 })
+            } else {
+                GeometryReader { size in
+                    ScrollView {
+                        pages(height: size.size.height, compact: size.size.height < 560 || typeSize.isAccessibilitySize)
+                            .frame(maxWidth: .infinity, minHeight: size.size.height)
+                            .multilineTextAlignment(.center)
+                            .id(step)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                }
                 buttons
-                    // Pinned under the step: at the largest sizes it stops growing, so the step keeps room on a small iPhone.
                     .dynamicTypeSize(...DynamicTypeSize.accessibility2)
-                    .padding(.horizontal, 24)
-                    .padding(.top, 8)
-                    .padding(.bottom, 12)
+                    .padding(.horizontal, 32).padding(.top, 8).padding(.bottom, 10)
                     .actionBarBackground()
             }
         }
         .background(Theme.screenBackground.ignoresSafeArea())
-        .onAppear(perform: refreshSetupState)
-        .onChange(of: scenePhase) { refreshSetupState() }   // back from Settings
+        .onAppear { permission = host.microphonePermission }
+        .onDisappear { words = nil }
+        .onChange(of: scenePhase) {
+            guard scenePhase == .active else { return }
+            permission = host.microphonePermission
+            if visitingSettings {
+                visitingSettings = false
+                let next = step.returnFromSettings(permission: permission)
+                if next == .keyboard { advanceFromMicrophone() } else { go(next) }
+            }
+        }
     }
 
     private var header: some View {
-        HStack {
-            Button {
-                go(to: OnboardingStep(rawValue: step.rawValue - 1) ?? .welcome)
-            } label: {
-                Image(systemName: "chevron.left").font(.body.weight(.semibold))
-                    .frame(width: 44, height: 44)
-            }
-            .opacity(step == .welcome ? 0 : 1)
-            .disabled(step == .welcome)
-            .accessibilityHidden(step == .welcome)
-            .accessibilityLabel("Back")
-            Spacer()
+        ZStack {
             HStack(spacing: 6) {
                 ForEach(OnboardingStep.allCases, id: \.self) { item in
                     Capsule()
@@ -70,304 +67,234 @@ struct OnboardingView: View {
                         .frame(width: item == step ? 22 : 6, height: 6)
                 }
             }
-            .animation(reduceMotion ? nil : .snappy(duration: 0.28), value: step)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Setup")
             .accessibilityValue(OnboardingProgress.spoken(index: step.rawValue, count: OnboardingStep.allCases.count))
             .accessibilityIdentifier("onboarding.progress")
-            Spacer()
-            Color.clear.frame(width: 44, height: 44).accessibilityHidden(true)
-        }
-        .padding(.horizontal, 12)
-        .foregroundStyle(.white)
-    }
 
-    @ViewBuilder
-    private func content(compact: Bool) -> some View {
-        switch step {
-        case .welcome: welcome(compact: compact)
-        case .microphone: microphone(compact: compact)
-        case .keyboard: keyboard(compact: compact)
-        case .model: model(compact: compact)
-        }
-    }
-
-    // MARK: Steps
-
-    private func welcome(compact: Bool) -> some View {
-        VStack(spacing: compact ? 18 : 24) {
-            RingMarkView(dot: Theme.aurora, side: compact ? 52 : 84)
-                .padding(.top, compact ? 4 : 64)
-            VStack(spacing: 8) {
-                Text("Sorello")
-                    .displayType(.largeTitle)
-                    .accessibilityAddTraits(.isHeader)
-                StepLine("Dictate into any app.")
-            }
-            PrivacyPromiseCard()
-                .padding(.top, compact ? 0 : 12)
-        }
-    }
-
-    private func microphone(compact: Bool) -> some View {
-        #if SORELLO_KEYBOARD_DICTATION
-        let explanation = OnboardingMicrophoneStep.explanation(keyboardDictationAvailable: true)
-        #else
-        let explanation = OnboardingMicrophoneStep.explanation(keyboardDictationAvailable: false)
-        #endif
-        return VStack(spacing: 22) {
-            if !compact { HeroSymbol(systemName: "mic") }
-            StepTitle(title: OnboardingMicrophoneStep.title, line: LocalizedStringKey(explanation))
-            HStack(spacing: 12) {
-                SymbolTile(systemName: permissionSymbol, tint: permission == .denied ? Theme.ember : .white)
-                Text(permissionText).font(.body.weight(.medium))
-                Spacer(minLength: 0)
-                StateDot(accent: permissionAccent)
-            }
-            .padding(16)
-            .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("onboarding.permission")
-        }
-    }
-
-    private func keyboard(compact: Bool) -> some View {
-        VStack(spacing: 22) {
-            if !compact { HeroSymbol(systemName: "keyboard") }
-            StepTitle(title: "Add the keyboard", line: "Then switch to it with \(Image(systemName: "globe")) in any app.")
-            KeyboardSetupSteps { host.keyboardHasFullAccess }
-        }
-    }
-
-    private func model(compact: Bool) -> some View {
-        VStack(spacing: 22) {
-            if !compact { HeroSymbol(systemName: "cpu") }
-            StepTitle(title: "Prepare the speech model", line: "On this iPhone. A few minutes the first time.")
-            ModelStatusRow(transcriber: transcriber, showsPrepareButton: false)
-                // Full width at every size, as the other steps' cards.
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
-                .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        }
-    }
-
-    // MARK: Buttons
-
-    /// The main pill, and under it a quieter action or the same space left empty, so the main pill sits at one height on
-    /// every step.
-    private var buttons: some View {
-        VStack(spacing: 6) {
-            primaryAndSecondary
-            if !hasSecondary {
-                Button(" ") {}
-                    .buttonStyle(SecondaryButtonStyle())
-                    .hidden()
-                    .accessibilityHidden(true)
-            }
-        }
-    }
-
-    private var hasSecondary: Bool {
-        switch step {
-        case .welcome: return false
-        case .microphone: return permission != .granted
-        case .keyboard: return true
-        case .model: return transcriber.modelState == .notPrepared || transcriber.modelState == .failed
-        }
-    }
-
-    @ViewBuilder
-    private var primaryAndSecondary: some View {
-        Group {
-            switch step {
-            case .welcome:
-                Button("Get started") { go(to: .microphone) }
-                    .buttonStyle(PrimaryButtonStyle())
-                    .accessibilityIdentifier("onboarding.start")
-            case .microphone:
-                switch permission {
-                case .undetermined:
-                    Button(OnboardingMicrophoneStep.primaryButton(permission)) {
-                        Task {
-                            _ = await host.requestMicrophonePermission()
-                            refreshSetupState()
-                        }
+            HStack {
+                if step != .welcome && !preAlert {
+                    Button {
+                        if words != nil { words = nil }
+                        else { go(step.back(fromPractice: returningToPractice)) }
+                    } label: {
+                        Image(systemName: "chevron.left").font(.body.weight(.semibold))
+                            .frame(width: 44, height: 44)
                     }
-                    .buttonStyle(PrimaryButtonStyle())
-                    .accessibilityIdentifier("onboarding.allowMicrophone")
-                    Button("Not now") { go(to: .keyboard) }.buttonStyle(SecondaryButtonStyle())
-                case .granted:
-                    Button(OnboardingMicrophoneStep.primaryButton(permission)) { go(to: .keyboard) }
-                        .buttonStyle(PrimaryButtonStyle())
-                        .accessibilityIdentifier("onboarding.continue")
-                case .denied:
-                    Button(OnboardingMicrophoneStep.primaryButton(permission)) { AppIdentity.openSettings() }
-                        .buttonStyle(PrimaryButtonStyle())
-                    Button("Continue") { go(to: .keyboard) }.buttonStyle(SecondaryButtonStyle())
+                    .accessibilityLabel("Back")
                 }
-            case .keyboard:
-                Button("Open Settings") { AppIdentity.openSettings() }
-                    .buttonStyle(PrimaryButtonStyle())
-                    .accessibilityIdentifier("onboarding.openSettings")
-                Button("Continue") { go(to: .model) }
-                    .buttonStyle(SecondaryButtonStyle())
-                    .accessibilityIdentifier("onboarding.continue")
-            case .model:
-                switch transcriber.modelState {
-                case .notPrepared, .failed:
-                    Button(transcriber.modelState == .failed ? "Try again" : "Prepare now") { host.prepareModel() }
-                        .buttonStyle(PrimaryButtonStyle())
-                        .accessibilityIdentifier("onboarding.prepare")
-                    Button("Later") { onFinish() }.buttonStyle(SecondaryButtonStyle())
-                case .preparing:
-                    // It goes on preparing after onboarding.
-                    Button("Continue") { onFinish() }
-                        .buttonStyle(PrimaryButtonStyle())
-                        .accessibilityIdentifier("onboarding.finish")
-                case .ready, .unavailable:
-                    Button("Done") { onFinish() }
-                        .buttonStyle(PrimaryButtonStyle())
-                        .accessibilityIdentifier("onboarding.finish")
+                Spacer()
+                if step != .welcome && words == nil {
+                    if transcriber.modelState == .preparing, let start = transcriber.preparationStartedAt {
+                        PreparationProgress(startedAt: start, estimate: transcriber.estimatedPreparationSeconds)
+                            .frame(width: 96)
+                    } else if transcriber.modelState == .failed && !practicing {
+                        if preAlert {
+                            Text("Setup paused").font(.caption).foregroundStyle(Theme.ember)
+                        } else {
+                            Button("Retry Model") { host.prepareModel() }
+                                .font(.caption.weight(.semibold)).frame(minHeight: 44)
+                        }
+                    } else if transcriber.modelState == .ready && !practicing {
+                        Label("Model ready", systemImage: "checkmark")
+                            .font(.caption.weight(.medium)).foregroundStyle(Theme.aurora)
+                            .lineLimit(1).minimumScaleFactor(0.8).frame(maxWidth: 98, alignment: .trailing)
+                    }
                 }
+            }
+        }
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
+        .foregroundStyle(.white)
+        .frame(minHeight: 44)
+        .padding(.leading, 10).padding(.trailing, 16)
+    }
+
+    @ViewBuilder
+    private func pages(height: CGFloat, compact: Bool) -> some View {
+        switch step {
+        case .welcome:
+            WaveWelcome(compact: compact, height: height)
+        case .microphone:
+            VStack(spacing: 22) {
+                if !compact {
+                    SetupArtwork.microphone.frame(height: 225)
+                        .scaleEffect(1.22).padding(.bottom, 10)
+                }
+                heading(permission == .denied ? "Microphone off" :
+                        (permission == .granted ? "Microphone ready" : LocalizedStringKey(OnboardingMicrophoneStep.title)))
+                if permission == .denied {
+                    StepLine("You can still type. To dictate, turn on Microphone for \(AppIdentity.displayName) in Settings.")
+                } else {
+                    #if SORELLO_KEYBOARD_DICTATION
+                    StepLine(LocalizedStringKey(OnboardingMicrophoneStep.explanation(keyboardDictationAvailable: true)))
+                    #else
+                    StepLine(LocalizedStringKey(OnboardingMicrophoneStep.explanation(keyboardDictationAvailable: false)))
+                    #endif
+                    if preAlert {
+                        Text("Next, iOS will ask for microphone access.")
+                            .font(.subheadline).foregroundStyle(Theme.secondaryInk)
+                    }
+                }
+                Spacer(minLength: 12)
+            }
+            .padding(.horizontal, 26).padding(.top, compact ? 18 : height * 0.07)
+        case .keyboard:
+            VStack(spacing: 20) {
+                if !compact {
+                    SetupKeyboardArt(leftHanded: host.settings.leftHanded)
+                } else if !typeSize.isAccessibilitySize && height > 420 {
+                    SetupStartBar(leftHanded: host.settings.leftHanded)
+                }
+                heading("Add the keyboard").padding(.horizontal, 18)
+                KeyboardSetupSteps().padding(.horizontal, 28)
+            }
+            .padding(.vertical, 16)
+        case .practice:
+            if let words {
+                VStack(spacing: 28) {
+                    Label("Inserted", systemImage: "checkmark")
+                        .font(.subheadline).foregroundStyle(Theme.aurora)
+                    Text(verbatim: words).displayType(.largeTitle)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("onboarding.result")
+                        .accessibilityLabel(Text("Inserted. \(Text(verbatim: words))"))
+                        .accessibilityFocused($resultFocused)
+                        .onAppear { resultFocused = true }
+                    heading("You’re ready to dictate!").padding(.top, compact ? 6 : 32)
+                    StepLine(host.session == .active
+                             ? "Your session is active. Open another app and tap Start on the Sorello keyboard."
+                             : "Start a session in Sorello. Then open another app and tap Start on the Sorello keyboard.")
+                    if !compact { SetupStartBar(leftHanded: host.settings.leftHanded) }
+                    Button { self.words = nil } label: { Label("Try Again", systemImage: "arrow.counterclockwise") }
+                        .buttonStyle(SecondaryButtonStyle())
+                }
+                .padding(24)
             }
         }
     }
 
-    private func go(to next: OnboardingStep) {
-        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .snappy(duration: 0.3)) { step = next }
-        refreshSetupState()
+    private func heading(_ text: LocalizedStringKey) -> some View {
+        Text(text).displayType(.largeTitle).accessibilityAddTraits(.isHeader)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func refreshSetupState() {
+    private var buttons: some View {
+        let actions = step.actions(permission: permission)
+        return VStack(spacing: 5) {
+            if step == .practice {
+                Button("Done", action: onFinish).buttonStyle(PrimaryButtonStyle.setup)
+                    .accessibilityIdentifier("onboarding.finish")
+            } else {
+                if let primary = actions.first { actionButton(primary) }
+                let row = typeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 12))
+                row {
+                    ForEach(actions.dropFirst(), id: \.self) { action in
+                        actionButton(action)
+                    }
+                }
+            }
+            if actions.count == 1 && !typeSize.isAccessibilitySize { Color.clear.frame(height: 44) }
+        }
+        .frame(maxWidth: 330)
+    }
+
+    @ViewBuilder
+    private func actionButton(_ action: OnboardingStep.Action) -> some View {
+        switch action {
+        case .prepare:
+            Button("Set Up Dictation") {
+                if transcriber.modelState == .notPrepared || transcriber.modelState == .failed { host.prepareModel() }
+                go(.afterWelcome(permission: host.microphonePermission))
+            }
+            .buttonStyle(PrimaryButtonStyle.setup)
+            .accessibilityIdentifier("onboarding.start")
+        case .tryNow:
+            Button("Try It Now") { go(.practice) }
+                .buttonStyle(SecondaryButtonStyle(tint: .white))
+                .accessibilityIdentifier("onboarding.tryNow")
+        case .later:
+            Button(step == .welcome ? "Set Up Later" : "Finish Later", action: onFinish)
+                .buttonStyle(SecondaryButtonStyle())
+        case .settings:
+            Button("Open Settings") {
+                visitingSettings = true
+                AppIdentity.openSettings()
+            }
+            .buttonStyle(PrimaryButtonStyle.setup)
+            .accessibilityIdentifier("onboarding.openSettings")
+        case .skipMicrophone:
+            Button("Continue Without Dictation") { advanceFromMicrophone() }.buttonStyle(SecondaryButtonStyle())
+        case .request, .next:
+            Button(OnboardingMicrophoneStep.primaryButton(permission)) {
+                guard action == .request else { return advanceFromMicrophone() }
+                requesting = true
+                Task {
+                    _ = await host.requestMicrophonePermission()
+                    requesting = false
+                    permission = host.microphonePermission
+                    if permission == .granted { advanceFromMicrophone() }
+                }
+            }
+            .buttonStyle(PrimaryButtonStyle.setup).disabled(requesting)
+            .accessibilityIdentifier(action == .request ? "onboarding.allowMicrophone" : "onboarding.continue")
+        }
+    }
+
+    private func advanceFromMicrophone() {
+        go(returningToPractice ? .practice : .keyboard)
+    }
+
+    private func go(_ next: OnboardingStep, fromPractice: Bool = false) {
+        visitingSettings = false
+        returningToPractice = fromPractice
         permission = host.microphonePermission
-    }
-
-    private var permissionText: String {
-        switch permission {
-        case .granted: return "Allowed"
-        case .denied: return "Off in Settings"
-        case .undetermined: return "Not allowed yet"
-        }
-    }
-
-    private var permissionSymbol: String {
-        switch permission {
-        case .granted: return "mic"
-        case .denied: return "mic.slash"
-        case .undetermined: return "mic"
-        }
-    }
-
-    private var permissionAccent: AppAccent? {
-        switch permission {
-        case .granted: return .aurora
-        case .denied: return .ember
-        case .undetermined: return nil
-        }
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { step = next }
     }
 }
 
-private struct StepTitle: View {
-    var title: String
-    var line: LocalizedStringKey
-
-    var body: some View {
-        VStack(spacing: 10) {
-            Text(title)
-                .displayType(.title)
-                .multilineTextAlignment(.center)
-                .accessibilityAddTraits(.isHeader)
-            StepLine(line)
-        }
-    }
-}
-
-/// A step's explanation under its headline.
-private struct StepLine: View {
+struct StepLine: View {
     var text: LocalizedStringKey
-
     init(_ text: LocalizedStringKey) { self.text = text }
 
     var body: some View {
         Text(text)
-            .font(.body)
-            .foregroundStyle(Theme.secondaryInk)
-            .multilineTextAlignment(.center)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
-/// The privacy promise as three glyphs with a few words each; side by side, or stacked at large text.
-struct PrivacyPromiseCard: View {
-    @Environment(\.dynamicTypeSize) private var typeSize
-
-    var body: some View {
-        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 16))
-            : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
-        layout {
-            PromiseItem(symbol: "iphone", text: "On this iPhone")
-            PromiseItem(symbol: "trash", text: "Audio discarded")
-            PromiseItem(symbol: "network.slash", text: "No network")
-        }
-        .padding(.vertical, 18)
-        .padding(.horizontal, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .accessibilityElement(children: .combine)
-    }
-}
-
-private struct PromiseItem: View {
-    var symbol: String
-    var text: String
-    @Environment(\.dynamicTypeSize) private var typeSize
-
-    var body: some View {
-        let layout = typeSize.isAccessibilitySize ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: 8))
-        layout {
-            Image(systemName: symbol)
-                .font(.title3)
-                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                .foregroundStyle(.white)
-                .frame(height: 26)
-                .accessibilityHidden(true)
-            Text(text)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(Theme.secondaryInk)
-                .multilineTextAlignment(typeSize.isAccessibilitySize ? .leading : .center)
-        }
-        .frame(maxWidth: .infinity, alignment: typeSize.isAccessibilitySize ? .leading : .center)
+            .font(.body).foregroundStyle(Theme.secondaryInk)
+            .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
     }
 }
 
 /// The Settings path to enable the keyboard and Full Access, shared by onboarding and Home.
 struct KeyboardSetupSteps: View {
     /// Re-evaluated every second: it depends on how recently the keyboard was visible.
-    var isConnected: @MainActor () -> Bool
+    var isConnected: (@MainActor () -> Bool)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SetupStep(number: 1, text: "Tap **Open Settings**")
-            SetupStep(number: 2, text: "**Keyboards**")
-            SetupStep(number: 3, text: "Turn on **\(AppIdentity.displayName)**")
-            SetupStep(number: 4, text: "Turn on **Allow Full Access**")
+            SetupStep(number: 1, text: "In Settings, tap **Keyboards**. If needed, open **Apps → \(AppIdentity.displayName)** first.")
+            SetupStep(number: 2, text: "Turn on **\(AppIdentity.displayName)**.")
+            SetupStep(number: 3, text: "Turn on **Allow Full Access**.")
+            SetupStep(number: 4, text: "Return to Sorello.")
             Divider().overlay(Color.white.opacity(0.08))
-            Label("Full Access lets the keyboard reach this app. Nothing leaves your iPhone.", systemImage: "lock.fill")
+            Label("Full Access connects the keyboard to Sorello for dictation on this iPhone. You can type without it.", systemImage: "lock.fill")
                 .labelStyle(LeadingGlyphLabelStyle())
                 .font(.footnote)
                 .foregroundStyle(Theme.secondaryInk)
-            TimelineView(.periodic(from: .now, by: 1)) { _ in
-                if isConnected() {
-                    Label("Keyboard connected", systemImage: "checkmark")
-                        .labelStyle(LeadingGlyphLabelStyle(tint: Theme.aurora))
-                        .font(.subheadline.weight(.semibold))
-                        .accessibilityIdentifier("setup.connected")
+            if let isConnected {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    if isConnected() {
+                        Label("Keyboard connected", systemImage: "checkmark")
+                            .labelStyle(LeadingGlyphLabelStyle(tint: Theme.aurora))
+                            .font(.subheadline.weight(.semibold))
+                            .accessibilityIdentifier("setup.connected")
+                    }
                 }
             }
         }
-        .padding(18)
+        .multilineTextAlignment(.leading)
+        .padding(isConnected == nil ? 0 : 18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(isConnected == nil ? Color.clear : Theme.cardBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 }
 

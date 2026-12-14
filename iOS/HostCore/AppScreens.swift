@@ -247,13 +247,13 @@ enum SessionCountdown {
 /// Onboarding's microphone step. App Review (guideline 5.1.1(iv)) wants the pill before the system's permission prompt
 /// to read as the next step, never as "Allow": the prompt itself asks.
 enum OnboardingMicrophoneStep {
-    static let title = "Microphone"
+    static let title = "Dictate in your apps"
 
     static func explanation(keyboardDictationAvailable: Bool) -> String {
         if keyboardDictationAvailable {
             return "Dictation recording begins only when you tap Start. With Bluetooth headphones connected, the keyboard may turn on the microphone early so it is ready. Sorello processes audio in memory on this iPhone and never saves or sends it."
         }
-        return "Only during a session you start."
+        return "Sorello turns speech into text on this iPhone. During a session, the mic stays on so you can dictate again. Sorello discards audio between dictations."
     }
 
     /// The main pill: Continue (to the system prompt while the choice is open), or Open Settings once it is off.

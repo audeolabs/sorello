@@ -61,6 +61,8 @@ final class HostSessionCore {
     private(set) var isLaunched = false
     private(set) var session: HostStatus.Session = .inactive
     private(set) var sessionID: UUID?
+    /// Only an admission that opens its own session sets this. Controls and Home leave it nil.
+    private var sessionOpeningRequest: UUID?
     /// The most recent session-level error; cleared when a session starts.
     private(set) var sessionError: HostErrorCode?
     private(set) var slot: HostDictationSlot
@@ -375,6 +377,18 @@ final class HostSessionCore {
     func userEndSession() {
         let now = environment.now()
         endSession(.user, now)
+        flush(now)
+    }
+
+    /// Leaving the practice field cancels the attempt, including on a retry, without taking
+    /// down a session the user started independently, a newer dictation or a voice note.
+    func endPractice(requests: Set<UUID>) {
+        guard let current, requests.contains(current.requestID) else { return }
+        let now = environment.now()
+        endInProgress(.cancelled, now)
+        if !isNoteInProgress, let sessionOpeningRequest, requests.contains(sessionOpeningRequest) {
+            endSession(.user, now)
+        }
         flush(now)
     }
 
@@ -1072,7 +1086,7 @@ final class HostSessionCore {
             slot.end(ticket, .failed, error: code, now: now)
             dictationEnded(now)
         } else if session == .inactive {
-            startSession(now)
+            startSession(now, openingRequest: requestID)
         }
     }
 
@@ -1415,11 +1429,12 @@ final class HostSessionCore {
 
     /// `inBackground`: the session control's start, with permission granted and the latch clear, which iOS lets
     /// capture start in the background.
-    private func startSession(_ now: Date, inBackground: Bool = false) {
+    private func startSession(_ now: Date, inBackground: Bool = false, openingRequest: UUID? = nil) {
         guard session == .inactive else { return }
         sessionGeneration &+= 1
         session = .starting
         sessionID = UUID()
+        sessionOpeningRequest = openingRequest
         sessionError = nil
         controlStartRequestedAt = nil
         needsPublish = true
@@ -1505,6 +1520,7 @@ final class HostSessionCore {
         capture.recordingBoundary()
         session = .inactive
         sessionID = nil
+        sessionOpeningRequest = nil
         sessionError = HostSessionPolicy.sessionError(after: reason)
         idleSince = nil
         captureFailingSince = nil

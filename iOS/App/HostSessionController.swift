@@ -256,6 +256,10 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
         core?.userCancelDictation()
     }
 
+    func endPractice(requests: Set<UUID>) {
+        core?.endPractice(requests: requests)
+    }
+
     func prepareModel() {
         transcriber.prepare()
     }
@@ -293,6 +297,10 @@ final class HostSessionController: ObservableObject, SessionControlHandling, Voi
     func requestMicrophonePermission() async -> Bool {
         guard let capture = core?.capture, UIApplication.shared.applicationState != .background else { return false }
         return await capture.requestPermission()
+    }
+
+    func keyboardPresence() async -> KeyboardPresence? {
+        await Task.detached(priority: .utility) { [store] in store?.readPresence().value }.value
     }
 
     /// A keyboard with Full Access was visible within `keyboardPresenceTimeout`, so setup can show it as

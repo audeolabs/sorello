@@ -150,7 +150,7 @@ BUILD_MACHINE_OS_BUILD := $(shell sw_vers -buildVersion 2>/dev/null)
 # Every list can be overridden, e.g. `make SHARED_SOURCES= HOSTCORE_SOURCES=`. The shared modules are not
 # among them: they come from the package (PACKAGE_SOURCES, below).
 swift_sources = $(shell find $(1) -name '*.swift' -type f 2>/dev/null | LC_ALL=C sort)
-APP_SWIFT_SOURCES ?= $(call swift_sources,App)
+APP_SWIFT_SOURCES ?= $(call swift_sources,App) ../Sources/SorelloUI/Screens/SetupArtwork.swift
 KEYBOARD_SWIFT_SOURCES ?= $(call swift_sources,Keyboard)
 # The session's Live Activity (ARCHITECTURE.md, "Live Activity"): the widget extension's views in Activity/, the
 # content state in ActivityCore/ (also the app's and the tests'), and the attributes, which the app requests.

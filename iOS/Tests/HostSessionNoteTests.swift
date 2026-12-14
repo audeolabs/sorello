@@ -11,6 +11,7 @@ enum HostSessionNoteTests {
             ("noteControlPressAnswersForItsOwnBackgroundStart", isolated(testNoteControlPressAnswersForItsOwnBackgroundStart)),
             ("piecesAreWrittenAsTheyArrive", isolated(testPiecesAreWrittenAsTheyArrive)),
             ("aNoteHasNoDictationCap", isolated(testANoteHasNoDictationCap)),
+            ("leavingPracticeWhileANoteSaves", isolated(testLeavingPracticeWhileANoteSaves)),
             ("keyboardRecordsWaitForTheNote", isolated(testKeyboardRecordsWaitForTheNote)),
             ("keyboardStopNoteStopsOnlyAnEarlierNote", isolated(testKeyboardStopNoteStopsOnlyAnEarlierNote)),
             ("sessionEndSavesWhatArrived", isolated(testSessionEndSavesWhatArrived)),
@@ -167,6 +168,28 @@ enum HostSessionNoteTests {
         TestSupport.expectEqual(h.status?.voiceNote?.phase, .recording)
         h.deliver()
         TestSupport.expectEqual(h.noteStream.samples.count, 17_600)
+    }
+
+    @MainActor
+    private static func testLeavingPracticeWhileANoteSaves() {
+        let (h, notes) = harness()
+        defer { h.cleanup() }
+        TestSupport.expectEqual(h.core.userStartNote(.newNote), .started)
+        waitFor("the note never recorded") { h.status?.voiceNote?.phase == .recording }
+        let id = h.core.voiceNoteID
+        h.deliver()
+        TestSupport.expect(h.core.stopNote(), "nothing to stop")
+        h.record(R)
+        TestSupport.expectEqual(h.status?.voiceNote?.phase, .saving)
+        h.core.endPractice(requests: [R])
+        TestSupport.expectEqual(h.status?.dictation?.phase, .cancelled)
+        TestSupport.expectEqual(h.status?.session, .active)
+        TestSupport.expectEqual(h.status?.voiceNote?.phase, .saving)
+        waitFor("the note's stream never finished") { h.noteStream.finishCount == 1 }
+        h.noteStream.report(settled: "Invented words.", provisional: "")
+        h.noteStream.complete(.success("Invented words."))
+        waitFor("the note never ended") { h.core.voiceNote == nil }
+        TestSupport.expectEqual(pieces(notes, id), ["Invented words."])
     }
 
     /// A keyboard record is refused with `noteRecording` while a note prepares or records, and admitted once it is

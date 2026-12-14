@@ -367,6 +367,7 @@ private struct FullAccessToggle: View {
 }
 
 struct KeyboardSetupScreen: View {
+    @State private var showingSetup = false
     @EnvironmentObject private var host: HostSessionController
 
     var body: some View {
@@ -375,11 +376,18 @@ struct KeyboardSetupScreen: View {
                 KeyboardSetupSteps { host.keyboardHasFullAccess }
                 Button("Open Settings") { AppIdentity.openSettings() }
                     .buttonStyle(PrimaryButtonStyle())
+                Button("Replay Setup") { showingSetup = true }
+                    .buttonStyle(SecondaryButtonStyle())
             }
             .padding(20)
         }
         .background(Theme.screenBackground.ignoresSafeArea())
         .navigationTitle("Keyboard setup")
+        .fullScreenCover(isPresented: $showingSetup) {
+            OnboardingView(transcriber: host.transcriber, step: .welcome) { showingSetup = false }
+                .sheetBackgroundCover()
+        }
+        .closesSheetsForStartSession { showingSetup = false }
         .navigationBarTitleDisplayMode(.inline)
     }
 }

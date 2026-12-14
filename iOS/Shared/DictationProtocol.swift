@@ -65,6 +65,19 @@ struct KeyboardPresence: Codable, Equatable, Sendable, SchemaVersionedRecord {
     var schema: Int = DictationProtocol.schema
     var keyboardInstanceID: UUID
     var seenAt: Date
+    var insertion: KeyboardInsertion?
+}
+
+/// Content-free evidence of an automatic proxy call. Only used by the practice field.
+struct KeyboardInsertion: Codable, Equatable, Sendable {
+    static let lifetime: TimeInterval = 2
+    var hostRequestID: UUID?  // nil for in-keyboard dictation
+    var createdAt: Date
+    var sentAt: Date
+
+    func isRecent(at now: Date) -> Bool {
+        (0...Self.lifetime).contains(now.timeIntervalSince(sentAt))
+    }
 }
 
 struct HostStatus: Codable, Equatable, Sendable, SchemaVersionedRecord {
