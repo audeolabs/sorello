@@ -1,9 +1,12 @@
+import CoreGraphics
 import Foundation
 
 /// The opening (ARCHITECTURE.md, "Keyboard look", "The opening"): Start's ring becomes the recording's row, from its
 /// first moment, the ring, to its last, the calm row, in islands as the keyboard lays them out.
 enum RingOpeningTests {
     static let tests: [TestCase] = [
+        ("ringRefinesIntoTheRestingRibbon", testRingRefinesIntoTheRestingRibbon),
+        ("liveRibbonMirrorsAndFitsLandscape", testLiveRibbonMirrorsAndFitsLandscape),
         ("startsAsTheRingAndEndsAsTheRow", testStartsAsTheRingAndEndsAsTheRow),
         ("progressClampsAndNotANumberRests", testProgressClampsAndNotANumberRests),
         ("staysInsideTheIslandAndNoDotsTouch", testStaysInsideTheIslandAndNoDotsTouch),
@@ -78,6 +81,43 @@ enum RingOpeningTests {
         [147.0, 161.0, 200.0].flatMap { width in
             [(30.0, 22.0), (37.0, 25.0), (50.0, 33.0)].flatMap { label, time in
                 [false, true].map { Scene(height: height, width: width, label: label, time: time, mirrored: $0) }
+            }
+        }
+    }
+
+    private static func testRingRefinesIntoTheRestingRibbon() {
+        for scene in scenes {
+            let first = scene.frame(0)
+            TestSupport.expectEqual(first.ribbon.filter { $0.brightness > 0 }, Array(first.dots.prefix(7)))
+            let b = scene.waveBox
+            let rest = SpeakingRibbon.dots(in: CGRect(x: b.x, y: b.y, width: b.width, height: b.height),
+                                           trace: .init(), now: 0, mirrored: scene.mirrored)
+            let middle = scene.frame(0.65).ribbon.filter { $0.brightness > 0 }
+            TestSupport.expect(middle.count > first.dots.count && middle.count < rest.count, "ring refines in stages")
+            for progress in [0.9999, 1] {
+                let last = scene.frame(progress).ribbon
+                TestSupport.expectEqual(last.count, rest.count)
+                for (a, b) in zip(last.reversed(), rest) {
+                    TestSupport.expect(near(a, b, 0.001) && abs(a.tint - b.tint) < 0.001, "jump into live ribbon")
+                }
+            }
+        }
+    }
+
+    private static func testLiveRibbonMirrorsAndFitsLandscape() {
+        let box = CGRect(x: 12, y: 6, width: 62, height: 20)
+        var trace = DotWave.Trace()
+        for i in 0 ... 120 { trace.record(1, at: Double(i) / 60) }
+        for i in 0 ... 12 {
+            let now = 1.8 + Double(i) / 60
+            let right = SpeakingRibbon.dots(in: box, trace: trace, now: now)
+            let left = SpeakingRibbon.dots(in: box, trace: trace, now: now, mirrored: true)
+            TestSupport.expect(!right.isEmpty, "no ribbon")
+            TestSupport.expectEqual(right.count, left.count)
+            for (a, b) in zip(right, left) {
+                TestSupport.expect(abs(a.x + b.x - 2 * box.midX) < 1e-8 && a.y == b.y && a.tint == b.tint,
+                                   "left-handed ribbon did not mirror")
+                TestSupport.expect(a.y - a.radius >= box.minY && a.y + a.radius <= box.maxY, "clipped fold")
             }
         }
     }
@@ -163,9 +203,10 @@ enum RingOpeningTests {
         for scene in scenes {
             for level in [0.0, 1.0] {
                 for progress in steps {
-                    let dots = shown(scene.frame(progress, level: level))
+                    let frame = scene.frame(progress, level: level)
+                    let dots = shown(frame)
                     let half = scene.height / 2
-                    for dot in dots {
+                    for dot in dots + frame.ribbon {
                         // The capsule: within half its height of the segment joining its two ends' centres.
                         let x = min(max(dot.x, half), scene.width - half)
                         let reach = ((dot.x - x) * (dot.x - x) + (dot.y - half) * (dot.y - half)).squareRoot() + dot.radius
@@ -390,6 +431,7 @@ enum RingOpeningTests {
                 let frame = narrow.frame(progress)
                 TestSupport.expectEqual(frame.stateDot, ring.state)
                 TestSupport.expectEqual(frame.dots, ring.white)
+                TestSupport.expectEqual(frame.ribbon, ring.white)
             }
             TestSupport.expectEqual(narrow.frame(1).stateDot, wave.mark)
             TestSupport.expectEqual(narrow.frame(1).dots.count, wave.row.count)

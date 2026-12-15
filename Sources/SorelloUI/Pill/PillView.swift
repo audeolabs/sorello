@@ -230,7 +230,7 @@ final class PillView: NSView {
         edge.strokeColor = NSColor(Palette.edge).cgColor
         // Twice the edge, clipped to the outline: its inner half shows over the fill's own antialiased rim, so the
         // edge is exactly its width, crisp, and nothing is drawn outside the outline.
-        edge.lineWidth = CGFloat(2 * Palette.edgeWidth(highContrast: look.increaseContrast))
+        edge.lineWidth = CGFloat(2 * DictationPill.edgeWidth(highContrast: look.increaseContrast))
         let opacity = showing ? 1.0 : 0
         let step = Self.bodyFade(wasShowing: bodyOpacity.target > 0, showing: showing, animated: animated)
         if step.start {

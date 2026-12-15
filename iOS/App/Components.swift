@@ -45,6 +45,10 @@ extension View {
     /// The island's surface: the near-black pill with its hairline, a full point with Increase Contrast.
     func islandSurface() -> some View { islandSurface(Capsule()) }
 
+    func dictationSurface(edge: Color = Theme.edge) -> some View {
+        modifier(IslandSurface(shape: Capsule(), dictation: true, edge: edge))
+    }
+
     func islandSurface<S: InsettableShape>(_ shape: S) -> some View {
         modifier(IslandSurface(shape: shape))
     }
@@ -68,12 +72,16 @@ extension View {
 
 private struct IslandSurface<S: InsettableShape>: ViewModifier {
     let shape: S
+    var dictation = false
+    var edge = Theme.edge
     @Environment(\.colorSchemeContrast) private var contrast
 
     func body(content: Content) -> some View {
+        let high = contrast == .increased
+        let width = dictation ? DictationPill.edgeWidth(highContrast: high) : (high ? 1 : 0.5)
         content
             .background(Theme.pill, in: shape)
-            .overlay(shape.strokeBorder(Theme.edge, lineWidth: contrast == .increased ? 1 : 0.5))
+            .overlay(shape.strokeBorder(edge, lineWidth: width))
     }
 }
 
@@ -380,7 +388,7 @@ struct RingMarkView: View {
     }
 }
 
-/// The keyboard island's recording wave (`DotWave`): one row of white dots that shows the voice, settling into a dot in
+/// The keyboard island's recording ribbon, settling into a dot in
 /// `accent` at the right (the recording dot). `live` false is the calm row, dimmed, while the microphone starts. With
 /// Reduce Motion the row stands still at each level.
 struct IslandWave: View {
@@ -397,22 +405,18 @@ struct IslandWave: View {
                     Canvas { context, size in
                         let now = timeline.date.timeIntervalSinceReferenceDate
                         recorder.record(Double(level()), at: now)
-                        let dots = DotWave.dots(trace: recorder.trace, now: now, width: size.width, height: size.height)
-                        draw(context, dots: dots, mark: DotWave.markDot(level: recorder.follower.value, width: size.width, height: size.height))
+                        draw(context, size: size, level: recorder.follower.value, now: now)
                     }
                 }
             } else if live {
                 TimelineView(.periodic(from: .now, by: HostSessionPolicy.tickInterval)) { _ in
                     Canvas { context, size in
-                        let held = Double(level())
-                        draw(context, dots: DotWave.dots(level: held, width: size.width, height: size.height),
-                             mark: DotWave.markDot(level: held, width: size.width, height: size.height))
+                        draw(context, size: size, level: Double(level()))
                     }
                 }
             } else {
                 Canvas { context, size in
-                    draw(context, dots: DotWave.dots(level: 0, width: size.width, height: size.height),
-                         mark: DotWave.markDot(level: 0, width: size.width, height: size.height))
+                    draw(context, size: size, level: 0)
                 }
                 .opacity(0.55)
             }
@@ -420,10 +424,11 @@ struct IslandWave: View {
         .accessibilityHidden(true)
     }
 
-    private func draw(_ context: GraphicsContext, dots: [DotWave.Dot], mark: DotWave.Dot) {
-        for dot in dots {
-            context.fill(Path(ellipseIn: rect(dot)), with: .color(.white.opacity(dot.brightness)))
-        }
+    private func draw(_ context: GraphicsContext, size: CGSize, level: Double, now: Double? = nil) {
+        let dots = SpeakingRibbon.dots(in: CGRect(origin: .zero, size: size), trace: recorder.trace,
+                                      now: now ?? 0, heldLevel: now == nil ? level : nil)
+        context.withCGContext { RibbonDrawing.draw(dots, in: $0) }
+        let mark = DotWave.markDot(level: level, width: size.width, height: size.height)
         context.fill(Path(ellipseIn: rect(mark)), with: .color(accent))
     }
 

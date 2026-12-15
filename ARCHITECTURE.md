@@ -25,7 +25,7 @@ two apps share and what keeps them apart.
   while it is recorded, in 15 second chunks, so the wait after release
   covers only the last chunk.
 - **Show it.** A black pill at the top of the screen shows the voice as a
-  row of dots while recording and a shimmer while the last words are
+  ribbon of dots while recording and a shimmer while the last words are
   transcribed (section 8). It drops down just below the menu bar, under
   the camera island or notch on a Mac that has one.
 - **Insert.** The text is pasted at the cursor. The previous clipboard is
@@ -1018,7 +1018,8 @@ menu-bar item is the one exception: it is the system's own (see Windows).
 | tangerine | `#FF9233` | Sorello Nightly's stars, on its app icon only |
 | screen | `#05080A` | Window background |
 | card | `#0F1A1C` | Rows and cards |
-| pill | `#09090A` | The pill and primary buttons, edged `#6E6E70` at 0.5 pt (1 pt with Increase Contrast) |
+| pill | `#09090A` | The pill and primary buttons, edged `#6E6E70`. Buttons use 0.5 pt (1 pt with Increase Contrast) |
+| ribbon | `#F5F8FF` to `#6DFFA8` | Cool white to aurora along the speaking ribbon |
 | toggle | `#3FD17A` | A switch that is on |
 | marker | `#FF3B30` | A screen note's ink and pins, over the screen and on its keyframes |
 
@@ -1041,7 +1042,8 @@ shown only while there are any, so the pill never swallows a click meant
 for the menu bar. Neither panel ever takes keyboard focus.
 
 The pill is the iPhone island itself, on every screen: a capsule 36 pt
-tall in the pill colour with the hairline edge, only as wide as what it
+tall in the pill colour. The outline around the pill and Cancel is 1 pt
+wide (1.5 pt with Increase Contrast). The pill is only as wide as what it
 holds (about 160 pt while listening). It hangs 8 pt below the top band,
 which is the menu bar, or the camera housing's band where that is taller.
 Its middle is the housing's middle on a screen with a camera island or a
@@ -1072,9 +1074,12 @@ a digit. `SorelloSnapshots --demo` shows the real pill on the real screen.
 
 States:
 
-- **Listening.** The dot wave (`DotWave`, ported with its tests): one row
-  of white dots 6.2 pt apart showing the last 0.75 s of the voice, newest
-  beside the aurora dot, which swells with the voice now. Levels come from
+- **Listening.** A ribbon of fine dots fades from cool white to aurora.
+  The newest sound appears beside the separate aurora dot, which swells
+  with the voice now. A syllable takes 0.75 s to travel left. Its level
+  shapes the height and width of a folding strip. Its highlights and both
+  tapered tips move with it, leaving no fixed dot at either end. Silence
+  returns it to a single level strand at 1.55 pt spacing. Levels come from
   `LevelMeter`, which follows the speaker's own range. In toggle mode,
   hands-free included, a small cancel button buds off the pill and the
   pill itself is Stop. Prompt style shows a small tag glyph before the
@@ -1094,9 +1099,10 @@ States:
 Motion: the body grows and shrinks on a spring (response 0.26 s, damping
 0.88). At each change what leaves fades first, in 0.06 s, then what
 arrives. What leaves stays where it was drawn while it fades, whatever
-size the next form is and however the panel grows to hold it. The dots
-are Core Animation layers moved by a display link that runs only while
-the pill is visible and animating, at most 60 frames a second. With
+size the next form is and however the panel grows to hold it. One Core
+Animation layer draws the ribbon. The wait keeps a layer per dot. The
+display link runs only while the pill is visible and animating, at most
+60 frames a second. With
 Reduce Motion nothing travels: states cross-fade in 0.15 s, the wave
 stands still at each level, and the wait is a still row with its middle
 dot lit. VoiceOver sees the pill's controls as "Stop dictation" and
@@ -1985,7 +1991,9 @@ and ship it. This section holds what concerns both apps.
   system font. The app carries the repository's one copy of the font,
   from `Resources/Fonts`, with its licence beside it.
   Both apps compile the same SwiftUI `SetupArtwork` source for the still
-  wave and dotted microphone. The iPhone app does not link the Mac UI.
+  wave and dotted microphone. The Mac pill, iPhone app and keyboard share
+  `SpeakingRibbon` (geometry from the level trace) and `RibbonDrawing`
+  (Core Graphics). The iPhone app does not link the Mac UI.
   The mark the app draws inside itself, on the keyboard's Start and in the
   Live Activity is the ring mark: seven white dots round a ring and a
   larger eighth, which carries the state's colour (`iOS/ARCHITECTURE.md`,

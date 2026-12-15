@@ -9,11 +9,10 @@ public enum PillDots {
     public static func wave(in box: CGRect, trace: DotWave.Trace, now: Double, level: Double,
                             still: Bool) -> (dots: [DotWave.Dot], mark: DotWave.Dot?) {
         let width = Double(box.width), height = Double(box.height)
-        let local = still ? DotWave.dots(level: level, width: width, height: height)
-            : DotWave.dots(trace: trace, now: now, width: width, height: height)
-        guard !local.isEmpty else { return ([], nil) }
+        let dots = SpeakingRibbon.dots(in: box, trace: trace, now: now, heldLevel: still ? level : nil)
+        guard !dots.isEmpty else { return ([], nil) }
         let mark = DotWave.markDot(level: level, width: width, height: height)
-        return (local.map { moved($0, by: box) }, moved(mark, by: box))
+        return (dots, moved(mark, by: box))
     }
 
     /// The wait's row in `box`, with its spot at `sweep` along it (`DotWave.sweep`); `still` (Reduce Motion) lights
@@ -36,6 +35,6 @@ public enum PillDots {
 
     private static func moved(_ dot: DotWave.Dot, by box: CGRect) -> DotWave.Dot {
         DotWave.Dot(x: dot.x + Double(box.minX), y: dot.y + Double(box.minY), radius: dot.radius,
-                    brightness: dot.brightness)
+                    brightness: dot.brightness, tint: dot.tint)
     }
 }

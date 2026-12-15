@@ -92,7 +92,7 @@ struct BounceView: View {
         // A fixed size, as the keyboard's island: the time stays at one size at large text.
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .frame(width: width, height: 64)
-        .islandSurface()
+        .dictationSurface()
         .accessibilityHidden(true)
     }
 

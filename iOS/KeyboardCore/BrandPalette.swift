@@ -52,8 +52,9 @@ struct BrandPalette: Equatable {
     /// The status line's ink (the idle line, the wait's words) where the system's secondary text is too faint on the
     /// backdrop: the light keyboard, where it is the menu's secondary ink. Nil keeps the system's secondary text.
     var statusInk: RGB?
-    /// The width of a fill's edge, in points: a hairline, a full point with Increase Contrast.
+    /// The width of a key's edge, in points: a hairline, a full point with Increase Contrast.
     var edgeWidth: Double
+    var islandEdgeWidth: Double
     /// The swipe trail's colour, the label colour's, and its opacity at the finger (`SwipeTrail`): 3:1 at the finger
     /// against the keys it crosses and the backdrop, still translucent.
     var trail: RGB
@@ -74,7 +75,7 @@ struct BrandPalette: Equatable {
             aurora = Self.aurora
             ember = Self.ember
             accent = Fill(color: RGB(0.9, 0.9, 0.91), ink: RGB(0.07, 0.07, 0.08), edge: nil)
-            // Darker than the backdrop, as the Dynamic Island is on a dark screen: its hairline sets it off.
+            // Darker than the backdrop, as the Dynamic Island is on a dark screen: its grey edge sets it off.
             island = Fill(color: RGB(0.035, 0.035, 0.04), ink: RGB(1, 1, 1),
                           edge: highContrast ? RGB(0.56, 0.56, 0.57) : RGB(0.43, 0.43, 0.44))
             pill = RGB(1, 1, 1)
@@ -92,7 +93,8 @@ struct BrandPalette: Equatable {
             aurora = highContrast ? RGB(7 / 255, 102 / 255, 56 / 255) : RGB(10 / 255, 122 / 255, 64 / 255)
             ember = highContrast ? RGB(122 / 255, 79 / 255, 5 / 255) : RGB(147 / 255, 96 / 255, 10 / 255)
             accent = Fill(color: RGB(0.17, 0.17, 0.18), ink: RGB(1, 1, 1), edge: nil)
-            island = Fill(color: RGB(0.17, 0.17, 0.18), ink: RGB(1, 1, 1), edge: nil)
+            island = Fill(color: RGB(0.17, 0.17, 0.18), ink: RGB(1, 1, 1),
+                          edge: highContrast ? RGB(0, 0, 0) : RGB(0.08, 0.08, 0.09))
             pill = keyFill
             pillAlpha = 1
             pillEdge = RGB(0, 0, 0)
@@ -105,6 +107,7 @@ struct BrandPalette: Equatable {
         shimmer = Self.blend(Self.glacier, alpha: 0.55, over: RGB(1, 1, 1))
         link = aurora
         edgeWidth = highContrast ? 1 : 0.5
+        islandEdgeWidth = DictationPill.edgeWidth(highContrast: highContrast)
     }
 
     /// `color` at `alpha` over `backdrop`, in sRGB components (as the screen composites it).

@@ -32,6 +32,8 @@ final class PillContent {
     /// Dims while its control is held.
     private let inner = CALayer()
     private let dots = DotLayers()
+    private let ribbon = CALayer()
+    private var raster = RibbonDrawing()
     private let mark = CALayer()
     private let time = CALayer()
     private let tag = CALayer()
@@ -52,7 +54,7 @@ final class PillContent {
         inner.addSublayer(dots.parent)
         mark.backgroundColor = NSColor(Palette.aurora).cgColor
         mark.isHidden = true
-        for part in [mark, time, tag, words, symbol, text] {
+        for part in [ribbon, mark, time, tag, words, symbol, text] {
             part.contentsGravity = .resize
             inner.addSublayer(part)
         }
@@ -94,7 +96,8 @@ final class PillContent {
 
     /// Every layer that draws something now: its lines and symbols, the actions' capsules, the dots and the aurora dot.
     var marks: [CALayer] {
-        lines + actions.map(\.capsule) + dots.showing + (mark.isHidden ? [] : [mark])
+        lines + actions.map(\.capsule) + dots.showing + (ribbon.contents == nil ? [] : [ribbon])
+            + (mark.isHidden ? [] : [mark])
     }
 
     func dim(_ alpha: Float, action: String?) {
@@ -226,8 +229,10 @@ final class PillContent {
     /// The wave and its aurora dot in its box, for the voice in `trace` at `now`.
     func drawWave(_ scene: PillScene, trace: DotWave.Trace, level: Double, now: Double, view: PillView) {
         guard let box = scene.layout.leading else { return }
-        let wave = PillDots.wave(in: box, trace: trace, now: now, level: level, still: view.reduceMotion)
-        dots.show(wave.dots.map(Self.plane), color: NSColor(Palette.ink).cgColor)
+        let strip = box.insetBy(dx: 0, dy: max(0, (box.height - 26) / 2))
+        let wave = PillDots.wave(in: strip, trace: trace, now: now, level: level, still: view.reduceMotion)
+        ribbon.frame = Self.plane(strip)
+        raster.update(ribbon, dots: wave.dots, in: strip, scale: max(2, view.scale))
         if let dot = wave.mark {
             let at = Self.plane(dot)
             mark.isHidden = false
@@ -263,7 +268,7 @@ final class PillContent {
 
     /// A dot at a screen point, placed in the same coordinates.
     static func plane(_ dot: DotWave.Dot) -> DotWave.Dot {
-        DotWave.Dot(x: dot.x, y: -dot.y, radius: dot.radius, brightness: dot.brightness)
+        DotWave.Dot(x: dot.x, y: -dot.y, radius: dot.radius, brightness: dot.brightness, tint: dot.tint)
     }
 
     /// A line of text with its left edge at `x`, optically centred on the screen line `middle`: the middle of its

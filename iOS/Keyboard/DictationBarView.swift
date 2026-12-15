@@ -220,7 +220,7 @@ struct DictationBarView: View {
                                dictationInserted: shown.isInserted(lastInserted: state.lastInsertedRequestID)),
                            form: form, side: layout.growsTowards, controlHeight: Double(height), reduceMotion: reduceMotion,
                            look: IslandBody.Look(fill: UIColor(palette.island.color), edge: palette.island.edge.map { UIColor($0) },
-                                                 edgeWidth: palette.edgeWidth, glyph: images.glyph, label: images.label),
+                                                 edgeWidth: palette.islandEdgeWidth, glyph: images.glyph, label: images.label),
                            pressed: cancelPressed, onFlight: { undoInFlight = $0 })
                     .frame(width: geometry.size.width, height: CGFloat(barHeight))
                     .opacity((menuOpen ? MenuCover.dimmedAlpha : 1) * (style == .unavailable ? 0.45 : 1))
@@ -726,9 +726,10 @@ private struct ChipLabel: View {
                 .background {
                     Capsule()
                         .fill(Color(palette.island.color))
-                        .overlay {
+                        .background {
                             if let edge = palette.island.edge {
-                                Capsule().strokeBorder(Color(edge), lineWidth: CGFloat(palette.edgeWidth))
+                                // Match IslandBodyView through the Undo handoff. The fill covers the inner half.
+                                Capsule().stroke(Color(edge), lineWidth: CGFloat(2 * palette.islandEdgeWidth))
                             }
                         }
                 }
@@ -973,7 +974,7 @@ private struct DictationIsland: View {
             // One view from starting to recording: the dimmed row brightens and the time arrives, nothing blinks.
             recording(palette, startedAt: recordingStartedAt).transition(arrival)
         case .processing:
-            DotFieldRepresentable(kind: .shimmer, level: 0, ink: palette.shimmer, mark: nil, reduceMotion: reduceMotion)
+            DotFieldRepresentable(kind: .shimmer(ink: palette.shimmer), level: 0, mark: nil, reduceMotion: reduceMotion)
                 .padding(.horizontal, CGFloat(DotWave.shimmerInset))
                 .frame(height: waveHeight)
                 .accessibilityHidden(true)
@@ -1083,7 +1084,7 @@ private struct DictationIsland: View {
                 .frame(width: recordingWidth, height: height)
                 .hidden()
             DotFieldRepresentable(kind: recording && waveBox != nil ? .wave(live: recordingStartedAt != nil) : .idle,
-                                  level: Double(state.levels.last ?? 0), ink: palette.island.ink, mark: palette.live,
+                                  level: Double(state.levels.last ?? 0), mark: palette.live,
                                   reduceMotion: reduceMotion, mirrored: leftHanded, dimmed: recordingStartedAt == nil,
                                   box: waveBox, opening: opening ? ringBox.map {
                                       DotFieldView.Opening(ring: $0, stateStrength: breath.strength(at: CACurrentMediaTime()))

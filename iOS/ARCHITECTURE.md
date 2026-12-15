@@ -128,6 +128,10 @@ iOS/
   ([../ARCHITECTURE.md](../ARCHITECTURE.md), sections 2 and 13), linked as
   static libraries that SwiftPM builds. This app has no copy of what they
   hold.
+- The app and keyboard also compile the Mac's `SpeakingRibbon.swift`
+  (Foundation geometry, also in the host tests) and `RibbonDrawing.swift`
+  (the Core Graphics renderer). The recording mark keeps each surface's
+  own status colour independently of the ribbon's white-to-aurora gradient.
 - The app is compiled from `App/`, `Shared/`, `HostCore/`, `NotesCore/`, `ActivityCore/`,
   `Activity/SessionActivityAttributes.swift`,
   `Activity/SessionControlIntent.swift` and `Activity/VoiceNoteIntents.swift`,
@@ -2930,7 +2934,8 @@ every other point of the bar
     0.76) and the trailing edge 0.02 s later and softer (0.34 s, 0.82), so
     it stretches on the way and gathers into the chip; the × fades in
     0.08 s and Undo's symbol and words fade in from 0.2 s; within under a
-    pixel of the chip it hands over to the real chip, which stays hidden
+    pixel of the chip it hands over to the real chip. Both draw the outline
+    outside the fill so the edge stays put. The real chip stays hidden
     until then, and fades over it in 0.1 s. With no text (nothing heard,
     an error), on Cancel, or with the menu open, the island takes it back:
     its × fades in 0.06 s and it slips into the island's end. A change the
@@ -3119,18 +3124,20 @@ so there they take deeper variants of the same hues; on the island, dark in
 both modes, they stay bright. The contract (`KeyboardLookTests`), in light
 and dark mode, with and without Increase Contrast, against the backdrop
 measured on iOS 26.4: ink on every fill 4.5:1 or better; every fill 3:1
-against the backdrop, or an edge that is (a hairline, 0.5 pt, a full point
-with Increase Contrast); fills, inks, edges, the candidate pill and the
-swipe trace grey; accents on the backdrop and on the island (Start's
-aurora dot included) 3:1 or better, the unlit dot a grey short of them;
-the highlighted candidate's text 4.5:1 on its pill.
+against the backdrop, or an edge that is. Key edges are 0.5 pt, a full point
+with Increase Contrast. Fills, inks, edges, the candidate pill and the
+swipe trace are grey. Accents on the backdrop and on the island (Start's
+aurora dot included) reach 3:1 or better. The unlit dot is a dimmer grey.
+The highlighted candidate's text reaches 4.5:1 on its pill.
 
 - **The island** (Start, the recording, the wait) is near-black (#09090A)
   with white text on the dark keyboard, darker than the backdrop like the
-  Dynamic Island on a dark screen, with a grey hairline that sets it off; on
-  the light keyboard it is graphite (#2B2B2E): black across the bar would be
-  the heaviest thing on the keyboard. Start carries the ring mark
-  (`RingMark`, below), 19 pt across, its seven dots white and its state
+  Dynamic Island on a dark screen. On the light keyboard it is graphite
+  (#2B2B2E) with a darker outline (#141417, black with Increase Contrast).
+  The outline around the island and Cancel is 1 pt, or 1.5 pt
+  with Increase Contrast. The app's dictation pills and the keyboard's
+  Undo and Insert last dictation chips use the same weight. Start carries
+  the ring mark (`RingMark`, below), 19 pt across, its seven dots white and its state
   dot aurora, with the session in that dot's motion
   ([Top row](#top-row)). Start is dimmed to 45% where dictation cannot
   run here.
@@ -3164,11 +3171,12 @@ the highlighted candidate's text 4.5:1 on its pill.
   string with the state dot at its head, and for 0.65 s, eased in and out,
   the string goes from the ring to the wave's calm row:
   - At its first moment the string is the ring, dot for dot as Start draws
-    it. At its last it is the calm row, dot for dot as `DotWave` draws it
-    at rest: the state dot is the dot the wave settles into, and the seven
-    white dots are the seven of the row nearest it. In an island so narrow
-    that its row has fewer than seven dots there is no opening: Start hands
-    over to the recording as it does with Reduce Motion.
+    it. The state dot becomes the wave's mark. The seven white dots
+    become the nearest seven anchors of the 6.2 pt row. As the ring opens
+    the anchors shrink and dots fill the gaps in two steps, halves then
+    quarters. The last frame is exactly the fine strand at rest. In an
+    island too narrow for seven anchors, Start hands over to the recording
+    as it does with Reduce Motion.
   - The string is a row, a run-out and a dip. The row lies along a level
     that lifts from the ring's bottom to the island's middle line in the
     first third (by 0.35 of the eased progress). At first the ring turns
@@ -3188,7 +3196,8 @@ the highlighted candidate's text 4.5:1 on its pill.
     into the state dot. Their size and strength go from the mark's to the
     row's at rest. The row's other dots join on behind the seventh, a pitch
     apart, and brighten over the second half.
-  - At every moment no dot leaves the island, no two dots touch, and the
+  - Every bead stays inside the island. The original anchors stay apart
+    even while the finer beads fill their gaps, and the
     state dot moves without a jump.
   - "Start" leaves by its quick fade as the opening begins, and the stop
     glyph arrives as it did. The time arrives when the recording begins, but
@@ -3206,21 +3215,16 @@ the highlighted candidate's text 4.5:1 on its pill.
     recording as before.
   - Returning to Start is unchanged: the ring arrives with Start's
     contents.
-  - It is drawn by the wave's own dot layers (`DotFieldView`), by one view
-    from its first frame to the live wave, so no dot blinks. Its display
-    link runs for the opening and stops unless the wave is live.
-- **The recording wave** (`DotWave`, pure, tested): one row of white dots
-  6.2 pt apart along the island's middle line that shows the voice: each
-  dot grows (1.4 to 2.85 pt radius, never touching) and brightens (half to
-  full) with the level heard a moment ago, the newest beside the mark's
-  aurora dot at the right, which swells with the voice now. The row shows
-  the last `DotWave.span` (0.75 s; at the shimmer's 1.1 s sweep the wider
-  island reads slower): what was said moves left as it ages, so a syllable
-  is a pulse that crosses the row in 0.75 s and leaves it; the row rises out
-  of the line at its left end. In silence it is one calm row of equal dots.
-  The shape is the voice's own rather than a drifting sine (a hump drifting
-  at 1.1 rad/s, a cycle every 5.7 s, changes brightness about 4% over 2 s
-  of speech), and the level is sharp:
+  - One `DotFieldView` draws the opening through the live ribbon, so
+    no dot blinks. Its display link runs for the opening and stops unless
+    the wave is live.
+- **The recording wave** shares `SpeakingRibbon` with the Mac pill and
+  the app's `IslandWave`. A single strand of fine dots 1.55 pt apart
+  shades from cool white to aurora. Speech folds it into a ribbon. The
+  newest sound appears beside the separate state dot, which swells with
+  the current level. Each fold and its highlight travel left in 0.75 s
+  (`DotWave.span`), mirrored left-handed. Both tips taper and move with
+  the strip. Silence returns it to the level strand.
   - The host's meter (`LevelMeter`, `DictationSampleBuffer`) falls in about
     0.2 s (release 0.55 a 100 ms buffer). The window follows the speaker: a
     fixed window (-55 to -12 dBFS, tuned on `say`'s loud voice) leaves a
@@ -3256,23 +3260,26 @@ the highlighted candidate's text 4.5:1 on its pill.
     -40 dBFS stays small (the peak's -30 dBFS floor), and a room louder
     than the -45 dBFS gate (a café) moves the row a little.
   With Reduce Motion the row stands still at each level. The Live
-  Activity's strip shows one still moment of it (`DotWave.stillLift`).
-- **The wait's shimmer** (`DotWave.shimmer`): the wave's row at rest, in a
+  Activity's strip keeps its coarse, still row (`DotWave.stillLift`).
+- **The wait's shimmer** (`DotWave.shimmer`): the coarse row at rest, in a
   cool glacier white, with a brighter, larger spot sweeping along it every
   1.1 s (`DotWave.shimmerPeriod`).
-- **Drawing** (`DotFieldView`): each dot is a small Core Animation layer
-  (a disc scaled to its radius), so the render server composites them; the
-  view writes only the scale and opacity that changed. Every change of
+- **Drawing** (`DotFieldView`): the opening and ribbon share a single
+  Core Animation layer drawn by `RibbonDrawing` in Core Graphics. The
+  state dot and shimmer keep their individual layers. Every change of
   size, level or colour draws a frame at once, and a `CADisplayLink` moves
   the dots only while the view is in a window, shown and animating (the
   live wave, the shimmer), at most 60 frames a second; it stops when the
   view leaves its window. Neither is drawn in a SwiftUI `Canvas` inside
   `TimelineView(.animation)`: in some keyboard processes that draws nothing
   for the rest of the process (not reliably reproduced, cause not pinned
-  down). Recording costs about 5% of a core in the keyboard process on the
-  simulator (CPU time over 1 s windows), most of it the bar's SwiftUI
-  updates per level, not the dots; a `Canvas` measured about 12% the same
-  way. Left-handed, the wave's dots are drawn mirrored.
+  down). Left-handed, the wave's dots are drawn mirrored. The layer
+  keeps its bitmap while the dots, bounds and scale stay the same.
+  On an iPhone 17 simulator running iOS 26.5, an optimized host showing
+  the keyboard and feeding synthetic levels at 10 Hz used a median 16%
+  of one core during recording (18 one-second windows across three runs,
+  5–27%). This includes the host and keys. Extension cost on a phone
+  remains unmeasured.
 - **Action return keys** (send, go, search, and the others Apple tints) and
   **caps lock** take the accent: the label colour's side, a light grey key
   (#E6E6E8) with a dark caption on the dark keyboard and the island's
