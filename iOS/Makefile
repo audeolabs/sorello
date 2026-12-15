@@ -150,8 +150,11 @@ BUILD_MACHINE_OS_BUILD := $(shell sw_vers -buildVersion 2>/dev/null)
 # Every list can be overridden, e.g. `make SHARED_SOURCES= HOSTCORE_SOURCES=`. The shared modules are not
 # among them: they come from the package (PACKAGE_SOURCES, below).
 swift_sources = $(shell find $(1) -name '*.swift' -type f 2>/dev/null | LC_ALL=C sort)
-APP_SWIFT_SOURCES ?= $(call swift_sources,App) ../Sources/SorelloUI/Screens/SetupArtwork.swift
-KEYBOARD_SWIFT_SOURCES ?= $(call swift_sources,Keyboard)
+# The speaking pill shares its geometry and Core Graphics renderer with the Mac.
+RIBBON_CORE = ../Sources/DesignCore/SpeakingRibbon.swift
+RIBBON_DRAWING = ../Sources/SorelloUI/Pill/RibbonDrawing.swift
+APP_SWIFT_SOURCES ?= $(call swift_sources,App) ../Sources/SorelloUI/Screens/SetupArtwork.swift $(RIBBON_DRAWING)
+KEYBOARD_SWIFT_SOURCES ?= $(call swift_sources,Keyboard) $(RIBBON_DRAWING)
 # The session's Live Activity (ARCHITECTURE.md, "Live Activity"): the widget extension's views in Activity/, the
 # content state in ActivityCore/ (also the app's and the tests'), and the attributes, which the app requests.
 ACTIVITY_SWIFT_SOURCES ?= $(call swift_sources,Activity)
@@ -166,14 +169,14 @@ INTENT_TYPES = ToggleFlowSessionIntent ToggleVoiceNoteIntent StartVoiceNoteInten
 # the keyboard's wave. All are Foundation only.
 ACTIVITY_KEYBOARDCORE_SOURCES ?= KeyboardCore/RingMark.swift KeyboardCore/KeyboardLayout.swift KeyboardCore/DotWave.swift
 # The app draws the same mark and wave (the session card, onboarding and the start-session screen).
-APP_KEYBOARDCORE_SOURCES ?= $(ACTIVITY_KEYBOARDCORE_SOURCES)
+APP_KEYBOARDCORE_SOURCES ?= $(ACTIVITY_KEYBOARDCORE_SOURCES) $(RIBBON_CORE)
 # The display face, Urbanist Medium (SIL OFL 1.1), the repository's one copy, with its license beside it (`UIAppFonts`).
 APP_FONTS ?= ../Resources/Fonts/Urbanist-Medium.ttf ../Resources/Fonts/Urbanist-OFL.txt
 # The Unicode licence of the emoji data the keyboard is compiled with (ARCHITECTURE.md, "Emoji search"), in its bundle.
 EMOJI_NOTICE = Resources/Emoji/LICENSE-unicode.txt
 SHARED_SOURCES ?= $(call swift_sources,Shared)
 HOSTCORE_SOURCES ?= $(call swift_sources,HostCore)
-KEYBOARDCORE_SOURCES ?= $(call swift_sources,KeyboardCore)
+KEYBOARDCORE_SOURCES ?= $(call swift_sources,KeyboardCore) $(RIBBON_CORE)
 # Notes (ARCHITECTURE.md, "Notes"): Foundation and CryptoKit only, compiled into the app and the host tests and
 # never into the keyboard or the Live Activity (scripts/check-binaries.sh).
 NOTESCORE_SOURCES ?= $(call swift_sources,NotesCore)

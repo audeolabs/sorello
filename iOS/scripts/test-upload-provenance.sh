@@ -17,6 +17,8 @@ git config user.email test@example.invalid
 git remote add origin ../origin.git
 echo 'build/' > .gitignore
 mkdir -p iOS/Resources Resources/Fonts Sources/SorelloUI/Screens
+mkdir -p Sources/DesignCore Sources/SorelloUI/Pill
+touch Sources/DesignCore/SpeakingRibbon.swift Sources/SorelloUI/Pill/RibbonDrawing.swift
 touch iOS/Resources/AppIcon-Source.png Resources/Fonts/Urbanist-Medium.ttf Resources/Fonts/Urbanist-OFL.txt
 touch Package.swift Package.resolved iOS/App/Main.swift Sources/TextRules/Rule.swift Sources/SorelloUI/Screens/SetupArtwork.swift
 git add .

@@ -56,8 +56,8 @@ enum KeyboardLookTests {
         }
     }
 
-    /// A filled control reaches 3:1 against the keyboard's backdrop, or has an edge that does. Edges are hairlines (a
-    /// full point with Increase Contrast): a 1-point edge reads as a sticker outline.
+    /// A filled control reaches 3:1 against the keyboard's backdrop, or has an edge that does. The island has a
+    /// heavier outline than the keys in both appearances.
     private static func testFillsStandOffTheBackdropOrHaveAnEdge() {
         variants { palette, name in
             for (role, fill) in fills(palette) {
@@ -65,9 +65,12 @@ enum KeyboardLookTests {
                 let edgeRatio = fill.edge.map { ratio($0, palette.backdrop) } ?? 0
                 TestSupport.expect(fillRatio >= 3 || edgeRatio >= 3, "\(role), \(name): fill \(fillRatio), edge \(edgeRatio)")
             }
+            TestSupport.expect(palette.island.edge != nil, "missing island outline")
             TestSupport.expect(palette.edgeWidth > 0 && palette.edgeWidth <= 1, "edge width \(palette.edgeWidth), \(name)")
         }
         for dark in [false, true] {
+            TestSupport.expectEqual(BrandPalette(dark: dark, highContrast: false).islandEdgeWidth, 1)
+            TestSupport.expectEqual(BrandPalette(dark: dark, highContrast: true).islandEdgeWidth, 1.5)
             TestSupport.expect(BrandPalette(dark: dark, highContrast: false).edgeWidth < 1, "edge is not a hairline")
             TestSupport.expectEqual(BrandPalette(dark: dark, highContrast: true).edgeWidth, 1)
         }
@@ -91,7 +94,7 @@ enum KeyboardLookTests {
     }
 
     /// The island (Start, the recording, the wait for the transcript) is a dark pill in both modes, in the spirit of the
-    /// Dynamic Island, with white text: near-black on the dark keyboard, darker than the backdrop with a hairline edge to
+    /// Dynamic Island, with white text: near-black on the dark keyboard, darker than the backdrop with a grey edge to
     /// set it off; graphite on the light keyboard, where black across the bar would be the heaviest thing on the
     /// keyboard.
     private static func testTheIslandIsDarkInBothModes() {
@@ -120,9 +123,15 @@ enum KeyboardLookTests {
                 let value = ratio(color, island)
                 TestSupport.expect(value >= 3, "\(role) on the island, \(name): \(value)")
             }
-            let rest = BrandPalette.blend(palette.island.ink, alpha: DotWave.restBrightness, over: island)
-            TestSupport.expect(ratio(rest, island) >= 3, "the resting row is faint, \(name): \(ratio(rest, island))")
-            TestSupport.expect(ratio(palette.island.ink, island) > ratio(rest, island) * 1.5, "the swell does not brighten, \(name)")
+            let dots = SpeakingRibbon.dots(in: CGRect(x: 0, y: 0, width: 82, height: 24), trace: .init(), now: 0)
+            TestSupport.expect(!dots.isEmpty, "missing resting ribbon")
+            for dot in dots {
+                let color = dot.ribbonColor
+                let ink = RGB(color.red, color.green, color.blue)
+                let rest = BrandPalette.blend(ink, alpha: dot.brightness, over: island)
+                TestSupport.expect(ratio(rest, island) >= 3, "the resting row is faint, \(name): \(ratio(rest, island))")
+                TestSupport.expect(ratio(ink, island) > ratio(rest, island) * 1.5, "the swell does not brighten, \(name)")
+            }
         }
     }
 

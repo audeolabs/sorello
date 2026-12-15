@@ -72,6 +72,6 @@ public enum Palette {
     /// The shimmer's cool white: glacier at this opacity over white.
     public static let shimmer = glacier.blended(alpha: 0.55, over: ink)
 
-    /// The pill's edge width in points: a hairline, a full point with Increase Contrast.
+    /// An ordinary button's edge width in points: a hairline, a full point with Increase Contrast.
     public static func edgeWidth(highContrast: Bool) -> Double { highContrast ? 1 : 0.5 }
 }

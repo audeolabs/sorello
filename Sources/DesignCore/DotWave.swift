@@ -1,11 +1,6 @@
 import Foundation
 
-/// The listening wave (ARCHITECTURE.md, section 8, "Listening"): one row of dots along the pill's middle line that
-/// shows the voice, its dots growing and brightening with what was said, and comes to rest in the mark's aurora dot
-/// at its end. In silence it is one calm row of equal dots. The row's shape is the voice's own, the last
-/// `span` seconds of it, the newest beside the aurora dot; what was said moves away from it as it ages, so a syllable
-/// is a pulse that crosses the row in 0.75 s. The pill records the level (`LevelFollower`) into a `Trace` every frame;
-/// which dot is how large and bright for a trace and a moment is all decided here, so the view only draws.
+/// Meter, trace, coarse row and shimmer. SpeakingRibbon uses the row as anchors and the trace for its folds.
 public enum DotWave {
     /// One dot, in its box's points: its centre, radius, and brightness from 0 (unlit) to 1.
     public struct Dot: Equatable, Sendable {
@@ -13,12 +8,15 @@ public enum DotWave {
         public var y: Double
         public var radius: Double
         public var brightness: Double
+        /// Blend from ink to aurora along the recording ribbon.
+        public var tint = 0.0
 
-        public init(x: Double, y: Double, radius: Double, brightness: Double) {
+        public init(x: Double, y: Double, radius: Double, brightness: Double, tint: Double = 0) {
             self.x = x
             self.y = y
             self.radius = radius
             self.brightness = brightness
+            self.tint = tint
         }
     }
 
@@ -196,7 +194,8 @@ public enum DotWave {
             guard time.isFinite, times.last.map({ time > $0 }) ?? true else { return }
             times.append(time)
             levels.append(level.isNaN ? 0 : min(max(level, 0), 1))
-            let oldest = time - DotWave.span - 4 * Self.blur
+            // The ribbon reads the preceding 0.19 s too, for the width of each fold.
+            let oldest = time - DotWave.span - 0.2 - 4 * Self.blur
             if let keep = times.firstIndex(where: { $0 >= oldest }), keep > 0 {
                 times.removeFirst(keep)
                 levels.removeFirst(keep)

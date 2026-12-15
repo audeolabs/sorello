@@ -410,7 +410,7 @@ struct StrengthProbeSheet: View {
                 .frame(height: 24)
                 .padding(.horizontal, 20)
                 .frame(maxWidth: 300, minHeight: 56)
-                .islandSurface()
+                .dictationSurface()
                 .padding(.top, 32)
             Text("For example: “I use \(model.word) every day.”")
                 .font(.footnote)

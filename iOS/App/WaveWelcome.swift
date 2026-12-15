@@ -28,7 +28,7 @@ struct WaveWelcome: View {
                                 .monospacedDigit().fixedSize()
                             Image(systemName: "stop.fill").font(.caption)
                         }
-                        .padding(.horizontal, 18).frame(height: 56).islandSurface()
+                        .padding(.horizontal, 18).frame(height: 56).dictationSurface()
                     } else {
                         SetupStart(large: true)
                     }
@@ -90,8 +90,7 @@ private struct SetupStart: View {
         }
         .frame(minHeight: large ? 56 : 38)
         .padding(.horizontal, large ? 20 : 16)
-        .islandSurface()
-        .overlay(Capsule().stroke(Theme.aurora.opacity(large ? 0 : 0.7), lineWidth: 1))
+        .dictationSurface(edge: large ? Theme.edge : Theme.aurora.opacity(0.7))
         .shadow(color: Theme.aurora.opacity(large ? 0 : 0.2), radius: 9)
     }
 }

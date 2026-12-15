@@ -13,7 +13,7 @@ import Testing
             && dot.y - dot.radius >= Double(box.minY) - 1e-9 && dot.y + dot.radius <= Double(box.maxY) + 1e-9
     }
 
-    /// The wave lies in its box on the body's middle line and ends in the aurora dot, at the end of its box, before
+    /// The ribbon lies in its box and ends in the aurora dot, at the end of its box, before
     /// the time.
     @Test func theWaveEndsInTheAuroraDotBeforeTheTime() throws {
         var trace = DotWave.Trace()
@@ -27,8 +27,9 @@ import Testing
                 #expect(wave.dots.count >= 10)
                 for dot in wave.dots + [mark] {
                     #expect(Self.inside(dot, box))
-                    #expect(abs(dot.y - Double(layout.body.frame.midY)) < 1e-9)
                 }
+                #expect(abs(mark.y - Double(layout.body.frame.midY)) < 1e-9)
+                #expect(wave.dots.contains { abs($0.y - mark.y) > 1 })
                 #expect(mark.x > (wave.dots.map(\.x).max() ?? 0))
                 #expect(Double(box.maxX) - (mark.x + mark.radius) <= 1)
                 #expect(Double(time.minX) - (mark.x + mark.radius) >= PillGeometry.split)
@@ -36,6 +37,47 @@ import Testing
         }
         #expect(PillDots.wave(in: CGRect(x: 0, y: 0, width: 5, height: 30), trace: trace, now: 1, level: 1,
                               still: false).mark == nil)
+    }
+
+    @Test func onlySilenceIsFlatAndNeitherTipIsPinned() throws {
+        let box = CGRect(x: 10, y: 15, width: 82, height: 24)
+        let rest = PillDots.wave(in: box, trace: .init(), now: 0, level: 0, still: false).dots
+        #expect(rest.count == 45)
+        #expect(rest.allSatisfy { $0.y == box.midY })
+        #expect(zip(rest, rest.dropFirst()).allSatisfy { abs($1.x - $0.x - 1.55) < 1e-8 })
+        let trace = DotWaveTests.trace(until: 2) { _ in 1 }
+        let frames = (0 ... 12).map {
+            PillDots.wave(in: box, trace: trace, now: 1.8 + Double($0) / 60, level: 1, still: false).dots
+        }
+        for tip in [try #require(rest.first), try #require(rest.last)] {
+            #expect(frames.allSatisfy { !$0.contains(tip) })
+            let heights = try frames.map { dots in
+                let end = dots.filter { abs($0.x - tip.x) < 1 }
+                try #require(!end.isEmpty)
+                return end.map(\.y).reduce(0, +) / Double(end.count)
+            }
+            #expect((heights.max() ?? 0) - (heights.min() ?? 0) > 0.5)
+        }
+        let held = PillDots.wave(in: box, trace: trace, now: 2, level: 0.8, still: true).dots
+        #expect(held.allSatisfy { Self.inside($0, box) })
+        #expect(frames.allSatisfy { $0.allSatisfy { Self.inside($0, box) } })
+        #expect(held == PillDots.wave(in: box, trace: .init(), now: 50, level: 0.8, still: true).dots)
+        #expect(held != rest)
+    }
+
+    @Test func aSyllableTravelsLeftThenSettles() throws {
+        let box = CGRect(x: 0, y: 0, width: 88, height: 36)
+        func frame(_ t: Double) -> [DotWave.Dot] {
+            let trace = DotWaveTests.trace(until: t) { (0.3 ... 0.4).contains($0) ? 1 : 0 }
+            return PillDots.wave(in: box, trace: trace, now: t, level: 0, still: false).dots
+        }
+        func centre(_ t: Double) throws -> Double {
+            let xs = frame(t).filter { abs($0.y - box.midY) > 0.25 }.map(\.x)
+            return (try #require(xs.min()) + (try #require(xs.max()))) / 2
+        }
+        let travel = try centre(0.65) - centre(0.95)
+        #expect((22 ... 36).contains(travel))
+        #expect(frame(1.8) == frame(0))
     }
 
     /// The wait is one row in its box at an even pitch, centred, on the body's middle line; the spot sweeps it from
@@ -124,6 +166,13 @@ import Testing
 
 /// ARCHITECTURE.md, section 8: text meets 4.5:1 on its background and accents 3:1. The pill's colours are held to it.
 @Suite struct PillPaletteTests {
+    @Test func thePillHasAHeavierOutlineThanAnOrdinaryButton() {
+        #expect(DictationPill.edgeWidth(highContrast: false) == 1)
+        #expect(DictationPill.edgeWidth(highContrast: true) == 1.5)
+        #expect(Palette.edgeWidth(highContrast: false) == 0.5)
+        #expect(Palette.edgeWidth(highContrast: true) == 1)
+    }
+
     @Test func thePillsInkAndAccentsAreLegible() {
         let fill = Palette.pill
         #expect(RGB.contrast(Palette.ink, fill) >= 4.5)
@@ -131,9 +180,15 @@ import Testing
         for accent in [Palette.aurora, Palette.glacier, Palette.ember, Palette.shimmer] {
             #expect(RGB.contrast(accent, fill) >= 3)
         }
-        // The wave's resting dots are still a visible row.
-        #expect(RGB.contrast(Palette.ink.blended(alpha: DotWave.restBrightness, over: fill), fill) >= 3)
-        // The hairline sets the pill off from a dark screen.
+        let rest = PillDots.wave(in: CGRect(x: 0, y: 0, width: 88, height: 36), trace: .init(),
+                                 now: 0, level: 0, still: false).dots
+        #expect(!rest.isEmpty)
+        for dot in rest {
+            let color = dot.ribbonColor
+            let ink = RGB(color.red, color.green, color.blue)
+            #expect(RGB.contrast(ink.blended(alpha: dot.brightness, over: fill), fill) >= 3)
+        }
+        // The outline sets the pill off from a dark screen.
         #expect(RGB.contrast(Palette.edge, Palette.screen) >= 3)
     }
 }

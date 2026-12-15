@@ -1,11 +1,6 @@
 import Foundation
 
-/// The recording wave (ARCHITECTURE.md, "Keyboard look"): one row of dots along the island's middle line that shows the
-/// voice, its dots growing and brightening with what was said, and comes to rest in the mark's dot at the right. In
-/// silence it is one calm row of equal dots. The row's shape is the voice's own, the last `span` seconds of it, the
-/// newest beside the mark's dot; what was said moves left as it ages, so a syllable is a pulse that crosses the row (in
-/// 0.75 s, a little quicker than the wait shimmer's sweep). The view records the level (`LevelFollower`) into a `Trace`
-/// every frame. Which dot is how large and bright for a trace and a moment is all here, so the view only draws. Pure.
+/// Meter, trace, coarse row and shimmer. SpeakingRibbon uses the row as anchors and the trace for its folds.
 enum DotWave {
     /// One dot, in the box's points: its centre, radius, and brightness from 0 (unlit) to 1.
     struct Dot: Equatable, Sendable {
@@ -13,6 +8,8 @@ enum DotWave {
         var y: Double
         var radius: Double
         var brightness: Double
+        /// Blend from ink to aurora along the recording ribbon.
+        var tint = 0.0
     }
 
     /// The distance between neighbouring dots, in points.
@@ -184,7 +181,8 @@ enum DotWave {
             guard time.isFinite, times.last.map({ time > $0 }) ?? true else { return }
             times.append(time)
             levels.append(level.isNaN ? 0 : min(max(level, 0), 1))
-            let oldest = time - DotWave.span - 4 * Self.blur
+            // The ribbon reads the preceding 0.19 s too, for the width of each fold.
+            let oldest = time - DotWave.span - 0.2 - 4 * Self.blur
             if let keep = times.firstIndex(where: { $0 >= oldest }), keep > 0 {
                 times.removeFirst(keep)
                 levels.removeFirst(keep)

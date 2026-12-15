@@ -2,9 +2,8 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
-/// The island's dots (ARCHITECTURE.md, "Keyboard look"): the recording wave (`DotWave.dots`, with the mark's dot), the
-/// ring opening into it (`RingOpening`), or the wait's shimmer (`DotWave.shimmer`), each dot a small layer that Core
-/// Animation composites, not a SwiftUI `Canvas` inside `TimelineView(.animation)`, which in some keyboard processes
+/// The recording ribbon and opening share one image layer. The mark and wait's shimmer keep their own
+/// layers. The keyboard avoids a SwiftUI Canvas inside TimelineView, which in some keyboard processes
 /// draws nothing at all for the rest of the process. Every change of size, level or colour draws a frame at once, so
 /// the first frame never waits for a clock, and a display link moves the dots only while the view is in a window, shown,
 /// and animating (the opening, recording, or the wait's sweep), at most 60 frames a second. While recording, each frame
@@ -13,7 +12,6 @@ struct DotFieldRepresentable: UIViewRepresentable {
     let kind: DotFieldView.Kind
     /// The latest input level, 0 to 1.
     let level: Double
-    let ink: BrandPalette.RGB
     /// The mark's dot at the wave's right end, if any.
     let mark: BrandPalette.RGB?
     let reduceMotion: Bool
@@ -32,7 +30,7 @@ struct DotFieldRepresentable: UIViewRepresentable {
 
     func updateUIView(_ view: DotFieldView, context: Context) {
         view.onTimeMayArrive = onTimeMayArrive
-        view.configure(kind: kind, level: level, ink: ink, mark: mark, reduceMotion: reduceMotion, mirrored: mirrored,
+        view.configure(kind: kind, level: level, mark: mark, reduceMotion: reduceMotion, mirrored: mirrored,
                        dimmed: dimmed, box: box, opening: opening)
     }
 }
@@ -44,7 +42,12 @@ final class DotFieldView: UIView {
         /// The recording wave; `live` while recording (it follows the voice), otherwise its still, calm row.
         case wave(live: Bool)
         /// The wait's shimmer.
-        case shimmer
+        case shimmer(ink: BrandPalette.RGB)
+
+        var isWave: Bool {
+            if case .wave = self { return true }
+            return false
+        }
     }
 
     /// Start's ring as it opens into the wave (ARCHITECTURE.md, "Keyboard look", "The opening"): Start's mark box in
@@ -61,7 +64,6 @@ final class DotFieldView: UIView {
 
     private var kind = Kind.wave(live: false)
     private var level = 0.0
-    private var ink = BrandPalette.RGB(1, 1, 1)
     private var mark: BrandPalette.RGB?
     private var reduceMotion = false
     private var mirrored = false
@@ -87,6 +89,8 @@ final class DotFieldView: UIView {
     private var link: CADisplayLink?
     private var dotLayers: [DotLayer] = []
     private let markLayer = DotLayer()
+    private let ribbon = CALayer()
+    private var raster = RibbonDrawing()
     /// Holds the dots, and dims them all alike.
     private let field = CALayer()
 
@@ -98,6 +102,8 @@ final class DotFieldView: UIView {
         isAccessibilityElement = false
         field.actions = DotLayer.still
         layer.addSublayer(field)
+        ribbon.actions = DotLayer.still
+        field.addSublayer(ribbon)
         field.addSublayer(markLayer.layer)
     }
 
@@ -108,7 +114,7 @@ final class DotFieldView: UIView {
         link?.invalidate()
     }
 
-    func configure(kind: Kind, level: Double, ink: BrandPalette.RGB, mark: BrandPalette.RGB?, reduceMotion: Bool,
+    func configure(kind: Kind, level: Double, mark: BrandPalette.RGB?, reduceMotion: Bool,
                    mirrored: Bool, dimmed: Bool = false, box: CGRect? = nil, opening: Opening? = nil) {
         let now = CACurrentMediaTime()
         if kind != self.kind {
@@ -120,20 +126,20 @@ final class DotFieldView: UIView {
         // The ring opens when the wave arrives with it, never with Reduce Motion. Once open it runs its course while the
         // wave shows (the recording may begin meanwhile); any other change ends it at once, and what follows hands over
         // as before.
-        if case .wave = kind, self.kind == .idle, let opening, !reduceMotion {
+        if kind.isWave, self.kind == .idle, let opening, !reduceMotion {
             openedAt = nil
             openingPending = true
             timeReleased = false
             openings += 1
             self.opening = opening
-        } else if reduceMotion || kind == .idle || kind == .shimmer {
+        } else if reduceMotion || !kind.isWave {
             openedAt = nil
             openingPending = false
             releaseTime()
         }
         if dimmed != self.dimmed {
             // The shown row brightens (or dims) in a moment; a row that arrives does so already as it is.
-            if case .wave = kind, case .wave = self.kind {
+            if kind.isWave && self.kind.isWave {
                 dimChange = (now, dimAlpha(at: now))
             } else {
                 dimChange = nil
@@ -142,7 +148,6 @@ final class DotFieldView: UIView {
         self.mirrored = mirrored
         self.kind = kind
         self.level = level
-        self.ink = ink
         self.mark = mark
         self.reduceMotion = reduceMotion
         self.dimmed = dimmed
@@ -224,19 +229,25 @@ final class DotFieldView: UIView {
         // How far the ring has opened, while it opens. When it has, the wave starts from rest: what was said meanwhile is
         // neither recorded nor drawn, so the row never jumps into a shape (ARCHITECTURE.md, "The opening").
         var opened: Double?
-        if openedAt != nil || openingPending, opening != nil, case .wave = kind {
+        if openedAt != nil || openingPending, opening != nil, kind.isWave {
             let progress = openedAt.map { (now - $0) / RingOpening.duration } ?? 0
-            if progress < 1 {
+            let anchors = DotWave.dots(level: 0, width: width, height: height)
+            if progress < 1, RingOpening.applies(rowCount: anchors.count) {
                 opened = progress
                 if RingOpening.eased(progress) >= RingOpening.timeArrives { releaseTime() }
             } else {
                 // Opened (`tick` stops the clock unless the wave is live).
                 openedAt = nil
+                openingPending = false
                 follower = DotWave.LevelFollower()
                 trace = DotWave.Trace()
                 lastFrame = nil
                 releaseTime()
             }
+        }
+        func place(_ dot: DotWave.Dot) -> DotWave.Dot {
+            DotWave.Dot(x: mirrored ? box.maxX - dot.x : box.minX + dot.x, y: box.minY + dot.y,
+                        radius: dot.radius, brightness: dot.brightness, tint: dot.tint)
         }
         switch kind {
         case .idle:
@@ -244,45 +255,40 @@ final class DotFieldView: UIView {
             return
         case .wave(let live):
             var shown = live ? level : 0
-            if opened != nil {
-                // The calm row the ring opens into (below).
-                dots = DotWave.dots(level: 0, width: width, height: height)
-                shown = 0
-            } else if live && !reduceMotion {
-                // Only a frame after the last moves the row (layout and a new level draw at the same moment again).
+            let moving = live && !reduceMotion && opened == nil
+            if moving {
                 if now > (lastFrame ?? -.infinity) {
                     follower.follow(level, over: min(now - (lastFrame ?? now), 0.1))
                     trace.record(follower.value, at: now)
                     lastFrame = now
                 }
                 shown = follower.value
-                dots = DotWave.dots(trace: trace, now: now, width: width, height: height)
-            } else {
-                // Still: the calm row while starting; with Reduce Motion, the row stands at each level.
-                dots = DotWave.dots(level: shown, width: width, height: height)
             }
-            if mark != nil, !dots.isEmpty { markDot = DotWave.markDot(level: shown, width: width, height: height) }
+            let strand: [DotWave.Dot]
+            if let progress = opened, let opening {
+                let ring = KeyRect(x: opening.ring.minX, y: opening.ring.minY,
+                                   width: opening.ring.width, height: opening.ring.height)
+                let row = DotWave.dots(level: 0, width: width, height: height).map(place)
+                let target = place(DotWave.markDot(level: 0, width: width, height: height))
+                let frame = RingOpening.frame(ring: ring, row: row, mark: target, progress: progress,
+                                              mirrored: mirrored, stateStrength: opening.stateStrength)
+                strand = frame.ribbon
+                markDot = frame.stateDot
+                alpha = 1 + (alpha - 1) * RingOpening.eased(progress)
+            } else {
+                strand = SpeakingRibbon.dots(in: box, trace: trace, now: now, heldLevel: moving ? nil : shown,
+                                             mirrored: mirrored)
+                if !strand.isEmpty { markDot = place(DotWave.markDot(level: shown, width: width, height: height)) }
+            }
+            // The opening starts outside the final wave box, over Start's ring.
+            let area = opened == nil ? box : bounds
+            ribbon.frame = area
+            raster.update(ribbon, dots: strand, in: area, scale: max(1, traitCollection.displayScale))
         case .shimmer:
+            ribbon.contents = nil
             let period = DotWave.shimmerPeriod
             let sweep = animates ? (now.truncatingRemainder(dividingBy: period) / period) * 1.6 - 0.3 : -1
-            dots = DotWave.shimmer(sweep: sweep, width: width, height: height)
-        }
-        // Into the view's coordinates, mirrored across the box left-handed.
-        let x0 = Double(box.minX), y0 = Double(box.minY)
-        func place(_ dot: DotWave.Dot) -> DotWave.Dot {
-            DotWave.Dot(x: x0 + (mirrored ? width - dot.x : dot.x), y: y0 + dot.y, radius: dot.radius, brightness: dot.brightness)
-        }
-        dots = dots.map(place)
-        markDot = markDot.map(place)
-        if let progress = opened, let opening, let target = markDot {
-            // The ring's dots on their way to the calm row. Start's ring is not dimmed; the row is, as it arrives.
-            let ring = KeyRect(x: Double(opening.ring.minX), y: Double(opening.ring.minY),
-                               width: Double(opening.ring.width), height: Double(opening.ring.height))
-            let frame = RingOpening.frame(ring: ring, row: dots, mark: target, progress: progress, mirrored: mirrored,
-                                          stateStrength: opening.stateStrength)
-            dots = frame.dots
-            markDot = frame.stateDot
-            alpha = 1 + (alpha - 1) * RingOpening.eased(progress)
+            dots = DotWave.shimmer(sweep: sweep, width: width, height: height).map(place)
         }
         // No transaction of its own: the dots change in the same commit as the SwiftUI update that asked for them, so the
         // ring's first moment never shows ahead of the rest of the island (the layers have no implicit animations).
@@ -292,7 +298,7 @@ final class DotFieldView: UIView {
             dotLayers.append(dot)
         }
         for (index, dotLayer) in dotLayers.enumerated() {
-            if index < dots.count {
+            if case .shimmer(let ink) = kind, index < dots.count {
                 dotLayer.show(dots[index], color: ink)
             } else {
                 dotLayer.hide()
@@ -346,7 +352,7 @@ private final class DotLayer {
     private static let diameter = 2 * max(DotWave.fullRadius, DotWave.markRadius * (1 + DotWave.markGrowth))
     /// No implicit animation for anything a frame changes: each frame sets where the dots are.
     static let still: [String: CAAction] = Dictionary(uniqueKeysWithValues: ["position", "transform", "opacity", "hidden",
-        "backgroundColor", "bounds", "frame", "cornerRadius", "sublayers"].map { ($0, NSNull()) })
+        "backgroundColor", "contents", "bounds", "frame", "cornerRadius", "sublayers"].map { ($0, NSNull()) })
 
     init() {
         layer.actions = Self.still
