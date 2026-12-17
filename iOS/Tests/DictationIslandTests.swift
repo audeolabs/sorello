@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// ARCHITECTURE.md, "Top row" and "Keyboard look": the dictation island's layout in the bar (Start, the recording, the
@@ -36,7 +37,8 @@ enum DictationIslandTests {
 
     /// A voice held at `level` for the whole row.
     private static func held(_ level: Double, width: Double = width, height: Double = height) -> [DotWave.Dot] {
-        DotWave.dots(level: level, width: width, height: height)
+        SpeakingRibbon.dots(in: CGRect(x: 0, y: 0, width: width, height: height), trace: .init(),
+                            now: 0, heldLevel: level)
     }
 
     /// A trace of the voice as the view records it, one level a frame at 60 frames a second: `level(t)` for t seconds
@@ -52,23 +54,14 @@ enum DictationIslandTests {
         return trace
     }
 
-    /// The wave is one row of dots along the middle line, evenly spaced, with no dim field around it: every dot is at
-    /// least the resting brightness.
     private static func testWaveIsOneRowOfDots() {
-        let speech = trace(until: 2) { 0.5 + 0.5 * sin($0 * 9) }
-        for dots in [held(0), held(0.5), held(1), DotWave.dots(trace: speech, now: 2, width: width, height: height)] {
-            TestSupport.expect(dots.count >= 10, "only \(dots.count) dots")
-            TestSupport.expect(dots.allSatisfy { abs($0.y - height / 2) < 1e-9 }, "a dot leaves the row")
-            TestSupport.expect(dots.allSatisfy { $0.brightness >= DotWave.restBrightness - 1e-9 }, "a dim field dot")
-            TestSupport.expect(DotWave.restBrightness >= 0.4, "the resting row is a texture, not a line")
-            let xs = dots.map(\.x)
-            for (a, b) in zip(xs, xs.dropFirst()) {
-                TestSupport.expect(abs(b - a - DotWave.pitch) < 1e-9, "uneven spacing \(b - a)")
-            }
-            // Dots stay dots: neighbours never touch, however loud.
-            for (a, b) in zip(dots, dots.dropFirst()) {
-                TestSupport.expect(b.x - a.x > a.radius + b.radius + 0.3, "dots touch")
-            }
+        let dots = held(0)
+        TestSupport.expect(dots.count >= 10, "too few dots")
+        TestSupport.expect(dots.allSatisfy { $0.y == height / 2 && $0.brightness >= 0.6 }, "faint or uneven row")
+        let spacing = dots[1].x - dots[0].x
+        for (a, b) in zip(dots, dots.dropFirst()) {
+            TestSupport.expect(abs(b.x - a.x - spacing) < 1e-9, "uneven spacing")
+            TestSupport.expect(b.x - a.x > a.radius + b.radius + 1, "dots touch")
         }
     }
 
@@ -84,49 +77,27 @@ enum DictationIslandTests {
         TestSupport.expect(DotWave.fullRadius >= DotWave.restRadius * 2, "the swell is slight")
     }
 
-    /// In silence the row rests: every dot the same size and brightness. A calm line, not nothing. A row that has heard
-    /// nothing for its whole span is silent again, however loud it was before.
     private static func testSilenceIsAFlatRowOfDots() {
-        for level in [0, -2, .nan] {
-            let dots = held(level)
-            TestSupport.expect(!dots.isEmpty, "no dots")
-            TestSupport.expect(dots.allSatisfy { abs($0.radius - DotWave.restRadius) < 1e-9 }, "silence swells")
-            TestSupport.expect(dots.allSatisfy { abs($0.brightness - DotWave.restBrightness) < 1e-9 }, "silence glows")
+        let rest = held(0)
+        TestSupport.expect(!rest.isEmpty && rest.allSatisfy { $0.radius == DotWave.restRadius }, "missing resting dots")
+        TestSupport.expectEqual(held(-2), rest)
+        TestSupport.expectEqual(held(.nan), rest)
+        let after = trace(until: 3) { $0 < 1 ? 1 : 0 }
+        let box = CGRect(x: 0, y: 0, width: width, height: height)
+        for history in [after, DotWave.Trace()] {
+            TestSupport.expectEqual(SpeakingRibbon.dots(in: box, trace: history, now: 3), rest)
         }
-        let afterwards = trace(until: 3) { $0 < 1 ? 1 : 0 }
-        let dots = DotWave.dots(trace: afterwards, now: 3, width: width, height: height)
-        TestSupport.expect(dots.allSatisfy { abs($0.radius - DotWave.restRadius) < 0.01 }, "the row never settles: \(dots.map(\.radius))")
-        TestSupport.expect(DotWave.dots(trace: DotWave.Trace(), now: 5, width: width, height: height)
-            .allSatisfy { abs($0.radius - DotWave.restRadius) < 1e-9 }, "an empty trace swells")
     }
 
-    /// Loud and quiet look clearly different. A voice held loud swells the row at least twice as much as one held at
-    /// half, and full level is the whole swell; levels outside 0...1 count as their nearest end. Bigger is brighter:
-    /// the swell is one shape, not two. The Live Activity's strip draws the same lift (`DotWave.lift`).
     private static func testLouderSwellsTheRow() {
-        func growth(_ dots: [DotWave.Dot]) -> Double { dots.map { $0.radius - DotWave.restRadius }.reduce(0, +) }
-        let levels = [0, 0.25, 0.5, 0.75, 1.0].map { growth(held($0)) }
-        for (a, b) in zip(levels, levels.dropFirst()) {
-            TestSupport.expect(b >= a - 1e-9, "louder is smaller: \(levels)")
-        }
-        TestSupport.expect(levels[4] >= 2 * levels[2], "loud and half look alike: \(levels)")
-        TestSupport.expect(levels[2] > 0, "half a level shows nothing")
-        TestSupport.expect(abs(held(1).map(\.radius).max()! - DotWave.fullRadius) < 0.05, "full level is not the whole swell")
+        let levels = [0, 0.25, 0.5, 0.75, 1.0].map(DotWave.voice)
+        TestSupport.expectEqual(levels, levels.sorted())
+        TestSupport.expect(levels[4] >= 2 * levels[2] && levels[2] > 0, "loud and quiet sound alike")
         TestSupport.expectEqual(held(3), held(1))
-        // The same word said quietly and loudly, at the same place in the row: the loud one's dots are clearly larger.
-        func word(_ level: Double) -> [DotWave.Dot] {
-            DotWave.dots(trace: trace(until: 1) { $0 >= 0.6 && $0 < 0.8 ? level : 0 }, now: 1, width: width, height: height)
+        func extent(_ level: Double) -> Double {
+            held(level).map { abs($0.y - height / 2) }.max() ?? 0
         }
-        let quiet = word(0.5), loudWord = word(1), row = loudWord
-        TestSupport.expect(growth(loudWord) > 2 * growth(quiet) && growth(quiet) > 0,
-                           "loud and quiet words look alike: \(quiet.map(\.radius)) vs \(loudWord.map(\.radius))")
-        for dots in [held(1), row] {
-            for (index, dot) in dots.enumerated() {
-                let largest = dots.max { $0.radius < $1.radius }!
-                TestSupport.expectEqual(largest.brightness, dots.map(\.brightness).max()!)
-                TestSupport.expect(dot.brightness <= 1 && dot.radius <= DotWave.fullRadius + 1e-9, "dot \(index) overflows")
-            }
-        }
+        TestSupport.expect(extent(1) > extent(0.5) && extent(0.5) > extent(0), "the ribbon ignores loudness")
         // The Live Activity's still strip has the wave's lift: a few pulses, resting at the left end.
         let strip = (0 ... 24).map { DotWave.stillLift(at: Double($0) / 24) }
         TestSupport.expect(strip.first! < 0.05, "the strip's left end swells")
@@ -134,37 +105,28 @@ enum DictationIslandTests {
         TestSupport.expect(peaks.count >= 2, "the still strip is one smooth hump, not a voice: \(strip)")
     }
 
-    /// The row's shape is the voice's own, not a fixed sine. It shows the last `DotWave.span` seconds of the voice, the
-    /// newest beside the mark's dot at the right; what was said moves left as it ages and leaves the row after `span`.
-    /// The row rises out of the line at the left. A syllable crosses the row in about 0.75 s, while the shimmer keeps
-    /// its 1.1 s sweep: the recording island is wider than the wait's pill, so at the shimmer's pace the wave reads
-    /// slower than it.
+    /// Track the centre of the moving part of a single pulse as it crosses the resting row.
     private static func testTheRowIsTheVoiceMovingLeft() {
-        TestSupport.expect(abs(DotWave.span - 0.75) <= 0.05, "a syllable takes \(DotWave.span) s to cross the row")
-        TestSupport.expect(DotWave.span < DotWave.shimmerPeriod, "the wave is no faster than the shimmer")
+        TestSupport.expectEqual(DotWave.span, 0.75)
         TestSupport.expectEqual(DotWave.shimmerPeriod, 1.1)
-        // One syllable at 0.2 s, then silence.
-        func syllable(until now: Double) -> DotWave.Trace { trace(until: now) { $0 >= 0.2 && $0 < 0.32 ? 1 : 0 } }
-        func peak(at now: Double) -> Double {
-            let dots = DotWave.dots(trace: syllable(until: now), now: now, width: width, height: height)
-            let largest = dots.max { $0.radius < $1.radius }!
-            return largest.radius > DotWave.restRadius + 0.3 ? largest.x : -1
+        let box = CGRect(x: 0, y: 0, width: width, height: height)
+        func pulse(_ now: Double, mirrored: Bool = false) -> [DotWave.Dot] {
+            let input = trace(until: now) { (0.3 ... 0.4).contains($0) ? 1 : 0 }
+            return SpeakingRibbon.dots(in: box, trace: input, now: now, mirrored: mirrored)
         }
-        let early = peak(at: 0.45), later = peak(at: 0.8)
-        TestSupport.expect(early > 0 && later > 0, "the syllable does not show: \(early), \(later)")
-        TestSupport.expect(early > later + 10, "the syllable does not move left: \(early) then \(later)")
-        // Its speed: across the row in `span`.
-        let rowLength = DotWave.dots(level: 0, width: width, height: height).map(\.x).max()!
-            - DotWave.dots(level: 0, width: width, height: height).map(\.x).min()!
-        let speed = (early - later) / 0.35
-        TestSupport.expect(abs(speed - rowLength / DotWave.span) < rowLength / DotWave.span * 0.35, "speed \(speed) pt/s")
-        TestSupport.expect(peak(at: 0.26 + DotWave.span + 0.25) < 0, "the syllable never leaves the row")
-        // The left end rises out of the line: it never takes the voice's full height.
-        let loud = held(1)
-        TestSupport.expect(loud.first!.radius - DotWave.restRadius < (DotWave.fullRadius - DotWave.restRadius) / 2, "the left end swells")
-        // The same trace and moment draw the same dots.
-        TestSupport.expectEqual(DotWave.dots(trace: syllable(until: 0.5), now: 0.5, width: width, height: height),
-                                DotWave.dots(trace: syllable(until: 0.5), now: 0.5, width: width, height: height))
+        for mirrored in [false, true] {
+            func center(_ now: Double) -> Double {
+                let xs = pulse(now, mirrored: mirrored).filter { abs($0.y - box.midY) > 0.25 }.map(\.x)
+                TestSupport.expect(!xs.isEmpty, "missing pulse")
+                return (xs.min()! + xs.max()!) / 2
+            }
+            let distance = (center(0.65) - center(0.95)) * (mirrored ? -1 : 1)
+            let rest = SpeakingRibbon.rest(in: box, mirrored: mirrored)
+            let expected = abs(rest.last!.x - rest.first!.x) * 0.3 / DotWave.span
+            TestSupport.expect(abs(distance - expected) < expected * 0.35, "wrong direction or speed")
+            TestSupport.expectEqual(pulse(1.8, mirrored: mirrored), rest)
+        }
+        TestSupport.expectEqual(pulse(0.5), pulse(0.5))
     }
 
     /// Syllables read as distinct pulses. The level follows the input quickly up (most of a jump within 50 ms) and
@@ -195,7 +157,7 @@ enum DictationIslandTests {
             let sample = (t * 10).rounded(.down) / 10
             return (sample >= 0.2 && sample < 0.3) || (sample >= 0.5 && sample < 0.6) ? 1 : 0.05
         }
-        let lifts = (0 ... 40).map { DotWave.lift(at: 1 - Double($0) / 40 * 0.9, trace: twoSyllables, now: 0.75) }
+        let lifts = (0 ... 40).map { DotWave.voice(twoSyllables.level(age: Double($0) / 60, now: 0.75)) }
         let first = lifts.firstIndex { $0 > 0.35 }, dips = lifts.indices.filter { index in
             index > 0 && index < lifts.count - 1 && lifts[index] < lifts[index - 1] && lifts[index] <= lifts[index + 1]
         }
@@ -203,30 +165,13 @@ enum DictationIslandTests {
         TestSupport.expect(dips.contains { lifts[$0] < 0.6 * (lifts.max() ?? 0) }, "two syllables blur into one: \(lifts)")
     }
 
-    /// No jaggedness or flicker: levels that arrive ten times a second (a step each 0.1 s) draw a row whose neighbours
-    /// differ by less than half the swell, and no dot changes size by more than a tenth of the swell from one 60 Hz frame
-    /// to the next.
     private static func testTenLevelsASecondLookContinuous() {
-        func steps(until now: Double) -> DotWave.Trace {
-            trace(until: now) { t in
-                let sample = (t * 10).rounded(.down)
-                return sample.truncatingRemainder(dividingBy: 3) == 0 ? 1 : 0.2
-            }
+        let input = trace(until: 2) { t in
+            (t * 10).rounded(.down).truncatingRemainder(dividingBy: 3) == 0 ? 1 : 0.2
         }
-        let swell = DotWave.fullRadius - DotWave.restRadius
-        var previous: [DotWave.Dot]?
-        for frame in 0 ..< 60 {
-            let now = 1.2 + Double(frame) / 60
-            let dots = DotWave.dots(trace: steps(until: now), now: now, width: width, height: height)
-            for (a, b) in zip(dots, dots.dropFirst()) {
-                TestSupport.expect(abs(a.radius - b.radius) < swell / 2, "a jagged step at \(now)")
-            }
-            if let previous {
-                for (a, b) in zip(previous, dots) {
-                    TestSupport.expect(abs(a.radius - b.radius) <= swell / 10 + 1e-9, "a dot jumps at \(now): \(a.radius) to \(b.radius)")
-                }
-            }
-            previous = dots
+        let levels = (0 ... 45).map { input.level(age: Double($0) / 60 + DotWave.readDelay, now: 2) }
+        for (a, b) in zip(levels, levels.dropFirst()) {
+            TestSupport.expect(abs(a - b) <= 0.1, "a level jumps between frames")
         }
     }
 
@@ -250,7 +195,7 @@ enum DictationIslandTests {
         let loud = trace(until: 1) { _ in 1 }
         for (w, h) in [(180.0, 24.0), (90, 20), (56, 24), (40, 12)] {
             for level in [0, 0.4, 1, 7, -1, .nan, .infinity] {
-                let dots = held(level, width: w, height: h) + DotWave.dots(trace: loud, now: 1, width: w, height: h)
+                let dots = held(level, width: w, height: h) + SpeakingRibbon.dots(in: CGRect(x: 0, y: 0, width: w, height: h), trace: loud, now: 1)
                     + [DotWave.markDot(level: level, width: w, height: h)]
                 for dot in dots {
                     TestSupport.expect(dot.x - dot.radius >= -1e-9 && dot.x + dot.radius <= w + 1e-9
@@ -265,7 +210,7 @@ enum DictationIslandTests {
         var odd = DotWave.Trace()
         for (level, time) in [(0.5, 0.0), (.nan, 0.1), (2, 0.05), (0.5, .nan), (1, 0.2)] { odd.record(level, at: time) }
         for now in [0.2, -1, .nan, 1e9] {
-            let lift = DotWave.lift(at: 0.9, trace: odd, now: now)
+            let lift = odd.level(age: 0.1, now: now)
             TestSupport.expect(lift.isFinite && lift >= 0 && lift <= 1, "a bad trace lifts \(lift) at \(now)")
         }
     }

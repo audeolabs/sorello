@@ -229,7 +229,7 @@ final class PillContent {
     /// The wave and its aurora dot in its box, for the voice in `trace` at `now`.
     func drawWave(_ scene: PillScene, trace: DotWave.Trace, level: Double, now: Double, view: PillView) {
         guard let box = scene.layout.leading else { return }
-        let strip = box.insetBy(dx: 0, dy: max(0, (box.height - 26) / 2))
+        let strip = PillDots.waveBox(in: box)
         let wave = PillDots.wave(in: strip, trace: trace, now: now, level: level, still: view.reduceMotion)
         ribbon.frame = Self.plane(strip)
         raster.update(ribbon, dots: wave.dots, in: strip, scale: max(2, view.scale))

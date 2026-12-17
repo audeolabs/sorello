@@ -1,3 +1,4 @@
+import CoreGraphics
 import DesignCore
 import Foundation
 import Testing
@@ -9,7 +10,8 @@ import Testing
 
     /// A voice held at `level` for the whole row.
     static func held(_ level: Double, width: Double = width, height: Double = height) -> [DotWave.Dot] {
-        DotWave.dots(level: level, width: width, height: height)
+        PillDots.wave(in: CGRect(x: 0, y: 0, width: width, height: height), trace: .init(), now: 0,
+                      level: level, still: true).dots
     }
 
     /// A trace of the voice as the pill records it, one level a frame at 60 frames a second: `level(t)` for t seconds
@@ -24,29 +26,11 @@ import Testing
         return trace
     }
 
-    /// The wave is one row of dots along the middle line, evenly spaced, with no dim field around it, and its dots
-    /// never touch, however loud.
-    @Test func waveIsOneRowOfDots() {
-        let speech = Self.trace(until: 2) { 0.5 + 0.5 * sin($0 * 9) }
-        for dots in [Self.held(0), Self.held(0.5), Self.held(1),
-                     DotWave.dots(trace: speech, now: 2, width: Self.width, height: Self.height)] {
-            #expect(dots.count >= 10)
-            #expect(dots.allSatisfy { abs($0.y - Self.height / 2) < 1e-9 })
-            #expect(dots.allSatisfy { $0.brightness >= DotWave.restBrightness - 1e-9 })
-            for (a, b) in zip(dots, dots.dropFirst()) {
-                #expect(abs(b.x - a.x - DotWave.pitch) < 1e-9, "uneven spacing")
-                #expect(b.x - a.x > a.radius + b.radius + 0.3, "dots touch")
-            }
-        }
-    }
-
-    /// The numbers the iPhone's island settled on: 6.2 pt apart, 1.4 to 2.85 pt radius, half to full brightness, the
-    /// aurora dot 2.55 pt swelling by 35%, 0.75 s of voice, a 1.1 s sweep, at most 60 frames a second.
+    /// Dimensions shared with the keyboard for the resting dots, shimmer and recording indicator.
     @Test func keepsTheIslandsNumbers() {
         #expect(DotWave.pitch == 6.2)
         #expect(DotWave.restRadius == 1.4)
         #expect(DotWave.fullRadius == 2.85)
-        #expect(DotWave.restBrightness == 0.5)
         #expect(DotWave.markRadius == 2.55)
         #expect(DotWave.markGrowth == 0.35)
         #expect(DotWave.span == 0.75)
@@ -56,67 +40,28 @@ import Testing
         #expect(DotWave.fullRadius >= DotWave.restRadius * 2)
     }
 
-    /// In silence the row rests: every dot the same size and brightness. A row that has heard nothing for its whole
-    /// span is silent again, however loud it was before.
-    @Test func silenceIsAFlatRowOfDots() {
-        for level in [0, -2, .nan] {
-            let dots = Self.held(level)
-            #expect(!dots.isEmpty)
-            #expect(dots.allSatisfy { abs($0.radius - DotWave.restRadius) < 1e-9 })
-            #expect(dots.allSatisfy { abs($0.brightness - DotWave.restBrightness) < 1e-9 })
+    @Test func silenceReturnsToTheRestingStrand() {
+        let rest = Self.held(0)
+        #expect(!rest.isEmpty)
+        #expect(Self.held(-2) == rest)
+        #expect(Self.held(.nan) == rest)
+        let after = Self.trace(until: 3) { $0 < 1 ? 1 : 0 }
+        let box = CGRect(x: 0, y: 0, width: Self.width, height: Self.height)
+        for trace in [after, DotWave.Trace()] {
+            #expect(PillDots.wave(in: box, trace: trace, now: 3, level: 0, still: false).dots == rest)
         }
-        let afterwards = Self.trace(until: 3) { $0 < 1 ? 1 : 0 }
-        let dots = DotWave.dots(trace: afterwards, now: 3, width: Self.width, height: Self.height)
-        #expect(dots.allSatisfy { abs($0.radius - DotWave.restRadius) < 0.01 })
-        #expect(DotWave.dots(trace: DotWave.Trace(), now: 5, width: Self.width, height: Self.height)
-            .allSatisfy { abs($0.radius - DotWave.restRadius) < 1e-9 })
     }
 
-    /// Loud and quiet look clearly different: a voice held loud swells the row at least twice as much as one held at
-    /// half, full level is the whole swell, and bigger is brighter.
-    @Test func louderSwellsTheRow() throws {
-        func growth(_ dots: [DotWave.Dot]) -> Double { dots.map { $0.radius - DotWave.restRadius }.reduce(0, +) }
-        let levels = [0, 0.25, 0.5, 0.75, 1.0].map { growth(Self.held($0)) }
-        for (a, b) in zip(levels, levels.dropFirst()) { #expect(b >= a - 1e-9) }
-        #expect(levels[4] >= 2 * levels[2])
-        #expect(levels[2] > 0)
-        let fullest = try #require(Self.held(1).map(\.radius).max())
-        #expect(abs(fullest - DotWave.fullRadius) < 0.05)
+    @Test func theRibbonRespondsToLoudness() {
+        let levels = [0, 0.25, 0.5, 0.75, 1.0].map(DotWave.voice)
+        #expect(levels == levels.sorted())
+        #expect(levels[4] >= 2 * levels[2] && levels[2] > 0)
         #expect(Self.held(3) == Self.held(1))
-        func word(_ level: Double) -> [DotWave.Dot] {
-            DotWave.dots(trace: Self.trace(until: 1) { $0 >= 0.6 && $0 < 0.8 ? level : 0 }, now: 1, width: Self.width,
-                         height: Self.height)
+        func height(_ level: Double) -> Double {
+            Self.held(level).map { abs($0.y - Self.height / 2) }.max() ?? 0
         }
-        let quiet = word(0.5), loud = word(1)
-        #expect(growth(loud) > 2 * growth(quiet) && growth(quiet) > 0)
-        for dots in [Self.held(1), loud] {
-            let largest = try #require(dots.max { $0.radius < $1.radius })
-            #expect(largest.brightness == dots.map(\.brightness).max())
-            #expect(dots.allSatisfy { $0.brightness <= 1 && $0.radius <= DotWave.fullRadius + 1e-9 })
-        }
-    }
-
-    /// The row's shape is the voice's own: the last `span` seconds, the newest beside the aurora dot; what was said
-    /// moves away as it ages, crosses the row in about `span` and leaves it. The far end rises out of the line.
-    @Test func theRowIsTheVoiceMovingAway() throws {
-        func syllable(until now: Double) -> DotWave.Trace { Self.trace(until: now) { $0 >= 0.2 && $0 < 0.32 ? 1 : 0 } }
-        func peak(at now: Double) -> Double {
-            let dots = DotWave.dots(trace: syllable(until: now), now: now, width: Self.width, height: Self.height)
-            guard let largest = dots.max(by: { $0.radius < $1.radius }) else { return -1 }
-            return largest.radius > DotWave.restRadius + 0.3 ? largest.x : -1
-        }
-        let early = peak(at: 0.45), later = peak(at: 0.8)
-        #expect(early > 0 && later > 0)
-        #expect(early > later + 10)
-        let row = Self.held(0).map(\.x)
-        let length = try #require(row.max()) - (try #require(row.min()))
-        let speed = (early - later) / 0.35
-        #expect(abs(speed - length / DotWave.span) < length / DotWave.span * 0.35)
-        #expect(peak(at: 0.26 + DotWave.span + 0.25) < 0)
-        let loud = try #require(Self.held(1).first)
-        #expect(loud.radius - DotWave.restRadius < (DotWave.fullRadius - DotWave.restRadius) / 2)
-        #expect(DotWave.dots(trace: syllable(until: 0.5), now: 0.5, width: Self.width, height: Self.height)
-            == DotWave.dots(trace: syllable(until: 0.5), now: 0.5, width: Self.width, height: Self.height))
+        #expect(height(1) > height(0.5))
+        #expect(height(0.5) > height(0))
     }
 
     /// Syllables read as distinct pulses: the level rises most of a jump within 50 ms and falls under a fifth within
@@ -143,7 +88,7 @@ import Testing
             let sample = (t * 10).rounded(.down) / 10
             return (sample >= 0.2 && sample < 0.3) || (sample >= 0.5 && sample < 0.6) ? 1 : 0.05
         }
-        let lifts = (0 ... 40).map { DotWave.lift(at: 1 - Double($0) / 40 * 0.9, trace: twoSyllables, now: 0.75) }
+        let lifts = (0 ... 40).map { DotWave.voice(twoSyllables.level(age: Double($0) / 60, now: 0.75)) }
         let dips = lifts.indices.filter { i in
             i > 0 && i < lifts.count - 1 && lifts[i] < lifts[i - 1] && lifts[i] <= lifts[i + 1]
         }
@@ -151,25 +96,13 @@ import Testing
         #expect(dips.contains { lifts[$0] < 0.6 * (lifts.max() ?? 0) })
     }
 
-    /// Levels that arrive ten times a second draw a row whose neighbours differ by less than half the swell, and no
-    /// dot changes size by more than a tenth of the swell from one 60 Hz frame to the next.
+    /// The smoothed level changes continuously even with only ten microphone samples per second.
     @Test func tenLevelsASecondLookContinuous() {
-        func steps(until now: Double) -> DotWave.Trace {
-            Self.trace(until: now) { t in
-                (t * 10).rounded(.down).truncatingRemainder(dividingBy: 3) == 0 ? 1 : 0.2
-            }
+        let trace = Self.trace(until: 2) { t in
+            (t * 10).rounded(.down).truncatingRemainder(dividingBy: 3) == 0 ? 1 : 0.2
         }
-        let swell = DotWave.fullRadius - DotWave.restRadius
-        var previous: [DotWave.Dot]?
-        for frame in 0 ..< 60 {
-            let now = 1.2 + Double(frame) / 60
-            let dots = DotWave.dots(trace: steps(until: now), now: now, width: Self.width, height: Self.height)
-            for (a, b) in zip(dots, dots.dropFirst()) { #expect(abs(a.radius - b.radius) < swell / 2) }
-            if let previous {
-                for (a, b) in zip(previous, dots) { #expect(abs(a.radius - b.radius) <= swell / 10 + 1e-9) }
-            }
-            previous = dots
-        }
+        let levels = (0 ... 45).map { trace.level(age: Double($0) / 60 + DotWave.readDelay, now: 2) }
+        for (a, b) in zip(levels, levels.dropFirst()) { #expect(abs(a - b) <= 0.1) }
     }
 
     /// The row comes to rest in the aurora dot at the right: on the middle line past the row, inside the box,
@@ -192,7 +125,9 @@ import Testing
         let loud = Self.trace(until: 1) { _ in 1 }
         for (w, h) in [(180.0, 24.0), (90, 20), (56, 24), (40, 12)] {
             for level in [0, 0.4, 1, 7, -1, .nan, .infinity] {
-                let dots = Self.held(level, width: w, height: h) + DotWave.dots(trace: loud, now: 1, width: w, height: h)
+                let moving = PillDots.wave(in: CGRect(x: 0, y: 0, width: w, height: h), trace: loud,
+                                           now: 1, level: level, still: false)
+                let dots = Self.held(level, width: w, height: h) + moving.dots
                     + [DotWave.markDot(level: level, width: w, height: h)]
                 for dot in dots {
                     #expect(dot.x - dot.radius >= -1e-9 && dot.x + dot.radius <= w + 1e-9
@@ -206,7 +141,7 @@ import Testing
         var odd = DotWave.Trace()
         for (level, time) in [(0.5, 0.0), (.nan, 0.1), (2, 0.05), (0.5, .nan), (1, 0.2)] { odd.record(level, at: time) }
         for now in [0.2, -1, .nan, 1e9] {
-            let lift = DotWave.lift(at: 0.9, trace: odd, now: now)
+            let lift = odd.level(age: 0.1, now: now)
             #expect(lift.isFinite && lift >= 0 && lift <= 1)
         }
     }

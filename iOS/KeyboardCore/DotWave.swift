@@ -1,6 +1,6 @@
 import Foundation
 
-/// Meter, trace, coarse row and shimmer. SpeakingRibbon uses the row as anchors and the trace for its folds.
+/// The level meter, trace and recording indicator for SpeakingRibbon, and the wait's shimmer.
 enum DotWave {
     /// One dot, in the box's points: its centre, radius, and brightness from 0 (unlit) to 1.
     struct Dot: Equatable, Sendable {
@@ -12,7 +12,7 @@ enum DotWave {
         var tint = 0.0
     }
 
-    /// The distance between neighbouring dots, in points.
+    /// The distance between neighbouring shimmer dots, in points.
     static let pitch = 6.2
     /// A dot at rest: its radius and brightness (a calm line, not a texture).
     static let restRadius = 1.4
@@ -43,19 +43,16 @@ enum DotWave {
         return pow(max(level - 0.15, 0) / 0.85, 1.5)
     }
 
-    /// The row's dots' x positions in a box, leaving `trailing` points at the right; centred, a pitch apart, with room for
+    /// The shimmer dots' x positions in a box, centred a pitch apart, with room for
     /// the largest dot at each end. Empty without room for three dots or for the largest dot's height.
-    private static func row(width: Double, height: Double, trailing: Double) -> [Double] {
+    private static func row(width: Double, height: Double) -> [Double] {
         let margin = fullRadius
-        let span = width - trailing - 2 * margin
-        guard height >= 2 * fullRadius, span >= 2 * pitch else { return [] }
+        let span = width - 2 * margin
+        guard height >= 2 * fullRadius, span.isFinite, span >= 2 * pitch else { return [] }
         let columns = Int((span / pitch).rounded(.down))
         let minX = margin + (span - Double(columns) * pitch) / 2
         return (0 ... columns).map { minX + Double($0) * pitch }
     }
-
-    /// The room the mark's dot takes at the row's right: its widest, and a gap.
-    private static let markRoom = 2 * markRadius * (1 + markGrowth) + pitch * 0.9
 
     /// How far the row lets the voice lift the dot `u` of the way along it (0 at the left end, 1 at the right): none at
     /// the left end, so the voice rises out of the line there, all of it from a little past the middle, a little less
@@ -68,51 +65,15 @@ enum DotWave {
         return smooth(0, 0.6, u) * (1 - 0.2 * smooth(0.85, 1, u))
     }
 
-    /// How far the voice lifts the dot `u` of the way along the row, 0 at rest and 1 at the top of the swell, where
-    /// `levelAt(age)` is the level heard `age` seconds ago: the dot at `u` shows what was said `(1 - u) * span` ago.
-    static func lift(at u: Double, levelAt: (Double) -> Double) -> Double {
-        let u = u.isFinite ? min(max(u, 0), 1) : 0
-        let lift = voice(levelAt((1 - u) * span)) * envelope(u)
-        return lift.isFinite ? min(max(lift, 0), 1) : 0
-    }
-
-    /// The lift for the voice in `trace` at the moment `now`.
-    static func lift(at u: Double, trace: Trace, now: Double) -> Double {
-        lift(at: u) { trace.level(age: $0 + readDelay, now: now) }
-    }
-
-    /// The wave's dots in a `width` by `height` box for the voice `levelAt(age)` (as `lift`). No room, no dots.
-    static func dots(width: Double, height: Double, levelAt: (Double) -> Double) -> [Dot] {
-        let xs = row(width: width, height: height, trailing: markRoom)
-        guard xs.count > 1 else { return [] }
-        let first = xs.first!, length = xs.last! - first
-        return xs.map { x in
-            let lift = lift(at: (x - first) / length, levelAt: levelAt)
-            return Dot(x: x, y: height / 2, radius: restRadius + (fullRadius - restRadius) * lift,
-                       brightness: restBrightness + (1 - restBrightness) * lift)
-        }
-    }
-
-    /// The wave's dots for the voice in `trace` at the moment `now`.
-    static func dots(trace: Trace, now: Double, width: Double, height: Double) -> [Dot] {
-        dots(width: width, height: height) { trace.level(age: $0 + readDelay, now: now) }
-    }
-
-    /// The wave's dots for a voice held at `level` for the whole row (with Reduce Motion, the row stands still at each
-    /// level).
-    static func dots(level: Double, width: Double, height: Double) -> [Dot] {
-        dots(width: width, height: height) { _ in level }
-    }
-
     /// An invented moment of speech for the Live Activity's still strip, which cannot animate: three words of different
     /// loudness, newest last, at fractions of the row's `span`.
     private static let stillVoice: [(age: Double, level: Double)] = [(0.11, 0.95), (0.38, 0.7), (0.71, 0.85)]
 
     /// The Live Activity's strip while recording: the lift at `u` for `stillVoice`, each word a soft pulse.
     static func stillLift(at u: Double) -> Double {
-        lift(at: u) { age in
-            stillVoice.map { $0.level * exp(-pow((age / span - $0.age) / 0.08, 2)) }.max() ?? 0
-        }
+        let u = u.isFinite ? min(max(u, 0), 1) : 0
+        let level = stillVoice.map { $0.level * exp(-pow((1 - u - $0.age) / 0.08, 2)) }.max() ?? 0
+        return voice(level) * envelope(u)
     }
 
     /// How bright the shimmer's spot makes the dot `u` of the way along a row whose spot is at `sweep` (as `shimmer`):
@@ -133,7 +94,7 @@ enum DotWave {
     /// The wait's shimmer, the wave's row at rest with a brighter, larger spot centred `sweep` of the way along it (0 at
     /// the left end, 1 at the right; outside that it is entering or leaving).
     static func shimmer(sweep: Double, width: Double, height: Double) -> [Dot] {
-        let xs = row(width: width, height: height, trailing: 0)
+        let xs = row(width: width, height: height)
         guard xs.count > 1 else { return [] }
         let first = xs.first!, length = xs.last! - first
         let spread = max(0.22, pitch / length)

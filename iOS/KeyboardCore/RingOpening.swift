@@ -3,7 +3,7 @@ import Foundation
 /// The opening (ARCHITECTURE.md, "Keyboard look", "The opening"): when a dictation starts, Start's ring mark opens into
 /// the recording's row of dots. The ring's eight dots are beads on one string with the state dot at its head, and as
 /// the progress goes from 0 to 1 (over `duration`, eased in and out) the string goes from the ring, dot for dot as Start
-/// draws it, to the wave's row, dot for dot as `DotWave` draws it: the state dot becomes the dot the wave settles into,
+/// draws it, to the wave's row, dot for dot as `SpeakingRibbon` draws it: the state dot becomes the dot the wave settles into,
 /// and the white dots the seven of the row nearest it. The string is a row, a run-out and a dip. The row lies along a
 /// level that lifts from the ring's bottom to the row's own line. At first the ring turns in place, so its dots run out
 /// of its bottom and away along the row; the state dot comes over its top and down to the row's end, and what is left
@@ -41,8 +41,6 @@ enum RingOpening {
         var rowLevel: Double
         /// The dip at this moment: the circle what is left of the ring hangs on, the state dot on it.
         var dip: Dip
-        /// Zero for the unchanged ring, including the fallback when the row is too short to open.
-        fileprivate var progress = 0.0
     }
 
     /// A circle: its centre and radius.
@@ -103,22 +101,20 @@ enum RingOpening {
         if progress >= 1 {
             // Pulled flat: the dip's widest circle, its bottom at the state dot.
             let radius = ringFrame.dip.radius * (1 + widening)
-            return Frame(stateDot: mark, dots: row, rowLevel: mark.y, dip: Dip(x: mark.x, y: mark.y - radius, radius: radius),
-                         progress: 1)
+            return Frame(stateDot: mark, dots: row, rowLevel: mark.y, dip: Dip(x: mark.x, y: mark.y - radius, radius: radius))
         }
         guard applies(rowCount: row.count) else { return ringFrame }
         // Worked right-handed: mirrored, x is negated on the way in and on the way out.
         let flip: Double = mirrored ? -1 : 1
         let flippedBox = mirrored ? KeyRect(x: -box.maxX, y: box.y, width: box.width, height: box.height) : box
         func flipped(_ dot: DotWave.Dot) -> DotWave.Dot {
-            DotWave.Dot(x: flip * dot.x, y: dot.y, radius: dot.radius, brightness: dot.brightness)
+            DotWave.Dot(x: flip * dot.x, y: dot.y, radius: dot.radius, brightness: dot.brightness, tint: dot.tint)
         }
         var frame = rightHanded(ring: flippedBox, row: row.map(flipped), mark: flipped(mark), progress: progress,
                                 stateStrength: stateStrength)
         frame.stateDot = flipped(frame.stateDot)
         frame.dots = frame.dots.map(flipped)
         frame.dip.x *= flip
-        frame.progress = progress
         guard progress <= 0 else { return frame }
         // At its first moment the string is the ring exactly; the dots that join later are there, unseen.
         frame.stateDot = ringFrame.stateDot
@@ -182,7 +178,6 @@ enum RingOpening {
         let rowGaps = row.map { mark.x - $0.x }
         let whiteCount = RingMark.whiteCount
         let lastWhite = lerp(Double(whiteCount) * ringStep, rowGaps[whiteCount - 1], spread)
-        let joining = max(0, (e - 0.45) / 0.55)
         var dots: [DotWave.Dot] = []
         dots.reserveCapacity(row.count)
         for (index, target) in row.enumerated() {
@@ -190,11 +185,14 @@ enum RingOpening {
                 let point = at(lerp(Double(index + 1) * ringStep, rowGaps[index], spread))
                 dots.append(DotWave.Dot(x: point.x, y: point.y,
                                         radius: lerp(RingMark.whiteRadius * scale, target.radius, e),
-                                        brightness: lerp(RingMark.whiteStrength, target.brightness, e)))
+                                        brightness: lerp(RingMark.whiteStrength, target.brightness, e), tint: target.tint * e))
             } else {
                 // A dot the row has and the ring has not joins on behind the ring's last, so the row never gaps.
                 let point = at(lastWhite + rowGaps[index] - rowGaps[whiteCount - 1])
-                dots.append(DotWave.Dot(x: point.x, y: point.y, radius: target.radius, brightness: target.brightness * joining))
+                let delay = 0.32 * Double(index - whiteCount) / Double(row.count - whiteCount)
+                let joining = smooth((e - 0.45 - delay) / (0.55 - delay))
+                dots.append(DotWave.Dot(x: point.x, y: point.y, radius: target.radius,
+                                        brightness: target.brightness * joining, tint: target.tint * e))
             }
         }
         let head = at(0)
@@ -245,55 +243,5 @@ enum RingOpening {
             let a = points[index], b = points[index + 1]
             return (a.x + (b.x - a.x) * w, a.y + (b.y - a.y) * w)
         }
-    }
-}
-
-extension RingOpening.Frame {
-    /// The ring's original dots follow the opening's string. Subdivide each interval twice, starting near the
-    /// state dot, so the last frame has exactly the resting ribbon's pitch, colour and weight.
-    var ribbon: [DotWave.Dot] {
-        guard progress > 0, let first = dots.first, dots.count > 1 else { return dots }
-        let count = dots.count * 4
-        var strand: [DotWave.Dot] = []
-        strand.reserveCapacity(count + 1)
-        let spacing = SpeakingRibbon.spacing
-        let distance = hypot(first.x - stateDot.x, first.y - stateDot.y)
-        // Make room for one more interval between the flattening dip and the mark.
-        for j in (1 ... 4).reversed() where distance > 0 {
-            let offset = Double(j) * spacing
-            let room = SpeakingRibbon.smooth((distance - offset - 3.25) / 1.1)
-            let fade = SpeakingRibbon.smooth((progress - 0.693 - 0.019 * Double(j)) / 0.196)
-            guard room * fade > 0 else { continue }
-            let u = 1 - Double(4 - j) / Double(count)
-            let f = offset / distance
-            strand.append(DotWave.Dot(x: first.x + f * (stateDot.x - first.x), y: first.y + f * (stateDot.y - first.y),
-                                      radius: SpeakingRibbon.radius, brightness: SpeakingRibbon.brightness(u) * room * fade,
-                                      tint: SpeakingRibbon.tint(u)))
-        }
-        for k in 0 ... count - 4 {
-            let i = min(k / 4, dots.count - 2)
-            let v = Double(k) / 4 - Double(i), u = 1 - Double(k + 4) / Double(count)
-            let a = dots[i], b = dots[i + 1]
-            let p = progress - 0.15 * Double(k) / Double(count - 4)
-            let half = SpeakingRibbon.smooth((p - 0.39) / 0.205)
-            let fine = SpeakingRibbon.smooth((p - 0.605) / 0.219)
-            let opacity = k % 4 == 0 ? 1 : (k % 4 == 2 ? half : fine)
-            guard opacity > 0 else { continue }
-            func mix(_ x: Double, _ y: Double, _ t: Double) -> Double { x + (y - x) * t }
-            // Follow the curve around the dip, including when only part of it is flat.
-            func position(_ axis: KeyPath<DotWave.Dot, Double>) -> Double {
-                let x = a[keyPath: axis], y = b[keyPath: axis]
-                let before = i > 0 ? dots[i - 1][keyPath: axis] : 2 * x - y
-                let after = i + 2 < dots.count ? dots[i + 2][keyPath: axis] : 2 * y - x
-                let m = (y - before) / 2, n = (after - x) / 2
-                return mix(x, y, v * v * (3 - 2 * v)) + v * (1 - v) * ((1 - v) * m - v * n)
-            }
-            let base = k % 4 == 0 ? mix(a.radius, b.radius, v) : 0.45
-            let radius = mix(mix(base, 0.87, half), SpeakingRibbon.radius, fine)
-            let strength = mix(mix(a.brightness, b.brightness, v), SpeakingRibbon.brightness(u), fine)
-            strand.append(DotWave.Dot(x: position(\.x), y: position(\.y), radius: radius,
-                                      brightness: strength * opacity, tint: SpeakingRibbon.tint(u) * fine))
-        }
-        return strand
     }
 }

@@ -2044,7 +2044,7 @@ app. Its only buttons start and stop a voice note (Buttons, below).
   pill, the ring mark (`RingMark`) with its state dot in the phase's accent
   (aurora ready, coral recording, glacier waiting), a coral recording dot
   beside the timer, and a strip of dots in the keyboard wave's form (one row,
-  `DotWave.lift`, `DotWave.glow`): a calm row of equal dots when
+  `DotWave.stillLift`, `DotWave.glow`): a calm row of equal dots when
   ready, the voice's swell while recording, and a glacier glint where the
   wait's shimmer is, in the middle while transcribing (on the left third
   while the model prepares); while recording the strip is one still moment
@@ -3172,10 +3172,10 @@ The highlighted candidate's text reaches 4.5:1 on its pill.
   the string goes from the ring to the wave's calm row:
   - At its first moment the string is the ring, dot for dot as Start draws
     it. The state dot becomes the wave's mark. The seven white dots
-    become the nearest seven anchors of the 6.2 pt row. As the ring opens
-    the anchors shrink and dots fill the gaps in two steps, halves then
-    quarters. The last frame is exactly the fine strand at rest. In an
-    island too narrow for seven anchors, Start hands over to the recording
+    become the nearest seven dots of the resting ribbon. The others
+    join in sequence as the ring opens, with the same size, colour and
+    spacing as the resting ribbon by the last frame. In an
+    island too narrow for seven dots, Start hands over to the recording
     as it does with Reduce Motion.
   - The string is a row, a run-out and a dip. The row lies along a level
     that lifts from the ring's bottom to the island's middle line in the
@@ -3194,11 +3194,10 @@ The highlighted candidate's text reaches 4.5:1 on its pill.
     turns and take the row's by the end (with the square of the eased
     progress), so the last of them is never pushed across the ring's opening
     into the state dot. Their size and strength go from the mark's to the
-    row's at rest. The row's other dots join on behind the seventh, a pitch
-    apart, and brighten over the second half.
-  - Every bead stays inside the island. The original anchors stay apart
-    even while the finer beads fill their gaps, and the
-    state dot moves without a jump.
+    row's at rest. The other dots join behind the seventh at the resting
+    row's spacing and brighten over the second half.
+  - Every bead stays inside the island and clear of its neighbours.
+    The state dot moves without a jump.
   - "Start" leaves by its quick fade as the opening begins, and the stop
     glyph arrives as it did. The time arrives when the recording begins, but
     not before the state dot is over the top of the ring (an eased progress
@@ -3219,12 +3218,16 @@ The highlighted candidate's text reaches 4.5:1 on its pill.
     no dot blinks. Its display link runs for the opening and stops unless
     the wave is live.
 - **The recording wave** shares `SpeakingRibbon` with the Mac pill and
-  the app's `IslandWave`. A single strand of fine dots 1.55 pt apart
-  shades from cool white to aurora. Speech folds it into a ribbon. The
+  the app's `IslandWave`. At rest the dots are 2.8 pt across with gaps of at least
+  1.7 pt. The row shades from cool white to aurora. Speech folds it into a ribbon. The
   newest sound appears beside the separate state dot, which swells with
   the current level. Each fold and its highlight travel left in 0.75 s
-  (`DotWave.span`), mirrored left-handed. Both tips taper and move with
-  the strip. Silence returns it to the level strand.
+  (`DotWave.span`), mirrored left-handed. Both tips move with the strip
+  and keep about half its depth. The dots dim where they overlap at a
+  crest to preserve the shading. One end bows out along the capsule,
+  using 4 pt of the padding. The other curves around the state dot.
+  Both curves mirror left-handed. The opening lands on the same row of circles
+  as silence (`SpeakingRibbon.rest`).
   - The host's meter (`LevelMeter`, `DictationSampleBuffer`) falls in about
     0.2 s (release 0.55 a 100 ms buffer). The window follows the speaker: a
     fixed window (-55 to -12 dBFS, tuned on `say`'s loud voice) leaves a

@@ -15,71 +15,107 @@ extension DotWave.Dot {
 /// Shared by the Mac pill, iPhone keyboard and app. Each cross-section travels with the sound that made it:
 /// its bend, twist and highlight all use the time the sound was heard, never the current frame's phase.
 enum SpeakingRibbon {
-    static let spacing = DotWave.pitch / 4
-    static let radius = 0.625
+    /// Extra drawing room at the capsule end. Resting dots leave it clear.
+    static let overhang = 4.0
+    private static let minimumPitch = 4.5
+    private static let samplesPerGap = 6
 
-    static func smooth(_ value: Double) -> Double {
+    private static func smooth(_ value: Double) -> Double {
         let t = min(1, max(0, value))
         return t * t * (3 - 2 * t)
     }
 
-    static func brightness(_ u: Double) -> Double { 0.52 + 0.2 * smooth(u) }
-    static func tint(_ u: Double) -> Double { smooth((0.83 * u - 0.18) / 0.69) }
+    private static func brightness(_ u: Double) -> Double { 0.66 + 0.09 * smooth(u) }
+    private static func tint(_ u: Double) -> Double { smooth((0.83 * u - 0.18) / 0.69) }
+
+    /// Full-size circles at rest. The opening lands on the same centres used by the live ribbon.
+    static func rest(in box: CGRect, mirrored: Bool = false) -> [DotWave.Dot] {
+        let inset = 2.0 + overhang
+        let trailing = 2 * DotWave.markRadius * (1 + DotWave.markGrowth) + DotWave.restRadius + 2
+        let length = box.width - inset - trailing
+        guard box.height >= 2 * DotWave.fullRadius, let gaps = Int(exactly: floor(length / minimumPitch)),
+              gaps >= 2 else { return [] }
+        return (0 ... gaps).map { i in
+            let u = Double(i) / Double(gaps)
+            let offset = inset + length * u
+            return DotWave.Dot(x: mirrored ? box.maxX - offset : box.minX + offset, y: box.midY,
+                               radius: DotWave.restRadius, brightness: brightness(u), tint: tint(u))
+        }
+    }
 
     /// In screen points, y down. A held level draws the same still fold at any time (Reduce Motion).
     static func dots(in box: CGRect, trace: DotWave.Trace, now: Double, heldLevel: Double? = nil,
                      mirrored: Bool = false) -> [DotWave.Dot] {
-        let row = DotWave.dots(level: 0, width: box.size.width, height: box.size.height)
-        guard let start = row.first, now.isFinite else { return [] }
-        // Four beads per coarse pitch, including one more pitch towards the separate state dot. While speaking,
-        // sample halfway between beads too, so the steepest folds still read as one surface.
-        let count = row.count * 8
+        let row = rest(in: box, mirrored: mirrored)
+        guard let start = row.first, let end = row.last, now.isFinite else { return [] }
+        let held = heldLevel.map(DotWave.voice)
+        if held == 0 { return row }
+        // Resolve each gap into fine samples as the voice reaches it, without moving the resting centres.
+        let count = (row.count - 1) * samplesPerGap
         let step = DotWave.span / Double(count)
         let lag = Int((0.094 / step).rounded())
         let levels = (0 ... count + 2 * lag).map { i in
-            DotWave.voice(heldLevel ?? trace.level(age: Double(i) * step + DotWave.readDelay, now: now))
+            held ?? DotWave.voice(trace.level(age: Double(i) * step + DotWave.readDelay, now: now))
         }
+        guard levels.contains(where: { $0 > 0 }) else { return row }
         var dots = [DotWave.Dot]()
-        dots.reserveCapacity(levels.contains(where: { $0 > 0 }) ? (count + 1) * 11 : count / 2 + 1)
-        let scale = min(1, (box.size.height / 2 - radius) / 11.42)
+        dots.reserveCapacity((count + 1) * 11)
+        let scale = min(1.22, (box.height / 2 - 0.65) / 11.42)
         for j in 0 ... count {
             let u = Double(j) / Double(count), index = count - j
-            let x = start.x + Double(j) * spacing / 2
+            let x = start.x + (end.x - start.x) * u
             let near = levels[index], older = levels[index + lag], tail = levels[index + 2 * lag]
             let active = smooth((near + 0.74 * older + 0.6 * tail) / 0.43)
             let color = tint(u)
+            // The outer quarters follow the capsule and the space around the indicator.
+            // Both arcs bend the same way. Leave the twist in the middle untouched.
+            let leading = 1 - smooth(4 * u)
+            let trailing = 1 - smooth(4 * (1 - u))
             func add(_ dx: Double, _ dy: Double, _ radius: Double, _ opacity: Double) {
                 guard opacity > 0.001 else { return }
-                let px = mirrored ? box.size.width - (x + dx) : x + dx
-                dots.append(DotWave.Dot(x: box.origin.x + px, y: box.origin.y + box.size.height / 2 + dy * scale,
+                let y = dy * scale
+                // Follow a shallow parabola on both sides of the middle line.
+                let bow = y * y / 23
+                let shift = dx * (1 - leading - trailing)
+                    + active * (leading * (bow - overhang - 0.5) + trailing * (bow + 1))
+                dots.append(DotWave.Dot(x: mirrored ? x - shift : x + shift, y: box.midY + y,
                                         radius: radius, brightness: opacity, tint: color))
             }
             guard active > 0 else {
-                if j.isMultiple(of: 2) { add(0, 0, radius, brightness(u)) }
+                if j.isMultiple(of: samplesPerGap) { dots.append(row[j / samplesPerGap]) }
                 continue
             }
-            // Sample just inside the taper. A zero at either end would leave a single bead pinned to the baseline.
-            let power = active * pow(sin(.pi * (0.025 + 0.95 * u)), 0.63)
+            // The tips keep about half the depth of the fold. Taper their travel more sharply
+            // so they still move without reaching the pill edge or the recording indicator.
+            let taper = pow(sin(.pi * (0.025 + 0.95 * u)), 0.63)
+            let travel = active * (0.16 + 0.84 * taper)
+            let depth = active * (0.40 + 0.60 * taper)
             let broad = 0.54 * near + 0.32 * older + 0.14 * tail
             let t = (heldLevel == nil ? now : 0) - Double(index) * step
             let phase = 13.4 * t + 0.95 * sin(4.47 * t + 0.8) + 0.31 * sin(9.3 * t - 0.6)
             let twist = 9.2 * t + 0.84 * sin(5.94 * t) + 1.5
-            let arc = power * ((4.2 + 5 * broad) * sin(phase) + 1.05 * sin(1.64 * phase + 1.9))
-            let span = power * (2.35 + 4.9 * broad)
-            if j.isMultiple(of: 2) { add(0, arc, radius, brightness(u) * (1 - active)) }
-            let fill = j.isMultiple(of: 2) ? 1 : 0.65 * power
+            let arc = travel * ((5.15 + 5 * broad) * sin(phase) + 1.05 * sin(1.64 * phase + 1.9))
+            let span = depth * (3.6 + 4.55 * broad)
+            if j.isMultiple(of: samplesPerGap) {
+                add(0, arc, DotWave.restRadius, brightness(u) * (1 - active))
+            }
+            let fill = j.isMultiple(of: 2) ? 1 : 0.65 * depth
             let light = 1.6 * cos(twist) + 0.32 * sin(phase)
             for k in 0 ... 10 {
                 let v = Double(k) / 10, w = 2 * v - 1
                 let ripple = sin(phase + 3 * v)
                 let bend = w * cos(twist) + 0.54 * (w * w - 0.42) * sin(twist + 0.45) + 0.19 * ripple
                 let y = arc + span * bend
-                let dy = abs(y) < 8 ? y : copysign(8 + 3.42 * tanh((abs(y) - 8) / 3.42), y)
-                let dx = power * (w * 2.45 * sin(twist) + 0.96 * ripple)
+                // Near the height limit the rows crowd together. Reduce their additive light
+                // in proportion to the compression to keep the highlight from turning solid.
+                let compression = abs(y) > 8 ? tanh((abs(y) - 8) / 3.42) : 0
+                let dy = abs(y) <= 8 ? y : copysign(8 + 3.42 * compression, y)
+                let shade = 1 - 0.68 * compression * compression
+                let dx = travel * (w * 2.45 * sin(twist) + 0.96 * ripple)
                 let front = 0.5 + 0.5 * cos(4.9 * v + light)
                 let glint = front * front * front
                 let strength = (0.125 + 0.82 * glint) * (0.65 + 0.35 * broad) * active * fill
-                add(dx, dy, 0.382 + 0.159 * glint, strength)
+                add(dx, dy, 0.415 + 0.175 * glint, strength * shade)
             }
         }
         return dots
