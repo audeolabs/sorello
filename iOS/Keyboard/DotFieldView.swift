@@ -275,7 +275,7 @@ final class DotFieldView: UIView {
                 markDot = frame.stateDot
                 alpha = 1 + (alpha - 1) * RingOpening.eased(progress)
             } else {
-                strand = SpeakingRibbon.dots(in: box, trace: trace, now: now, heldLevel: moving ? nil : shown,
+                strand = SpeakingRibbon.dots(.phone, in: box, trace: trace, now: now, heldLevel: moving ? nil : shown,
                                              mirrored: mirrored)
                 if !strand.isEmpty { markDot = place(DotWave.markDot(level: shown, width: width, height: height)) }
             }
