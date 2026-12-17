@@ -91,7 +91,7 @@ enum RingOpeningTests {
             let first = scene.frame(0)
             TestSupport.expectEqual(first.dots.filter { $0.brightness > 0 }, Array(first.dots.prefix(7)))
             let b = scene.waveBox
-            let rest = SpeakingRibbon.dots(in: CGRect(x: b.x, y: b.y, width: b.width, height: b.height),
+            let rest = SpeakingRibbon.dots(.phone, in: CGRect(x: b.x, y: b.y, width: b.width, height: b.height),
                                            trace: .init(), now: 0, mirrored: scene.mirrored)
             TestSupport.expect(rest.count >= 11, "resting strand too short")
             TestSupport.expect(rest.first?.tint == 0 && (rest.last?.tint ?? 0) > 0.98,
@@ -119,8 +119,8 @@ enum RingOpeningTests {
         for i in 0 ... 120 { trace.record(1, at: Double(i) / 60) }
         for i in 0 ... 12 {
             let now = 1.8 + Double(i) / 60
-            let right = SpeakingRibbon.dots(in: box, trace: trace, now: now)
-            let left = SpeakingRibbon.dots(in: box, trace: trace, now: now, mirrored: true)
+            let right = SpeakingRibbon.dots(.phone, in: box, trace: trace, now: now)
+            let left = SpeakingRibbon.dots(.phone, in: box, trace: trace, now: now, mirrored: true)
             TestSupport.expect(!right.isEmpty, "no ribbon")
             TestSupport.expectEqual(right.count, left.count)
             for (a, b) in zip(right, left) {

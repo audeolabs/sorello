@@ -123,7 +123,7 @@ enum KeyboardLookTests {
                 let value = ratio(color, island)
                 TestSupport.expect(value >= 3, "\(role) on the island, \(name): \(value)")
             }
-            let dots = SpeakingRibbon.dots(in: CGRect(x: 0, y: 0, width: 82, height: 24), trace: .init(), now: 0)
+            let dots = SpeakingRibbon.dots(.phone, in: CGRect(x: 0, y: 0, width: 82, height: 24), trace: .init(), now: 0)
             TestSupport.expect(!dots.isEmpty, "missing resting ribbon")
             for dot in dots {
                 let color = dot.ribbonColor

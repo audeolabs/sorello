@@ -425,7 +425,7 @@ struct IslandWave: View {
     }
 
     private func draw(_ context: GraphicsContext, size: CGSize, level: Double, now: Double? = nil) {
-        let dots = SpeakingRibbon.dots(in: CGRect(origin: .zero, size: size), trace: recorder.trace,
+        let dots = SpeakingRibbon.dots(.phone, in: CGRect(origin: .zero, size: size), trace: recorder.trace,
                                       now: now ?? 0, heldLevel: now == nil ? level : nil)
         context.withCGContext { RibbonDrawing.draw(dots, in: $0) }
         let mark = DotWave.markDot(level: level, width: size.width, height: size.height)

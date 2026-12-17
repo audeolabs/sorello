@@ -17,7 +17,7 @@ public enum PillDots {
     public static func wave(in box: CGRect, trace: DotWave.Trace, now: Double, level: Double,
                             still: Bool) -> (dots: [DotWave.Dot], mark: DotWave.Dot?) {
         let width = Double(box.width), height = Double(box.height)
-        let dots = SpeakingRibbon.dots(in: box, trace: trace, now: now, heldLevel: still ? level : nil)
+        let dots = SpeakingRibbon.dots(.mac, in: box, trace: trace, now: now, heldLevel: still ? level : nil)
         guard !dots.isEmpty else { return ([], nil) }
         let mark = DotWave.markDot(level: level, width: width, height: height)
         return (dots, moved(mark, by: box))

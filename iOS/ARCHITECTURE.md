@@ -3251,17 +3251,23 @@ The highlighted candidate's text reaches 4.5:1 on its pill.
     its newest end (`DotWave.readDelay`), so the softening has samples on
     both sides there too (read at the newest moment, the dot beside the
     mark's jumps as each level arrives).
-  - `DotWave.voice` maps the level to the swell: nothing below 0.15 (a
-    background murmur), then faster than the level (a 1.5 power), so loud
-    and quiet words differ clearly.
+  - `DotWave.voice` gives zero through 0.15 and raises the remaining
+    normalized range to the power 1.5. The state dot follows that curve.
+    The ribbon opens each fold using the smoothed level at that point.
+    Older samples shape the fold without keeping it open. The circles
+    rest through 0.42 and open smoothly between 0.42 and 0.56. At steady
+    levels of 0.56 and above the ribbon has the same full shape as the
+    Mac's. After 0.12 s of quiet the preceding sound starts to fade.
+    After 0.5 s of quiet in the smoothed trace, that sound stays gone
+    even if another word starts.
   - Measured on the simulator: a new level reaches the wave every 100 ms
     (9.9 Hz, p90 101 ms, worst 168 ms), from the host's status
     notifications; the host's 100 ms capture buffers set that rate, so a
     faster status rate would add nothing and the host's rate is unchanged.
     The synthetic voice is evenly loud. A real voice has a wider spread
-    within a phrase than the scaled `say` sentence; a whisper below about
-    -40 dBFS stays small (the peak's -30 dBFS floor), and a room louder
-    than the -45 dBFS gate (a café) moves the row a little.
+    within a phrase than the scaled `say` sentence. At the meter's lowest
+    peak, steady sounds below about -39 dBFS in the host or -54 dBFS in
+    keyboard capture leave the ribbon at rest. A louder room can still move it.
   With Reduce Motion the row stands still at each level. The Live
   Activity's strip keeps its coarse, still row (`DotWave.stillLift`).
 - **The wait's shimmer** (`DotWave.shimmer`): the coarse row at rest, in a

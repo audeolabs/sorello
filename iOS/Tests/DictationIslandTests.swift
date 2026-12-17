@@ -9,6 +9,8 @@ enum DictationIslandTests {
             ("waveIsOneRowOfDots", testWaveIsOneRowOfDots),
             ("waveIsATinyBitBigger", testWaveIsATinyBitBigger),
             ("silenceIsAFlatRowOfDots", testSilenceIsAFlatRowOfDots),
+            ("roomNoiseStaysFlatAndSpeechOpensTheRibbon", testRoomNoiseStaysFlatAndSpeechOpensTheRibbon),
+            ("pausesClearThePreviousWord", testPausesClearThePreviousWord),
             ("louderSwellsTheRow", testLouderSwellsTheRow),
             ("theRowIsTheVoiceMovingLeft", testTheRowIsTheVoiceMovingLeft),
             ("syllablesAreDistinctPulses", testSyllablesAreDistinctPulses),
@@ -37,7 +39,7 @@ enum DictationIslandTests {
 
     /// A voice held at `level` for the whole row.
     private static func held(_ level: Double, width: Double = width, height: Double = height) -> [DotWave.Dot] {
-        SpeakingRibbon.dots(in: CGRect(x: 0, y: 0, width: width, height: height), trace: .init(),
+        SpeakingRibbon.dots(.phone, in: CGRect(x: 0, y: 0, width: width, height: height), trace: .init(),
                             now: 0, heldLevel: level)
     }
 
@@ -85,8 +87,49 @@ enum DictationIslandTests {
         let after = trace(until: 3) { $0 < 1 ? 1 : 0 }
         let box = CGRect(x: 0, y: 0, width: width, height: height)
         for history in [after, DotWave.Trace()] {
-            TestSupport.expectEqual(SpeakingRibbon.dots(in: box, trace: history, now: 3), rest)
+            TestSupport.expectEqual(SpeakingRibbon.dots(.phone, in: box, trace: history, now: 3), rest)
         }
+    }
+
+    private static func testRoomNoiseStaysFlatAndSpeechOpensTheRibbon() {
+        var meter = LevelMeter.keyboardCapture(sampleRate: 48_000)
+        for _ in 0 ..< 36 { meter.update(rms: pow(10, -54.0 / 20), count: 4096) }
+        let room = Double(meter.level)
+        TestSupport.expect(abs(room - 0.4) < 0.01, "background fixture must exercise the keyboard meter")
+        let box = CGRect(x: 0, y: 0, width: 90, height: 28)
+        func ribbon(_ level: Double) -> [DotWave.Dot] {
+            SpeakingRibbon.dots(.phone, in: box, trace: trace(until: 2) { _ in level }, now: 2)
+        }
+        func height(_ dots: [DotWave.Dot]) -> Double {
+            dots.map { $0.y + $0.radius }.max()! - dots.map { $0.y - $0.radius }.min()!
+        }
+        let rest = SpeakingRibbon.rest(in: box)
+        TestSupport.expectEqual(ribbon(room), rest)
+        TestSupport.expectEqual(held(0.42), held(0))
+        TestSupport.expectEqual(ribbon(0.42), rest)
+        let middle = height(ribbon(0.50))
+        TestSupport.expect(middle > height(rest) && middle < height(ribbon(0.56)), "the rise should be gradual")
+        for level in [0.56, 0.65, 0.85, 1] {
+            let history = trace(until: 2) { _ in level }
+            let full = SpeakingRibbon.dots(.mac, in: box, trace: history, now: 2)
+            TestSupport.expectEqual(SpeakingRibbon.dots(.phone, in: box, trace: history, now: 2), full)
+        }
+    }
+
+    private static func testPausesClearThePreviousWord() {
+        let box = CGRect(x: 0, y: 0, width: 90, height: 28)
+        let rest = SpeakingRibbon.rest(in: box)
+        func frame(_ t: Double) -> [DotWave.Dot] {
+            let history = trace(until: t) { $0 < 1 || $0 >= 1.65 ? 1 : 0 }
+            return SpeakingRibbon.dots(.phone, in: box, trace: history, now: t)
+        }
+        TestSupport.expect(frame(1.2) != rest, "a brief gap cut off a word")
+        TestSupport.expectEqual(frame(1.64), rest)
+        // Both words still fit in the 0.75 s window. Only the new word should be visible.
+        let next = frame(1.74)
+        TestSupport.expect(next != rest, "the next word was missed")
+        TestSupport.expect(next.filter { $0.x < box.midX }.allSatisfy { $0.y == box.midY },
+                           "the previous word reappeared after a pause")
     }
 
     private static func testLouderSwellsTheRow() {
@@ -112,7 +155,7 @@ enum DictationIslandTests {
         let box = CGRect(x: 0, y: 0, width: width, height: height)
         func pulse(_ now: Double, mirrored: Bool = false) -> [DotWave.Dot] {
             let input = trace(until: now) { (0.3 ... 0.4).contains($0) ? 1 : 0 }
-            return SpeakingRibbon.dots(in: box, trace: input, now: now, mirrored: mirrored)
+            return SpeakingRibbon.dots(.phone, in: box, trace: input, now: now, mirrored: mirrored)
         }
         for mirrored in [false, true] {
             func center(_ now: Double) -> Double {
@@ -195,7 +238,7 @@ enum DictationIslandTests {
         let loud = trace(until: 1) { _ in 1 }
         for (w, h) in [(180.0, 24.0), (90, 20), (56, 24), (40, 12)] {
             for level in [0, 0.4, 1, 7, -1, .nan, .infinity] {
-                let dots = held(level, width: w, height: h) + SpeakingRibbon.dots(in: CGRect(x: 0, y: 0, width: w, height: h), trace: loud, now: 1)
+                let dots = held(level, width: w, height: h) + SpeakingRibbon.dots(.phone, in: CGRect(x: 0, y: 0, width: w, height: h), trace: loud, now: 1)
                     + [DotWave.markDot(level: level, width: w, height: h)]
                 for dot in dots {
                     TestSupport.expect(dot.x - dot.radius >= -1e-9 && dot.x + dot.radius <= w + 1e-9
