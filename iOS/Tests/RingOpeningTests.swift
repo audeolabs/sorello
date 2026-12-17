@@ -25,7 +25,7 @@ enum RingOpeningTests {
     /// An island as the keyboard lays it out (`DictationBarView`), in the recording island's coordinates: x from 0 to its
     /// width, y from 0 to the control's height. Start, at the island's fixed end (the right; the left left-handed),
     /// holds the 19-point mark and "Start" 6 points apart, centred, the mark towards the middle; the recording holds the
-    /// wave, the time and the 10-point stop glyph, 8 points apart, inside 12 points of padding on the wave's side and 14
+    /// wave, the time and the 10-point stop glyph, 7 points apart, inside 6 points of padding on the wave's side and 14
     /// on the stop glyph's. Left-handed, every part is the mirror image.
     private struct Scene: CustomStringConvertible {
         var height: Double
@@ -35,7 +35,7 @@ enum RingOpeningTests {
         var mirrored = false
 
         var startWidth: Double { IslandLayout.startWidth(labelWidth: label + 2, controlHeight: height) }
-        var waveHeight: Double { min(24, height - 12) }
+        var waveHeight: Double { min(28, height - 10) }
 
         func reflect(_ x: Double) -> Double { mirrored ? width - x : x }
 
@@ -48,8 +48,8 @@ enum RingOpeningTests {
 
         /// The wave's box.
         var waveBox: KeyRect {
-            let w = width - 12 - 14 - 10 - 8 - 8 - time
-            return KeyRect(x: mirrored ? width - 12 - w : 12, y: (height - waveHeight) / 2, width: w, height: waveHeight)
+            let w = width - 6 - 14 - 10 - 7 - 7 - time
+            return KeyRect(x: mirrored ? width - 6 - w : 6, y: (height - waveHeight) / 2, width: w, height: waveHeight)
         }
 
         /// The wave as `DotFieldView` draws it, at `level` (0 is the calm row), mirrored across its box left-handed.
@@ -59,7 +59,8 @@ enum RingOpeningTests {
                 DotWave.Dot(x: box.x + (mirrored ? box.width - dot.x : dot.x), y: box.y + dot.y, radius: dot.radius,
                             brightness: dot.brightness)
             }
-            return (DotWave.dots(level: level, width: box.width, height: box.height).map(place),
+            let bounds = CGRect(x: box.x, y: box.y, width: box.width, height: box.height)
+            return (SpeakingRibbon.rest(in: bounds, mirrored: mirrored),
                     place(DotWave.markDot(level: level, width: box.width, height: box.height)))
         }
 
@@ -88,14 +89,22 @@ enum RingOpeningTests {
     private static func testRingRefinesIntoTheRestingRibbon() {
         for scene in scenes {
             let first = scene.frame(0)
-            TestSupport.expectEqual(first.ribbon.filter { $0.brightness > 0 }, Array(first.dots.prefix(7)))
+            TestSupport.expectEqual(first.dots.filter { $0.brightness > 0 }, Array(first.dots.prefix(7)))
             let b = scene.waveBox
             let rest = SpeakingRibbon.dots(in: CGRect(x: b.x, y: b.y, width: b.width, height: b.height),
                                            trace: .init(), now: 0, mirrored: scene.mirrored)
-            let middle = scene.frame(0.65).ribbon.filter { $0.brightness > 0 }
-            TestSupport.expect(middle.count > first.dots.count && middle.count < rest.count, "ring refines in stages")
+            TestSupport.expect(rest.count >= 11, "resting strand too short")
+            TestSupport.expect(rest.first?.tint == 0 && (rest.last?.tint ?? 0) > 0.98,
+                               "the strand must run from cool white to aurora")
+            for (a, b) in zip(rest, rest.dropFirst()) {
+                TestSupport.expectEqual(a.radius, 1.4)
+                TestSupport.expect(a.tint <= b.tint, "the gradient reverses before the indicator")
+                TestSupport.expect(abs(a.x - b.x) - a.radius - b.radius >= 1.7 - 1e-8, "dots run together")
+            }
+            let middle = scene.frame(0.55).dots.filter { $0.brightness > 0 }
+            TestSupport.expect(middle.count > 7 && middle.count < rest.count, "ring refines in stages")
             for progress in [0.9999, 1] {
-                let last = scene.frame(progress).ribbon
+                let last = scene.frame(progress).dots
                 TestSupport.expectEqual(last.count, rest.count)
                 for (a, b) in zip(last.reversed(), rest) {
                     TestSupport.expect(near(a, b, 0.001) && abs(a.tint - b.tint) < 0.001, "jump into live ribbon")
@@ -105,7 +114,7 @@ enum RingOpeningTests {
     }
 
     private static func testLiveRibbonMirrorsAndFitsLandscape() {
-        let box = CGRect(x: 12, y: 6, width: 62, height: 20)
+        let box = CGRect(x: 10, y: 5, width: 62, height: 22)
         var trace = DotWave.Trace()
         for i in 0 ... 120 { trace.record(1, at: Double(i) / 60) }
         for i in 0 ... 12 {
@@ -117,6 +126,7 @@ enum RingOpeningTests {
             for (a, b) in zip(right, left) {
                 TestSupport.expect(abs(a.x + b.x - 2 * box.midX) < 1e-8 && a.y == b.y && a.tint == b.tint,
                                    "left-handed ribbon did not mirror")
+                TestSupport.expect(a.x - a.radius >= box.minX && a.x + a.radius <= box.maxX, "clipped arc")
                 TestSupport.expect(a.y - a.radius >= box.minY && a.y + a.radius <= box.maxY, "clipped fold")
             }
         }
@@ -197,8 +207,7 @@ enum RingOpeningTests {
     }
 
     /// At every moment no dot's ink leaves the recording island's capsule (its height, and its rounded ends), and no two
-    /// shown dots touch: with the calm row, and with the row lifted by a loud voice (if the recording begins before the
-    /// opening ends, the row it opens into shows the voice).
+    /// shown dots touch: with the indicator at both its resting and full sizes.
     private static func testStaysInsideTheIslandAndNoDotsTouch() {
         for scene in scenes {
             for level in [0.0, 1.0] {
@@ -206,7 +215,7 @@ enum RingOpeningTests {
                     let frame = scene.frame(progress, level: level)
                     let dots = shown(frame)
                     let half = scene.height / 2
-                    for dot in dots + frame.ribbon {
+                    for dot in dots {
                         // The capsule: within half its height of the segment joining its two ends' centres.
                         let x = min(max(dot.x, half), scene.width - half)
                         let reach = ((dot.x - x) * (dot.x - x) + (dot.y - half) * (dot.y - half)).squareRoot() + dot.radius
@@ -295,16 +304,16 @@ enum RingOpeningTests {
             let row = scene.wave().row
             for progress in steps {
                 let frame = scene.frame(progress), e = RingOpening.eased(progress)
-                for dot in frame.dots.dropFirst(7) {
+                for (dot, target) in zip(frame.dots.dropFirst(7), row.reversed().dropFirst(7)) {
                     TestSupport.expectEqual(dot.radius, DotWave.restRadius)
                     if e <= 0.45 { TestSupport.expectEqual(dot.brightness, 0) }
-                    TestSupport.expect(dot.brightness <= DotWave.restBrightness, "\(scene), at \(progress): a joining dot is too bright")
+                    TestSupport.expect(dot.brightness <= target.brightness, "\(scene), at \(progress): a joining dot is too bright")
                 }
                 if progress > 0, progress < 1, row.count > 8 {
                     // On the row's level, a pitch apart, once the string there has lifted to it.
                     let a = frame.dots[7], b = frame.dots[8]
                     if a.y == frame.rowLevel, b.y == frame.rowLevel {
-                        TestSupport.expect(abs(abs(a.x - b.x) - DotWave.pitch) < 1e-6, "\(scene), at \(progress): joining dots \(abs(a.x - b.x)) apart")
+                        TestSupport.expect(abs(abs(a.x - b.x) - abs(row[0].x - row[1].x)) < 1e-6, "\(scene), at \(progress): joining dots \(abs(a.x - b.x)) apart")
                     }
                 }
             }
@@ -325,7 +334,8 @@ enum RingOpeningTests {
                 TestSupport.expect(near(left.stateDot, reflected(right.stateDot), 1e-9), "\(scene), at \(progress): the state dot")
                 TestSupport.expectEqual(left.dots.count, right.dots.count)
                 for (l, r) in zip(left.dots, right.dots) {
-                    TestSupport.expect(near(l, reflected(r), 1e-9), "\(scene), at \(progress): a dot is not mirrored")
+                    TestSupport.expect(near(l, reflected(r), 1e-9) && abs(l.tint - r.tint) < 1e-9,
+                                       "\(scene), at \(progress): a dot is not mirrored")
                 }
                 TestSupport.expect(abs(left.rowLevel - right.rowLevel) < 1e-9, "\(scene), at \(progress): the row's level")
             }
@@ -431,7 +441,6 @@ enum RingOpeningTests {
                 let frame = narrow.frame(progress)
                 TestSupport.expectEqual(frame.stateDot, ring.state)
                 TestSupport.expectEqual(frame.dots, ring.white)
-                TestSupport.expectEqual(frame.ribbon, ring.white)
             }
             TestSupport.expectEqual(narrow.frame(1).stateDot, wave.mark)
             TestSupport.expectEqual(narrow.frame(1).dots.count, wave.row.count)

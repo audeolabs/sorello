@@ -1,6 +1,6 @@
 import Foundation
 
-/// Meter, trace, coarse row and shimmer. SpeakingRibbon uses the row as anchors and the trace for its folds.
+/// The level meter, trace and recording indicator for SpeakingRibbon, and the wait's shimmer.
 public enum DotWave {
     /// One dot, in its box's points: its centre, radius, and brightness from 0 (unlit) to 1.
     public struct Dot: Equatable, Sendable {
@@ -20,11 +20,10 @@ public enum DotWave {
         }
     }
 
-    /// The distance between neighbouring dots, in points.
+    /// The distance between neighbouring shimmer dots, in points.
     public static let pitch = 6.2
-    /// A dot at rest: its radius and brightness (a calm line, not a texture).
+    /// The radius of each resting dot.
     public static let restRadius = 1.4
-    public static let restBrightness = 0.5
     /// A dot at the top of the swell, still clear of its neighbours.
     public static let fullRadius = 2.85
     /// The aurora dot: its radius at rest, and how much the voice swells it.
@@ -42,9 +41,6 @@ public enum DotWave {
     /// The wave's and the shimmer's frame interval: at most 60 frames a second, even on a 120 Hz display.
     public static let frameInterval = 1.0 / 60
 
-    /// The widest any dot of the wave gets, the aurora dot included: what a box must leave for it at each end.
-    public static var widestRadius: Double { max(fullRadius, markRadius * (1 + markGrowth)) }
-
     /// How much of the swell a level (0 to 1, clamped; not a number is silence) takes: nothing for the quietest
     /// levels, a background murmur, then rising faster than the level, so a loud word looks clearly larger than a
     /// quiet one.
@@ -54,65 +50,15 @@ public enum DotWave {
         return pow(max(level - 0.15, 0) / 0.85, 1.5)
     }
 
-    /// The row's dots' x positions in a box, leaving `trailing` points at the right; centred, a pitch apart, with room
+    /// The shimmer dots' x positions in a box, centred a pitch apart, with room
     /// for the largest dot at each end. Empty without room for three dots or for the largest dot's height.
-    public static func row(width: Double, height: Double, trailing: Double = 0) -> [Double] {
+    public static func row(width: Double, height: Double) -> [Double] {
         let margin = fullRadius
-        let span = width - trailing - 2 * margin
+        let span = width - 2 * margin
         guard height >= 2 * fullRadius, span.isFinite, span >= 2 * pitch else { return [] }
         let columns = Int((span / pitch).rounded(.down))
         let minX = margin + (span - Double(columns) * pitch) / 2
         return (0 ... columns).map { minX + Double($0) * pitch }
-    }
-
-    /// The room the aurora dot takes at the row's right: its widest, and a gap.
-    static let markRoom = 2 * markRadius * (1 + markGrowth) + pitch * 0.9
-
-    /// How far the row lets the voice lift the dot `u` of the way along it (0 at the far end, 1 beside the aurora
-    /// dot): none at the far end, so the voice rises out of the line there, all of it from a little past the middle,
-    /// a little less beside the aurora dot, which it settles into.
-    private static func envelope(_ u: Double) -> Double {
-        func smooth(_ a: Double, _ b: Double, _ x: Double) -> Double {
-            let t = min(max((x - a) / (b - a), 0), 1)
-            return t * t * (3 - 2 * t)
-        }
-        return smooth(0, 0.6, u) * (1 - 0.2 * smooth(0.85, 1, u))
-    }
-
-    /// How far the voice lifts the dot `u` of the way along the row, 0 at rest and 1 at the top of the swell, where
-    /// `levelAt(age)` is the level heard `age` seconds ago: the dot at `u` shows what was said `(1 - u) * span` ago.
-    public static func lift(at u: Double, levelAt: (Double) -> Double) -> Double {
-        let u = u.isFinite ? min(max(u, 0), 1) : 0
-        let lift = voice(levelAt((1 - u) * span)) * envelope(u)
-        return lift.isFinite ? min(max(lift, 0), 1) : 0
-    }
-
-    /// The lift for the voice in `trace` at the moment `now`.
-    public static func lift(at u: Double, trace: Trace, now: Double) -> Double {
-        lift(at: u) { trace.level(age: $0 + readDelay, now: now) }
-    }
-
-    /// The wave's dots in a `width` by `height` box for the voice `levelAt(age)` (as `lift`). No room, no dots.
-    public static func dots(width: Double, height: Double, levelAt: (Double) -> Double) -> [Dot] {
-        let xs = row(width: width, height: height, trailing: markRoom)
-        guard let first = xs.first, let last = xs.last, last > first else { return [] }
-        let length = last - first
-        return xs.map { x in
-            let lift = lift(at: (x - first) / length, levelAt: levelAt)
-            return Dot(x: x, y: height / 2, radius: restRadius + (fullRadius - restRadius) * lift,
-                       brightness: restBrightness + (1 - restBrightness) * lift)
-        }
-    }
-
-    /// The wave's dots for the voice in `trace` at the moment `now`.
-    public static func dots(trace: Trace, now: Double, width: Double, height: Double) -> [Dot] {
-        dots(width: width, height: height) { trace.level(age: $0 + readDelay, now: now) }
-    }
-
-    /// The wave's dots for a voice held at `level` for the whole row: with Reduce Motion the row stands still at each
-    /// level.
-    public static func dots(level: Double, width: Double, height: Double) -> [Dot] {
-        dots(width: width, height: height) { _ in level }
     }
 
     /// How bright the shimmer's spot makes the dot `u` of the way along a row whose spot is at `sweep` (as `shimmer`):

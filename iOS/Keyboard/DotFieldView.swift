@@ -228,12 +228,12 @@ final class DotFieldView: UIView {
         var alpha = dimAlpha(at: now)
         // How far the ring has opened, while it opens. When it has, the wave starts from rest: what was said meanwhile is
         // neither recorded nor drawn, so the row never jumps into a shape (ARCHITECTURE.md, "The opening").
-        var opened: Double?
+        var opened: (progress: Double, row: [DotWave.Dot])?
         if openedAt != nil || openingPending, opening != nil, kind.isWave {
             let progress = openedAt.map { (now - $0) / RingOpening.duration } ?? 0
-            let anchors = DotWave.dots(level: 0, width: width, height: height)
+            let anchors = SpeakingRibbon.rest(in: box, mirrored: mirrored)
             if progress < 1, RingOpening.applies(rowCount: anchors.count) {
-                opened = progress
+                opened = (progress, anchors)
                 if RingOpening.eased(progress) >= RingOpening.timeArrives { releaseTime() }
             } else {
                 // Opened (`tick` stops the clock unless the wave is live).
@@ -265,14 +265,13 @@ final class DotFieldView: UIView {
                 shown = follower.value
             }
             let strand: [DotWave.Dot]
-            if let progress = opened, let opening {
+            if let (progress, row) = opened, let opening {
                 let ring = KeyRect(x: opening.ring.minX, y: opening.ring.minY,
                                    width: opening.ring.width, height: opening.ring.height)
-                let row = DotWave.dots(level: 0, width: width, height: height).map(place)
                 let target = place(DotWave.markDot(level: 0, width: width, height: height))
                 let frame = RingOpening.frame(ring: ring, row: row, mark: target, progress: progress,
                                               mirrored: mirrored, stateStrength: opening.stateStrength)
-                strand = frame.ribbon
+                strand = frame.dots
                 markDot = frame.stateDot
                 alpha = 1 + (alpha - 1) * RingOpening.eased(progress)
             } else {

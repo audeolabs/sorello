@@ -199,7 +199,7 @@ struct DotStrip: View {
 }
 
 /// How much a phase lifts the strip's dot `u` of the way along it, from 0 (at rest) to 1, and its colour, with the
-/// keyboard's own shapes (`DotWave.lift`, `DotWave.glow`). Live Activities draw no continuous animation, so each phase is
+/// keyboard's own shapes (`DotWave.stillLift`, `DotWave.glow`). Live Activities draw no continuous animation, so each phase is
 /// one still moment of the keyboard's motion.
 enum StripPattern {
     static func lit(phase: SessionActivityState.Phase, u: Double) -> Double {

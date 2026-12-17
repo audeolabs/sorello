@@ -20,13 +20,19 @@ import Testing
         for frame in 0 ... 60 { trace.record(Double(frame % 7) / 7, at: Double(frame) / 60) }
         for screen in Self.screens {
             let layout = PillGeometry.layout(.listening(trailing: 30, cancel: false), on: screen)
-            let box = try #require(layout.leading), time = try #require(layout.trailing)
+            let leading = try #require(layout.leading), time = try #require(layout.trailing)
+            let box = PillDots.waveBox(in: leading)
+            #expect(box.maxX == leading.maxX && box.midY == leading.midY)
+            #expect(box.minX == leading.minX - 4 && box.height == 30)
             for still in [false, true] {
                 let wave = PillDots.wave(in: box, trace: trace, now: 1, level: 0.7, still: still)
                 let mark = try #require(wave.mark)
                 #expect(wave.dots.count >= 10)
                 for dot in wave.dots + [mark] {
                     #expect(Self.inside(dot, box))
+                    let body = layout.body.frame, radius = body.height / 2
+                    let x = min(max(dot.x, body.minX + radius), body.maxX - radius)
+                    #expect(hypot(dot.x - x, dot.y - body.midY) + dot.radius < radius)
                 }
                 #expect(abs(mark.y - Double(layout.body.frame.midY)) < 1e-9)
                 #expect(wave.dots.contains { abs($0.y - mark.y) > 1 })
@@ -40,19 +46,23 @@ import Testing
     }
 
     @Test func onlySilenceIsFlatAndNeitherTipIsPinned() throws {
-        let box = CGRect(x: 10, y: 15, width: 82, height: 24)
+        let box = CGRect(x: 6, y: 15, width: 86, height: 24)
         let rest = PillDots.wave(in: box, trace: .init(), now: 0, level: 0, still: false).dots
-        #expect(rest.count == 45)
+        #expect(rest.count == 16)
+        #expect(rest.allSatisfy { $0.radius == 1.4 })
+        let span = try #require(rest.last).x - (try #require(rest.first)).x
+        #expect(span >= 69)
         #expect(rest.allSatisfy { $0.y == box.midY })
-        #expect(zip(rest, rest.dropFirst()).allSatisfy { abs($1.x - $0.x - 1.55) < 1e-8 })
+        #expect(zip(rest, rest.dropFirst()).allSatisfy { ($1.x - $0.x) - $0.radius - $1.radius >= 1.7 - 1e-8 })
         let trace = DotWaveTests.trace(until: 2) { _ in 1 }
         let frames = (0 ... 12).map {
             PillDots.wave(in: box, trace: trace, now: 1.8 + Double($0) / 60, level: 1, still: false).dots
         }
-        for tip in [try #require(rest.first), try #require(rest.last)] {
+        for (side, tip) in [try #require(rest.first), try #require(rest.last)].enumerated() {
             #expect(frames.allSatisfy { !$0.contains(tip) })
             let heights = try frames.map { dots in
-                let end = dots.filter { abs($0.x - tip.x) < 1 }
+                let edge = try #require(side == 0 ? dots.map(\.x).min() : dots.map(\.x).max())
+                let end = dots.filter { abs($0.x - edge) < 1 }
                 try #require(!end.isEmpty)
                 return end.map(\.y).reduce(0, +) / Double(end.count)
             }
@@ -65,8 +75,60 @@ import Testing
         #expect(held != rest)
     }
 
+    /// Measure the visible height over several twists. A fold can still turn edge-on for a moment.
+    @Test func ordinarySpeechOpensBothTipsAndUsesThePillsHeight() throws {
+        let box = CGRect(x: 0, y: 0, width: 90, height: 28)
+        let rest = PillDots.wave(in: box, trace: .init(), now: 0, level: 0, still: false).dots
+        let left = try #require(rest.first).x, right = try #require(rest.last).x
+        func height(_ dots: [DotWave.Dot]) -> Double {
+            guard let bottom = dots.map({ $0.y + $0.radius }).max(),
+                  let top = dots.map({ $0.y - $0.radius }).min() else { return 0 }
+            return bottom - top
+        }
+        var trace = DotWave.Trace()
+        var leftHeight = 0.0, rightHeight = 0.0, fullHeight = 0.0
+        for frame in 0 ... 180 {
+            let time = Double(frame) / 60
+            trace.record(0.58, at: time)
+            guard frame > 60 else { continue }
+            let wave = PillDots.wave(in: box, trace: trace, now: time, level: 0.58, still: false)
+            let visible = wave.dots.filter { $0.brightness > 0.05 }
+            leftHeight += height(visible.filter { $0.x < left + 2 })
+            rightHeight += height(visible.filter { $0.x > right - 2 })
+            fullHeight += height(visible)
+        }
+        #expect(leftHeight / 120 > 5)
+        #expect(rightHeight / 120 > 5)
+        #expect(fullHeight / 120 > 23)
+    }
+
+    /// Both ends bow left at the centre line. Track their silhouettes through many twists.
+    @Test func theRibbonFollowsTheCapsuleAndClearsTheRecordingDot() throws {
+        let box = CGRect(x: 8, y: 4, width: 90, height: 28)
+        var trace = DotWave.Trace()
+        var middle = [Double](), wings = [Double]()
+        for frame in 0 ... 180 {
+            let t = Double(frame) / 60
+            trace.record(1, at: t)
+            guard frame > 60 else { continue }
+            let wave = PillDots.wave(in: box, trace: trace, now: t, level: 1, still: false)
+            let mark = try #require(wave.mark)
+            #expect(wave.dots.allSatisfy { Self.inside($0, box) })
+            #expect(wave.dots.allSatisfy { hypot($0.x - mark.x, $0.y - mark.y) >= mark.radius + $0.radius + 1 })
+            for dot in wave.dots where dot.brightness > 0.05 {
+                let height = abs(dot.y - box.midY)
+                if height <= 0.5 { middle.append(dot.x) }
+                if (7 ... 9).contains(height) { wings.append(dot.x) }
+            }
+        }
+        let left = try #require(middle.min()), right = try #require(middle.max())
+        let upperLeft = try #require(wings.min()), upperRight = try #require(wings.max())
+        #expect(upperLeft - left > 2)
+        #expect(upperRight - right > 2)
+    }
+
     @Test func aSyllableTravelsLeftThenSettles() throws {
-        let box = CGRect(x: 0, y: 0, width: 88, height: 36)
+        let box = PillDots.waveBox(in: CGRect(x: 0, y: 0, width: PillGeometry.waveWidth, height: 36))
         func frame(_ t: Double) -> [DotWave.Dot] {
             let trace = DotWaveTests.trace(until: t) { (0.3 ... 0.4).contains($0) ? 1 : 0 }
             return PillDots.wave(in: box, trace: trace, now: t, level: 0, still: false).dots
@@ -180,8 +242,8 @@ import Testing
         for accent in [Palette.aurora, Palette.glacier, Palette.ember, Palette.shimmer] {
             #expect(RGB.contrast(accent, fill) >= 3)
         }
-        let rest = PillDots.wave(in: CGRect(x: 0, y: 0, width: 88, height: 36), trace: .init(),
-                                 now: 0, level: 0, still: false).dots
+        let box = PillDots.waveBox(in: CGRect(x: 0, y: 0, width: PillGeometry.waveWidth, height: 36))
+        let rest = PillDots.wave(in: box, trace: .init(), now: 0, level: 0, still: false).dots
         #expect(!rest.isEmpty)
         for dot in rest {
             let color = dot.ribbonColor

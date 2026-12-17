@@ -4,6 +4,14 @@ import Foundation
 /// The pill's dots in the screen's points (ARCHITECTURE.md, section 8, "Listening" and "Waiting"): the wave and its
 /// aurora dot, and the wait's shimmer. The pill draws exactly these, so what is drawn where can be tested here.
 public enum PillDots {
+    /// The moving ribbon borrows space from the capsule padding, keeping the indicator beside the timer.
+    public static func waveBox(in leading: CGRect) -> CGRect {
+        var strip = leading.insetBy(dx: 0, dy: max(0, (leading.height - 30) / 2))
+        strip.origin.x -= SpeakingRibbon.overhang
+        strip.size.width += SpeakingRibbon.overhang
+        return strip
+    }
+
     /// The wave and its aurora dot in `box`, for the voice in `trace` at `now`, or, `still`, held at `level` (Reduce
     /// Motion). Empty, with no aurora dot, when the box has no room.
     public static func wave(in box: CGRect, trace: DotWave.Trace, now: Double, level: Double,

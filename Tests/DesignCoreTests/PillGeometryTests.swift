@@ -97,19 +97,19 @@ import Testing
         #expect(odd.topBand == 0)
     }
 
-    /// On the 2026 MacBook Pro the listening pill is a 156 pt capsule 8 pt below the menu bar, centred on the camera:
+    /// On the 2026 MacBook Pro the listening pill is a 166 pt capsule 8 pt below the menu bar, centred on the camera:
     /// the wave, then the time. It used to be a black shape about 274 pt wide that grew sideways out of the housing.
     @Test func onTheIslandMacThePillHangsBelowTheCamera() {
         let listening = PillGeometry.layout(.listening(trailing: 30, cancel: false), on: Self.island)
-        #expect(listening.body == PillBody(frame: CGRect(x: 790, y: 53, width: 156, height: 36), topRadius: 18,
+        #expect(listening.body == PillBody(frame: CGRect(x: 785, y: 53, width: 166, height: 36), topRadius: 18,
                                            bottomRadius: 18))
-        #expect(listening.leading == CGRect(x: 802, y: 53, width: 88, height: 36))
-        #expect(listening.trailing == CGRect(x: 904, y: 53, width: 30, height: 36))
+        #expect(listening.leading == CGRect(x: 797, y: 53, width: 98, height: 36))
+        #expect(listening.trailing == CGRect(x: 909, y: 53, width: 30, height: 36))
         #expect(listening.card == nil && listening.cancel == nil)
         // In toggle mode the bud hangs off the trailing end and the body stays where it was.
         let toggle = PillGeometry.layout(.listening(trailing: 30, cancel: true), on: Self.island)
         #expect(toggle.body == listening.body)
-        #expect(toggle.cancel == CGRect(x: 958, y: 57, width: 28, height: 28))
+        #expect(toggle.cancel == CGRect(x: 963, y: 57, width: 28, height: 28))
     }
 
     /// The drop starts from a small capsule touching the foot of the band, centred under the camera.

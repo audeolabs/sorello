@@ -917,7 +917,7 @@ private struct DictationIsland: View {
     /// over as every other form does.
     private var opens: Bool {
         guard !reduceMotion, ringBox != nil, let waveBox else { return false }
-        let row = DotWave.dots(level: 0, width: Double(waveBox.width), height: Double(waveBox.height))
+        let row = SpeakingRibbon.rest(in: waveBox)
         return RingOpening.applies(rowCount: row.count)
     }
 
@@ -1011,7 +1011,7 @@ private struct DictationIsland: View {
     }
 
     /// The recording's height for the wave's dots, inside the island's rounded ends.
-    private var waveHeight: CGFloat { min(24, height - 12) }
+    private var waveHeight: CGFloat { min(28, height - 10) }
 
     /// Starting and recording: the wave's room (the dots' field draws the wave there: its calm row, dimmed, until the
     /// recording begins), the time while recording (once the ring, if it opens, has left its place), and the stop glyph.
@@ -1043,7 +1043,7 @@ private struct DictationIsland: View {
             .fill(ink)
             .frame(width: 10, height: 10)
             .accessibilityHidden(true)
-        return HStack(spacing: 8) {
+        return HStack(spacing: 7) {
             if leftHanded {
                 stop
                 time
@@ -1054,8 +1054,8 @@ private struct DictationIsland: View {
                 stop
             }
         }
-        .padding(.leading, leftHanded ? 14 : 12)
-        .padding(.trailing, leftHanded ? 12 : 14)
+        .padding(.leading, leftHanded ? 14 : 6)
+        .padding(.trailing, leftHanded ? 6 : 14)
     }
 
     /// The recording's dots (`DotFieldView`), the recording island's width at its fixed end: from the first frame of the

@@ -1044,7 +1044,7 @@ for the menu bar. Neither panel ever takes keyboard focus.
 The pill is the iPhone island itself, on every screen: a capsule 36 pt
 tall in the pill colour. The outline around the pill and Cancel is 1 pt
 wide (1.5 pt with Increase Contrast). The pill is only as wide as what it
-holds (about 160 pt while listening). It hangs 8 pt below the top band,
+holds (about 166 pt while listening). It hangs 8 pt below the top band,
 which is the menu bar, or the camera housing's band where that is taller.
 Its middle is the housing's middle on a screen with a camera island or a
 notch, and the screen's middle on one without. The housing is read from
@@ -1077,9 +1077,15 @@ States:
 - **Listening.** A ribbon of fine dots fades from cool white to aurora.
   The newest sound appears beside the separate aurora dot, which swells
   with the voice now. A syllable takes 0.75 s to travel left. Its level
-  shapes the height and width of a folding strip. Its highlights and both
-  tapered tips move with it, leaving no fixed dot at either end. Silence
-  returns it to a single level strand at 1.55 pt spacing. Levels come from
+  shapes the height and width of a folding strip. The ends keep about
+  half the strip's depth even as their motion tapers. Where the dots
+  crowd together at a crest, each contributes less light so the shading
+  remains visible. The ribbon follows two arcs. It bows out towards the
+  capsule on the left and curves around the recording dot on the right.
+  The left arc has 4 pt of the end padding to draw into during speech.
+  Both tips move with the sound. Silence
+  returns it to round 2.8 pt dots with at least 1.7 pt of clear space
+  between them. The wave has 98 pt of room on a full-width screen. Levels come from
   `LevelMeter`, which follows the speaker's own range. In toggle mode,
   hands-free included, a small cancel button buds off the pill and the
   pill itself is Stop. Prompt style shows a small tag glyph before the

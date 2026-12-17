@@ -141,7 +141,7 @@ public enum PillGeometry {
     public static let endPadding = 12.0
     public static let split = 14.0
     /// The wave's width; the wait's row alone, and before the words of the wait.
-    public static let waveWidth = 88.0
+    public static let waveWidth = 98.0
     public static let shimmerWidth = 96.0
     public static let shortShimmerWidth = 52.0
     /// The least the wave or the wait's row gives way to on a narrow screen before the text is truncated: room for a
