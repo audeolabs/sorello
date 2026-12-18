@@ -20,24 +20,45 @@ struct NoteRendererTests {
 
     @Test("marked returns the original CGImage directly when there are no drawable marks")
     func markedSkipsCopyWhenEmpty() throws {
+        let display = CGSize(width: 640, height: 360)
         let frame = try solidImage(width: 640, height: 360)
-        let unmarked = try #require(NoteRenderer.marked(frame, strokes: [], pins: []))
+        let unmarked = try #require(NoteRenderer.marked(frame, display: display, strokes: [], pins: []))
         #expect(unmarked === frame)
 
         // A single-point stroke is not drawn, so it also skips allocating a new bitmap.
         let degenerate = Stroke(number: 1, points: [TimedPoint(t: 0, x: 0.5, y: 0.5)])
-        let stillUnmarked = try #require(NoteRenderer.marked(frame, strokes: [degenerate], pins: []))
+        let stillUnmarked = try #require(NoteRenderer.marked(frame, display: display, strokes: [degenerate], pins: []))
         #expect(stillUnmarked === frame)
+
+        let still = Stroke(number: 1, points: [TimedPoint(t: 0, x: 1, y: 0), TimedPoint(t: 0.5, x: 1, y: 0)])
+        let stationary = try #require(NoteRenderer.marked(frame, display: display, strokes: [still], pins: []))
+        #expect(stationary === frame)
 
         // A real stroke or pin draws onto a new CGImage.
         let stroke = Stroke(number: 1, points: [TimedPoint(t: 0, x: 0.1, y: 0.2), TimedPoint(t: 0.5, x: 0.8, y: 0.7)])
-        let markedStroke = try #require(NoteRenderer.marked(frame, strokes: [stroke], pins: []))
+        let markedStroke = try #require(NoteRenderer.marked(frame, display: display, strokes: [stroke], pins: []))
         #expect(markedStroke !== frame)
         #expect(markedStroke.width == frame.width && markedStroke.height == frame.height)
 
         let pin = Pin(number: 1, time: 0.5, x: 0.5, y: 0.5)
-        let markedPin = try #require(NoteRenderer.marked(frame, strokes: [], pins: [pin]))
+        let markedPin = try #require(NoteRenderer.marked(frame, display: display, strokes: [], pins: [pin]))
         #expect(markedPin !== frame)
+    }
+
+    @Test("A wobbly underline is smoothed in display points before scaling it to the frame")
+    func smoothUnderline() throws {
+        let display = CGSize(width: 100, height: 100)
+        let frame = try solidImage(width: 400, height: 400)
+        let points = (0 ... 20).map { index in
+            TimedPoint(t: Double(index) / 60, x: 0.2 + 0.03 * Double(index), y: index.isMultiple(of: 2) ? 0.32 : 0.28)
+        }
+        let stroke = Stroke(number: 1, points: points)
+        let image = try #require(NoteRenderer.marked(frame, display: display, strokes: [stroke], pins: []))
+        // The middle sample is 8 px below the intended line on this frame.
+        let pixel = try #require(image.cropping(to: CGRect(x: 200, y: 120, width: 1, height: 1)))
+        let data = try #require(pixel.dataProvider?.data)
+        let red = try #require(CFDataGetBytePtr(data))[0]
+        #expect(red > 200)
     }
 
     @Test("thumbnail downsamples large keyframes to contact-sheet width and preserves small frames")

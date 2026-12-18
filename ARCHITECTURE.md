@@ -92,7 +92,7 @@ Sendable` without a comment that says which lock or queue makes it safe.
 | `DictationCore` | neutral, pure | nothing | The session state machine, its runtime, the ports every adapter implements, and `Diagnostics` |
 | `TextRules` | neutral, pure | nothing | Numbers, scientific units, spoken delimiters, macros, prompt tag, insertion-context fitting |
 | `DictionaryKit` | neutral | nothing | Entries, validation, tokenizer, bias graph, casing, correction decisions and the correction watch, the `TextFieldReading` protocol it reads text through, the dictionary file |
-| `DesignCore` | neutral, pure | nothing | Palette, dot wave, level meter, pill geometry, motion constants, the mark |
+| `DesignCore` | neutral, pure | nothing | Palette, dot wave, level meter, pill geometry, motion constants, the mark, screen note ink geometry |
 | `SpeechEngine` | neutral | `DictationCore`, `DictionaryKit` | The model's pin, download and store, feature front end, Core ML encoder, decoder, chunked streaming |
 | `Persistence` | neutral | `DictationCore`, `TextRules`, `MeetingTranscription` | Settings, macros, Run Log, meeting draft |
 | `SorelloUI` | macOS UI | `DesignCore` | The pill, its overlay window, every screen and control |
@@ -2118,6 +2118,14 @@ one input it does take (below, "Touch").
   12 pt long is not ink. A stroke ends when ⇧ is released, at the place
   the pointer last was. On screen each stroke fades away 1.5 s after it
   ends; in the note it stays.
+- **Smoothing.** Pointer and finger strokes follow the same smooth curve
+  on the overlay and in the note. `DesignCore`'s `InkPath` softens small
+  shakes in display points before the curve is scaled to a frame. It
+  keeps the start and the latest point exact, stays inside the bounds of
+  the samples and limits rounding to the area near each corner. Pausing
+  at a corner keeps it rounded. Releasing without moving leaves the
+  curve unchanged. The length test still uses the original samples,
+  and the manifest keeps their positions and times.
 - **Pins.** A click made while ⇧ is held, before that hold has drawn any
   ink, drops a numbered pin where the button went down, if the press
   moved less than 12 pt and lasted less than 1 s. ⇧ must be down when
@@ -2299,6 +2307,7 @@ clearing the Run Log does not delete them.
 | Module | Holds |
 |---|---|
 | `ScreenNotes` (pure, Mac only) | The marks' rules (`InkTracker`), `KeyframePlanner`, the spans, the summary, the manifest, the contact sheet's layout, the pieces a note is pasted as |
+| `DesignCore` | `InkPath`, the curve shared by the ink overlay and the frame renderer |
 | `SpeechEngine` | `transcribeWords(file:)`: a file's words with their times |
 | `Persistence` | `ScreenNoteStore`: the folders, their names and how many are kept |
 | `MacPlatform` | The screen recorder (ScreenCaptureKit), the pointer and modifier reader, the frame renderer, the permission; `PasteboardInserter` pastes a sequence of pieces |
