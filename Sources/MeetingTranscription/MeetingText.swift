@@ -3,11 +3,13 @@ import TextRules
 
 /// A meeting's text: each line's, the times, and what Copy and Save… write (ARCHITECTURE.md, section 15).
 public enum MeetingText {
-    /// A line's text from what was heard: spoken numbers and units as `rules` say, and nothing else of them. Macros,
-    /// "press enter", spoken delimiters and the prompt tag never apply: nothing said in a meeting is a command.
+    /// A line's text from what was heard: spoken numbers, units, email addresses and phone numbers as `rules` say, and
+    /// nothing else of them. Macros, "press enter", spoken delimiters and the prompt tag never apply: nothing said in a
+    /// meeting is a command.
     public static func line(_ heard: String, rules: TextRuleOptions) -> String {
         let only = TextRuleOptions(pressEnterCommand: false, spokenNumbers: rules.spokenNumbers,
-                                   spokenDelimiters: false, spokenUnits: rules.spokenUnits, promptTag: "")
+                                   spokenDelimiters: false, spokenUnits: rules.spokenUnits,
+                                   spokenContacts: rules.spokenContacts, promptTag: "")
         return DictationRules.process(heard, options: only, promptStyle: false).text
     }
 

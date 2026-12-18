@@ -24,6 +24,13 @@ struct Lab {
                 symbol: "ear"),
              setting: \.soundsLike),
          Lab(experiment: LabExperiment(
+                id: "spokenContacts",
+                title: String(localized: "Email addresses and phone numbers"),
+                detail: String(localized:
+                    "Writes “jane at example dot com” as “jane@example.com” and “4155550123” as “(415)\u{00A0}555-0123”."),
+                symbol: "at"),
+             setting: \.spokenContacts),
+         Lab(experiment: LabExperiment(
                 id: LabsVoiceIsolationState.experimentID,
                 title: String(localized: "Only my voice"),
                 detail: String(localized: "Leaves out the TV and other voices, using a voice profile kept on this Mac."),

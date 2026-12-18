@@ -18,6 +18,7 @@ import Testing
         #expect(settings.spokenNumbers)
         #expect(!settings.spokenDelimiters)
         #expect(!settings.spokenUnits, "the scientific units experiment is off by default")
+        #expect(!settings.spokenContacts, "the email and phone experiment is off by default")
         #expect(!settings.pressEnterCommand)
         #expect(settings.doubleTap == .handsFree)
         #expect(settings.promptTag == "[dictated]")
@@ -45,6 +46,7 @@ import Testing
         settings.spokenNumbers = false
         settings.spokenDelimiters = true
         settings.spokenUnits = true
+        settings.spokenContacts = true
         settings.pressEnterCommand = true
         settings.doubleTap = .prompt
         settings.promptTag = "[voice]"
@@ -66,6 +68,7 @@ import Testing
         #expect(!reopened.spokenNumbers)
         #expect(reopened.spokenDelimiters)
         #expect(reopened.spokenUnits)
+        #expect(reopened.spokenContacts)
         #expect(reopened.pressEnterCommand)
         #expect(reopened.doubleTap == .prompt)
         #expect(reopened.promptTag == "[voice]")
@@ -139,13 +142,14 @@ import Testing
         settings.avoidBluetoothMicrophone = false
         settings.setupCompleted = true
         settings.spokenUnits = true
+        settings.spokenContacts = true
         settings.meetingTranscripts = true
         let stored = Set(suite.defaults.persistentDomain(forName: suite.suiteName)?.keys.map { $0 } ?? [])
         #expect(stored == [
             "holdToTalkShortcut", "tapToToggleShortcut", "pasteAgainShortcut", "restoreClipboard", "spokenNumbers",
             "spokenDelimiters", "pressEnterCommand", "doubleTap", "promptTag", "correctionSuggestions", "keepRunLog",
             "launchAtLogin", "microphoneID", "avoidBluetoothMicrophone", "setupCompleted", "spokenUnits",
-            "meetingTranscripts",
+            "meetingTranscripts", "spokenContacts",
         ])
     }
 

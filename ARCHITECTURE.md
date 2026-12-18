@@ -52,8 +52,18 @@ two apps share and what keeps them apart.
   electronvolt, bar), each with the SI prefixes it is used with, so a unit
   is a row in a table and its prefixed forms follow from it.
   It runs after numbers and before spoken delimiters, and
-  `SpokenUnitFormatter` says exactly what it changes. All of these are
-  small deterministic rules.
+  `SpokenUnitFormatter` says exactly what it changes. Another Labs
+  experiment writes an email address said aloud as one, and a North
+  American phone number in its usual form: "jane dot doe at example dot
+  com" becomes "jane.doe@example.com", and "4155550123" or
+  "415-555-0123" becomes "(415) 555-0123". Both are conservative, since
+  the rule runs on every dictation: an address of one plain word before
+  "at" needs a word that introduces it ("write to jane at example.com")
+  or must be the whole dictation, so "learn more at example.com" stays,
+  and digits separated by spaces or commas are a list, not a number. It
+  runs after units and before spoken delimiters, and
+  `SpokenContactFormatter` says exactly what it changes.
+  All of these are small deterministic rules.
 - **Dictionary.** Names and terms bias the recognizer, each with its own
   strength, optionally limited to chosen apps. When the user corrects a
   word right after a dictation, Sorello can offer to add it. An experiment
@@ -90,7 +100,7 @@ Sendable` without a comment that says which lock or queue makes it safe.
 | Module | Kind | Depends on | Holds |
 |---|---|---|---|
 | `DictationCore` | neutral, pure | nothing | The session state machine, its runtime, the ports every adapter implements, and `Diagnostics` |
-| `TextRules` | neutral, pure | nothing | Numbers, scientific units, spoken delimiters, macros, prompt tag, insertion-context fitting |
+| `TextRules` | neutral, pure | nothing | Numbers, scientific units, email addresses and phone numbers, spoken delimiters, macros, prompt tag, insertion-context fitting |
 | `DictionaryKit` | neutral | nothing | Entries, validation, tokenizer, bias graph, casing, correction decisions and the correction watch, the `TextFieldReading` protocol it reads text through, the dictionary file |
 | `DesignCore` | neutral, pure | nothing | Palette, dot wave, level meter, pill geometry, motion constants, the mark, screen note ink geometry |
 | `SpeechEngine` | neutral | `DictationCore`, `DictionaryKit` | The model's pin, download and store, feature front end, Core ML encoder, decoder, chunked streaming |
@@ -1219,6 +1229,10 @@ which `SorelloSnapshots` writes.
     spellings at all. Spellings already saved stay in `dictionary.json`,
     kept by every edit but deleting their word, for when the experiment is
     on again.
+  - *Email addresses and phone numbers* (`spokenContacts`): section 1,
+    "Rules, not a language model". Like the units rule it applies to
+    dictations, a Run Log retry, a transcribed file, a meeting's lines and
+    the `sorello` command.
   - *Only my voice* (`onlyMyVoice`, with sub-setting
     `separateOverlappingVoices`, default on): Mac-only speaker isolation
     wrapping only live dictation's `SessionPorts.speech` (never file
@@ -2461,8 +2475,9 @@ Each side is cut into turns on its own, by `TurnDetector`:
   dictation's kept audio released. Me's audio goes through "Only my
   voice" first when that is on and has a voice; that learns nothing from
   a meeting and offers nothing: no report is computed for the turn, and
-  its audio is let go with its text. The text then gets spoken numbers and
-  scientific units as the user's rules say, and none of the other text
+  its audio is let go with its text. The text then gets spoken numbers,
+  scientific units, email addresses and phone numbers as the user's rules
+  say, and none of the other text
   rules: no macro, no "press enter", no spoken delimiter and no prompt
   tag. Nothing said in a meeting is a command. It is trimmed of white
   space.

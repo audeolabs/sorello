@@ -8,7 +8,8 @@ struct MeetingTextTests {
     /// Every rule on, with a macro and a prompt tag.
     static let everything = TextRuleOptions(
         macros: [VoiceMacro(command: "blue bird", text: "Synthetic replacement.")], pressEnterCommand: true,
-        spokenNumbers: true, spokenDelimiters: true, spokenUnits: true, promptTag: "[dictated]")
+        spokenNumbers: true, spokenDelimiters: true, spokenUnits: true, spokenContacts: true,
+        promptTag: "[dictated]")
     static let nothing = TextRuleOptions(pressEnterCommand: false, spokenNumbers: false, spokenDelimiters: false,
                                          promptTag: "")
 
@@ -21,6 +22,15 @@ struct MeetingTextTests {
         numbers.spokenNumbers = true
         #expect(MeetingText.line("twenty five microns", rules: numbers) == "25 microns")
         #expect(MeetingText.line("twenty five microns", rules: Self.nothing) == "twenty five microns")
+    }
+
+    @Test func contactsApplyAsTheOptionsSay() {
+        #expect(MeetingText.line("Write to jane at example dot com.", rules: Self.everything)
+                == "Write to jane@example.com.")
+        #expect(MeetingText.line("Call four one five five five five zero one two three.", rules: Self.everything)
+                == "Call (415) 555-0123.")
+        #expect(MeetingText.line("Write to jane at example dot com.", rules: Self.nothing)
+                == "Write to jane at example dot com.")
     }
 
     @Test func aMacroNeverApplies() {

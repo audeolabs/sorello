@@ -138,6 +138,14 @@ in a later version. Each is off until you turn it on, and turning it off puts th
   Sorello then listens for those too and writes the word in their place, up to four per word. Don't list an
   ordinary word there, since it would be replaced wherever you say it. Turning the experiment off hides the
   spellings and stops using them, but keeps them, so they are back when you turn it on again.
+- **Email addresses and phone numbers.** An email address you spell out is written as one: "jane dot doe at
+  example dot com" becomes "jane.doe@example.com", and "underscore", "dash" and "hyphen" work as you'd expect. The
+  address has to end in a common ending such as .com, .org, .io or .co.uk. So that ordinary sentences like "learn
+  more at example.com" are left alone, a one-word name before "at" counts only after a word such as "to", "is",
+  "email", "contact" or "cc" ("write to jane at example dot com"), or when the address is all you dictated. A North
+  American phone number in digits is written in its usual form: "415-555-0123" and "4155550123" both become
+  "(415) 555-0123", and a leading 1 becomes "+1". Numbers separated by spaces or commas are left as a list. Say the
+  digits one at a time; with "Numbers as digits" off, only numbers Sorello already wrote in digits count.
 - **Meeting transcripts.** Sorello writes down a call as you and the other side; see
   [Meeting transcripts](#meeting-transcripts).
 

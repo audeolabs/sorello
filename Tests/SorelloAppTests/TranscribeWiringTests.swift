@@ -116,11 +116,13 @@ import TextRules
         app.settings.spokenNumbers = false
         app.settings.pressEnterCommand = true
         app.settings.spokenUnits = true
+        app.settings.spokenContacts = true
         let macro = try app.macros.add(command: "sign off", text: "Warm regards")
         harness.windows.transcribe.model.actions.dropFile()(talk)
         await eventually { harness.speech.files.all.count == 1 }
         let expected = TextRuleOptions(macros: [macro], pressEnterCommand: true, spokenNumbers: false,
                                        spokenDelimiters: app.settings.spokenDelimiters, spokenUnits: true,
+                                       spokenContacts: true,
                                        promptTag: app.settings.promptTag)
         #expect(harness.speech.files.last?.rules == expected)
         #expect(harness.speech.files.last?.rules == TextRulesSnapshot(settings: app.settings, macros: app.macros.macros).options)

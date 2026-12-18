@@ -10,9 +10,11 @@ import TextRules
 
     private func process(_ transcript: String, macros: [VoiceMacro] = [], pressEnter: Bool = true,
                          numbers: Bool = false, delimiters: Bool = true, units: Bool = false,
-                         promptTag: String? = nil, before: String? = nil, after: String? = nil) -> TextRuleResult {
+                         contacts: Bool = false, promptTag: String? = nil, before: String? = nil,
+                         after: String? = nil) -> TextRuleResult {
         let options = TextRuleOptions(macros: macros, pressEnterCommand: pressEnter, spokenNumbers: numbers,
-                                      spokenDelimiters: delimiters, spokenUnits: units, promptTag: promptTag ?? "")
+                                      spokenDelimiters: delimiters, spokenUnits: units, spokenContacts: contacts,
+                                      promptTag: promptTag ?? "")
         return DictationRules.process(transcript, options: options, promptStyle: promptTag != nil,
                                       before: before, after: after)
     }
@@ -142,6 +144,45 @@ import TextRules
             == "Add 5 g and 5 mL.")
         let macro = VoiceMacro(command: "five meters", text: "Synthetic text.")
         #expect(process("Five meters.", macros: [macro], numbers: true, units: true).text == "Synthetic text.")
+    }
+
+    // MARK: Email addresses and phone numbers (Labs)
+
+    @Test func contactsFollowTheirSettingAndAreOffUnlessAskedFor() {
+        let spoken = "Write to jane at example dot com or call four one five five five five zero one two three."
+        #expect(process(spoken, numbers: true, contacts: true).text
+            == "Write to jane@example.com or call (415) 555-0123.")
+        #expect(process(spoken, numbers: true).text == "Write to jane at example dot com or call 4155550123.")
+        #expect(TextRuleOptions(pressEnterCommand: true, spokenNumbers: true, spokenDelimiters: true, promptTag: "")
+            .spokenContacts == false)
+    }
+
+    /// The phone rule reads digits, so a number said in words counts only while numbers are written as digits.
+    @Test func phoneNumbersSaidInWordsFollowTheNumbersSetting() {
+        #expect(process("four one five five five five zero one two three", numbers: false, contacts: true).text
+            == "four one five five five five zero one two three")
+        #expect(process("415-555-0123", numbers: false, contacts: true).text == "(415) 555-0123")
+    }
+
+    /// Units run first, and what they write is not taken for part of an address.
+    @Test func contactsRunAfterUnits() {
+        #expect(process("Email five microns at example dot com", numbers: true, units: true, contacts: true).text
+            == "Email 5 μm at example dot com")
+        #expect(process("thirty seven degrees Celsius at example dot com", numbers: true, units: true,
+                        contacts: true).text == "37 °C at example dot com")
+    }
+
+    /// Contacts come before spoken delimiters, so "dash" and "underscore" in an address are its own, and an address
+    /// in quotes keeps them; a macro's command still wins, and the address is fitted to the cursor like any text.
+    @Test func contactsComposeWithTheOtherRules() {
+        let result = process("Quote jane dash doe at example dot com end quote, press enter.", contacts: true,
+                             promptTag: "[dictated]")
+        #expect(result.text == "[dictated] \"jane-doe@example.com\"")
+        #expect(result.pressEnter && result.addedPromptTag)
+        let macro = VoiceMacro(command: "jane at example dot com", text: "Synthetic text.")
+        #expect(process("Jane at example dot com.", macros: [macro], contacts: true).text == "Synthetic text.")
+        #expect(process("Jane at example dot com.", contacts: true, before: "Write to ", after: " today").text
+            == "jane@example.com")
     }
 
     @Test func everyRuleComposes() {

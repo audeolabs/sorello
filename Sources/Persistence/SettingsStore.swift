@@ -64,6 +64,12 @@ public final class SettingsStore {
         didSet { Keys.spokenUnits.write(spokenUnits, to: defaults) }
     }
 
+    /// Write an email address said aloud as one, and a phone number in digits in its usual form: "jane at example dot
+    /// com" as "jane@example.com". A Labs experiment, off by default.
+    public var spokenContacts: Bool {
+        didSet { Keys.spokenContacts.write(spokenContacts, to: defaults) }
+    }
+
     /// Dictionary words list what they sound like, and those spellings are boosted and written as the word
     /// (docs/dictionary/DESIGN.md, §3.7). A Labs experiment, off by default.
     public var soundsLike: Bool {
@@ -150,6 +156,7 @@ public final class SettingsStore {
         spokenNumbers = Keys.spokenNumbers.read(from: defaults)
         spokenDelimiters = Keys.spokenDelimiters.read(from: defaults)
         spokenUnits = Keys.spokenUnits.read(from: defaults)
+        spokenContacts = Keys.spokenContacts.read(from: defaults)
         soundsLike = Keys.soundsLike.read(from: defaults)
         onlyMyVoice = Keys.onlyMyVoice.read(from: defaults)
         meetingRecovery = Keys.meetingRecovery.read(from: defaults)
@@ -204,6 +211,7 @@ enum Keys {
     static let spokenNumbers = PlainKey("spokenNumbers", default: true)
     static let spokenDelimiters = PlainKey("spokenDelimiters", default: false)
     static let spokenUnits = PlainKey("spokenUnits", default: false)
+    static let spokenContacts = PlainKey("spokenContacts", default: false)
     static let soundsLike = PlainKey("soundsLike", default: false)
     static let onlyMyVoice = PlainKey("onlyMyVoice", default: false)
     static let meetingRecovery = PlainKey("meetingRecovery", default: false)
