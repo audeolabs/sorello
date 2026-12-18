@@ -8,6 +8,6 @@ extension TextRuleOptions {
     public init(settings: SettingsStore, macros: [VoiceMacro]) {
         self.init(macros: macros, pressEnterCommand: settings.pressEnterCommand, spokenNumbers: settings.spokenNumbers,
                   spokenDelimiters: settings.spokenDelimiters, spokenUnits: settings.spokenUnits,
-                  promptTag: settings.promptTag)
+                  spokenContacts: settings.spokenContacts, promptTag: settings.promptTag)
     }
 }

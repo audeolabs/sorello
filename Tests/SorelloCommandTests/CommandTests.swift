@@ -155,6 +155,7 @@ import TextRules
         preferences.set(true, forKey: "pressEnterCommand")
         preferences.set("[spoken]", forKey: "promptTag")
         preferences.set(true, forKey: "spokenUnits")
+        preferences.set(true, forKey: "spokenContacts")
         let macros = MacroStore(fileURL: fixture.data().appendingPathComponent("macros.json"))
         let macro = try macros.add(command: "blue bird", text: "Synthetic replacement.")
         try fixture.write(Data("""
@@ -174,7 +175,7 @@ import TextRules
                 "Only the words that apply everywhere")
         #expect(calls.calls.first?.rules == TextRuleOptions(macros: [macro], pressEnterCommand: true, spokenNumbers: false,
                                                             spokenDelimiters: false, spokenUnits: true,
-                                                            promptTag: "[spoken]"))
+                                                            spokenContacts: true, promptTag: "[spoken]"))
     }
 
     /// A word's spellings are used only while the app's Sounds-like spellings experiment is on, and taken as off when

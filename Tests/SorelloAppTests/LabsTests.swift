@@ -68,10 +68,11 @@ struct ScientificUnitsLabTests {
         #expect(Lab.all.first?.setting == \SettingsStore.spokenUnits)
     }
 
-    @Test func onlyMyVoiceIsTheThirdExperiment() {
+    @Test func onlyMyVoiceIsTheFourthExperiment() {
         #expect(Lab.all.map(\.experiment.id)
-                == ["spokenUnits", "soundsLike", LabsVoiceIsolationState.experimentID, "meetingTranscripts"])
-        #expect(Lab.all.dropFirst(2).first?.setting == \SettingsStore.onlyMyVoice)
+                == ["spokenUnits", "soundsLike", "spokenContacts", LabsVoiceIsolationState.experimentID,
+                    "meetingTranscripts"])
+        #expect(Lab.all.dropFirst(3).first?.setting == \SettingsStore.onlyMyVoice)
     }
 
     @Test func aDictationWritesUnitsAsSymbolsOnlyWhileTheExperimentIsOn() throws {
@@ -83,6 +84,27 @@ struct ScientificUnitsLabTests {
         settings.spokenUnits = true
         #expect(TextRulesSnapshot(settings: settings, macros: []).process(spoken, style: .plain, context: nil).text
                 == "Add 5 mL min⁻¹.")
+    }
+}
+
+/// ARCHITECTURE.md, section 1, "Rules, not a language model": the email and phone experiment is the third in Labs,
+/// and a dictation follows its switch.
+@MainActor
+struct ContactsLabTests {
+    /// Its place in the list is checked with the others' (`onlyMyVoiceIsTheFourthExperiment`).
+    @Test func contactsSwitchIsItsSetting() {
+        #expect(Lab.all.dropFirst(2).first?.setting == \SettingsStore.spokenContacts)
+    }
+
+    @Test func aDictationWritesAddressesAndNumbersOnlyWhileTheExperimentIsOn() throws {
+        let suite = try TemporaryDefaults()
+        let settings = SettingsStore(defaults: suite.defaults)
+        let spoken = "Email jane dot doe at example dot com or call four one five five five five zero one two three."
+        #expect(TextRulesSnapshot(settings: settings, macros: []).process(spoken, style: .plain, context: nil).text
+                == "Email jane dot doe at example dot com or call 4155550123.")
+        settings.spokenContacts = true
+        #expect(TextRulesSnapshot(settings: settings, macros: []).process(spoken, style: .plain, context: nil).text
+                == "Email jane.doe@example.com or call (415) 555-0123.")
     }
 }
 

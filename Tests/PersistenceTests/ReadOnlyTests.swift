@@ -19,12 +19,14 @@ import TextRules
         settings.spokenNumbers = false
         settings.spokenDelimiters = true
         settings.spokenUnits = true
+        settings.spokenContacts = true
         settings.promptTag = "[spoken]"
         settings.restoreClipboard = false
         settings.correctionSuggestions = false
         #expect(TextRuleOptions(settings: SettingsStore(defaults: suite.defaults), macros: [])
                 == TextRuleOptions(macros: [], pressEnterCommand: true, spokenNumbers: false, spokenDelimiters: true,
-                                   spokenUnits: true, promptTag: "[spoken]"), "As saved, read by a store of its own")
+                                   spokenUnits: true, spokenContacts: true, promptTag: "[spoken]"),
+                "As saved, read by a store of its own")
     }
 
     @Test func macrosAreReadAsSaved() throws {
