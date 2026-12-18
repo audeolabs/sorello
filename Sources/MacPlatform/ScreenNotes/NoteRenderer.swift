@@ -100,7 +100,8 @@ public struct NoteRenderer: Sendable {
                     let destination = frames.appendingPathComponent(Keyframe.fileName(keyframe.number))
                     inFlight += 1
                     group.addTask {
-                        guard let image = Self.marked(decoded, strokes: drawing.strokes, pins: drawing.pins),
+                        guard let image = Self.marked(decoded, display: note.display,
+                                                      strokes: drawing.strokes, pins: drawing.pins),
                               let thumb = Self.thumbnail(image) else {
                             throw NoteRenderingFailure.writeFailed
                         }
@@ -139,24 +140,26 @@ public struct NoteRenderer: Sendable {
 
     /// The frame with its strokes and pins drawn on it. Places are fractions from the top left; CoreGraphics draws
     /// from the bottom left. Returns `frame` directly when there are no drawable marks, avoiding a full-size copy.
-    static func marked(_ frame: CGImage, strokes: [Stroke], pins: [Pin]) -> CGImage? {
-        let drawableStrokes = strokes.filter { $0.points.count > 1 }
-        if drawableStrokes.isEmpty && pins.isEmpty { return frame }
+    static func marked(_ frame: CGImage, display: CGSize, strokes: [Stroke], pins: [Pin]) -> CGImage? {
         let width = frame.width, height = frame.height
-        guard let context = context(width: width, height: height) else { return nil }
         let w = Double(width), h = Double(height)
+        // Smooth in the same display points as the overlay, then scale the path, leaving the line width in pixels.
+        let size = display.width > 0 && display.height > 0 ? display : CGSize(width: w, height: h)
+        let toFrame = CGAffineTransform(translationX: 0, y: h).scaledBy(x: w / size.width, y: -h / size.height)
+        let ink = CGMutablePath()
+        for stroke in strokes {
+            let points = stroke.points.map { CGPoint(x: $0.x * size.width, y: $0.y * size.height) }
+            ink.addPath(InkPath.smoothed(points), transform: toFrame)
+        }
+        if ink.isEmpty && pins.isEmpty { return frame }
+        guard let context = context(width: width, height: height) else { return nil }
         context.draw(frame, in: CGRect(x: 0, y: 0, width: w, height: h))
-        let line = max(4, w / 400)
-        context.setStrokeColor(marker)
-        context.setLineWidth(line)
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
-        for stroke in drawableStrokes {
-            context.beginPath()
-            for (index, point) in stroke.points.enumerated() {
-                let place = CGPoint(x: point.x * w, y: (1 - point.y) * h)
-                if index == 0 { context.move(to: place) } else { context.addLine(to: place) }
-            }
+        if !ink.isEmpty {
+            context.setStrokeColor(marker)
+            context.setLineWidth(max(4, w / 400))
+            context.setLineCap(.round)
+            context.setLineJoin(.round)
+            context.addPath(ink)
             context.strokePath()
         }
         let radius = max(14, w / 110)

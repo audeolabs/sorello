@@ -320,12 +320,10 @@ private final class InkView: NSView {
                 alpha = since <= 0 ? 1 : max(0, 1 - since / InkOverlayController.fade)
             }
             guard alpha > 0, Self.bounds(of: line).intersects(dirtyRect) else { continue }
-            let path = NSBezierPath()
+            let path = NSBezierPath(cgPath: InkPath.smoothed(line.points))
             path.lineWidth = 4
             path.lineCapStyle = .round
             path.lineJoinStyle = .round
-            path.move(to: line.points[0])
-            for point in line.points.dropFirst() { path.line(to: point) }
             marker.withAlphaComponent(alpha).setStroke()
             path.stroke()
         }
