@@ -5,6 +5,7 @@ import UIKit
 @MainActor
 final class KeyboardChrome: ObservableObject {
     @Published var isMenuOpen = false
+    @Published var punctuation: PunctuationOffer?
     /// The layout profile the trackpad uses in this field, for the menu's text-width choice.
     @Published var layout = FieldLayoutParameters.standard.defaultLayout
     /// Left-handed (`SorelloSettings.leftHanded`): the dictation controls mirrored to the bar's left. Read when the
@@ -147,6 +148,7 @@ struct DictationBarView: View {
     var onMenu: () -> Void
     /// Any other bar action also closes the menu.
     var onAction: () -> Void
+    var onPunctuation: (PunctuationOffer.Action, PunctuationOffer) -> Void
     /// A candidate of the strip was tapped.
     var onCandidate: (Int) -> Void
     /// The "Never correct" offer was tapped.
@@ -249,6 +251,12 @@ struct DictationBarView: View {
                 BarMiddleSlot(client: client, state: state, swipe: swipe, neverCorrect: neverCorrect,
                               dictionaryOffer: dictionaryOffer, controls: controls, layout: layout, height: height,
                               barHeight: barHeight, compact: compact, keyMetrics: keyMetrics, undoArriving: undoInFlight,
+                              punctuation: chrome.punctuation, onPunctuation: { action, shown in
+                                  guard !client.state.mode.isInProgress, client.state.notice == nil,
+                                        chrome.punctuation == shown else { return }
+                                  onAction()
+                                  onPunctuation(action, shown)
+                              },
                               onAction: onAction, onCandidate: onCandidate, onNeverCorrect: onNeverCorrect,
                               onAddToDictionary: onAddToDictionary)
                     .opacity(menuOpen || layout.middle.width < 1 ? 0 : 1)
@@ -357,6 +365,8 @@ private struct BarMiddleSlot: View {
     let compact: Bool
     let keyMetrics: KeyboardMetrics
     let undoArriving: Bool
+    let punctuation: PunctuationOffer?
+    let onPunctuation: (PunctuationOffer.Action, PunctuationOffer) -> Void
     let onAction: () -> Void
     let onCandidate: (Int) -> Void
     let onNeverCorrect: () -> Void
@@ -369,9 +379,13 @@ private struct BarMiddleSlot: View {
                                               dictionaryOffer: dictionaryOffer.offer != nil && state.hostAlive,
                                               candidates: swipe.strip != nil,
                                               dictationInProgress: state.mode.isInProgress, notice: state.notice != nil,
-                                              dictationUndoShown: state.canUndo && !state.mode.isInProgress)
+                                              dictationUndoShown: state.canUndo && !state.mode.isInProgress,
+                                              selectionActions: punctuation?.besideUndo == false)
         Group {
-            if middle == .neverCorrect, let offer = neverCorrect.offer {
+            if middle == .punctuation, let punctuation {
+                PunctuationControls(offer: punctuation, height: height, width: layout.middle.width, perform: onPunctuation)
+                    .barControl("punctuation", in: controls)
+            } else if middle == .neverCorrect, let offer = neverCorrect.offer {
                 NeverCorrectChip(word: offer.typed, height: height - 8) {
                     onAction()
                     onNeverCorrect()
@@ -396,7 +410,8 @@ private struct BarMiddleSlot: View {
             } else {
                 // While a dictation runs this is plain text: a notice, or "Open Sorello to start a session".
                 Middle(client: client, state: state, height: height - 8, controls: controls, layout: layout,
-                       undoArriving: undoArriving, onAction: onAction)
+                       undoArriving: undoArriving, punctuation: punctuation, onPunctuation: onPunctuation,
+                       onAction: onAction)
             }
         }
         // What it holds starts beside the menu button, in either hand.
@@ -419,6 +434,8 @@ private struct Middle: View {
     let layout: IslandLayout
     /// Cancel's × is on its way here to become Undo (`IslandBody`): the chip shows when it lands.
     let undoArriving: Bool
+    let punctuation: PunctuationOffer?
+    let onPunctuation: (PunctuationOffer.Action, PunctuationOffer) -> Void
     let onAction: () -> Void
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -426,7 +443,7 @@ private struct Middle: View {
 
     /// The middle's items, listed outwards from the menu button.
     private enum Item: Hashable {
-        case undo, insertLast, status
+        case undo, insertLast, punctuation, status
     }
 
     private var undoShown: Bool { state.canUndo && !state.mode.isInProgress }
@@ -442,7 +459,9 @@ private struct Middle: View {
                                                anchor: layout.middleStart == .left ? .leading : .trailing)
         // Beside Cancel the room is narrow: two short lines rather than a truncated one.
         let lines = state.mode.isInProgress ? 2 : 1
-        let items = (undoShown ? [Item.undo] : []) + (insertLastShown ? [Item.insertLast] : []) + [Item.status]
+        let showEndings = undoShown && punctuation?.besideUndo == true && !insertLastShown && state.notice == nil
+        let items = (undoShown ? [Item.undo] : []) + (insertLastShown ? [Item.insertLast] : [])
+            + [showEndings ? Item.punctuation : Item.status]
         HStack(spacing: 6) {
             // Outwards from the menu button: left to right, mirrored left-handed.
             ForEach(layout.leftToRight(fromMenu: items), id: \.self) { item in
@@ -466,6 +485,15 @@ private struct Middle: View {
                     .accessibilityIdentifier("sorello.insertLast")
                     .barControl("insertLast", in: controls)
                     .transition(arrival)
+                case .punctuation:
+                    if let punctuation {
+                        PunctuationControls(offer: punctuation, height: height + 8, width: 112, perform: onPunctuation)
+                            .frame(maxWidth: 112)
+                            .opacity(undoArriving ? 0 : 1)
+                            .allowsHitTesting(!undoArriving)
+                            .transition(arrival)
+                            .barControl("endings", in: controls)
+                    }
                 case .status:
                     statusView(status, lines: lines)
                 }

@@ -7,7 +7,9 @@ protocol TextDocument: AnyObject {
     var documentID: UUID? { get }
     var contextBefore: String? { get }
     var contextAfter: String? { get }
-    /// Text is selected (the selection's text is never read beyond whether it is empty).
+    var isSecure: Bool { get }
+    /// Only for a punctuation edit. UIKit may omit the middle of a selection.
+    var selectedText: String? { get }
     var hasSelection: Bool { get }
     func insertText(_ text: String)
     func deleteBackward()
@@ -78,6 +80,16 @@ final class EditingCore {
     private(set) var generation = 0
     private(set) var undo = UndoTracker()
     private(set) var correction = DictationCorrectionWatch()
+    private var selectionContext: SelectionContext?
+    private var dictatedContext: (view: SelectionContext, insertedAt: TimeInterval, lifetime: TimeInterval)?
+
+    /// The one-shot Undo expiry also retires a local dictation's fingerprint after selecting text.
+    var hasDictatedContext: Bool { dictatedContext != nil }
+
+    private func forgetSelectionEvidence() {
+        selectionContext = nil
+        dictatedContext = nil
+    }
     /// The contexts our own recent edits left, as hashes (no text is kept), oldest first.
     private var ownEdits: [(state: String, at: TimeInterval)] = []
 
@@ -91,6 +103,7 @@ final class EditingCore {
     func reset() {
         documentID = document.documentID
         invalidate()
+        observeSelectionContext()
     }
 
     /// The keyboard is hiding: forget the field and everything bound to it, at once.
@@ -110,11 +123,13 @@ final class EditingCore {
 
     /// An edit the current owner did not make: typing, a delete, a caret move by the trackpad.
     func userEdit() {
+        forgetSelectionEvidence()
         generation &+= 1
         undo.invalidate()
     }
 
     private func invalidate() {
+        forgetSelectionEvidence()
         generation &+= 1
         undo.invalidate()
         correction.end()
@@ -126,6 +141,12 @@ final class EditingCore {
     /// A `textDidChange` (`textChanged`) or `selectionDidChange` callback, arriving at `now`.
     func hostChanged(textChanged: Bool, now: TimeInterval) -> CallbackOutcome {
         let current = document.documentID
+        // UIKit sends textDidChange for a highlight alone. A caret report is an edit
+        // boundary. Two spaces can also be a missing paragraph in an apparent selection.
+        if textChanged, !document.hasSelection || document.selectedText?.contains("  ") == true {
+            forgetSelectionEvidence()
+        }
+        defer { observeSelectionContext() }
         guard let current, current == documentID else {
             documentID = current
             invalidate()
@@ -169,6 +190,7 @@ final class EditingCore {
     /// Call right after one of our own inserts or deletes: the context it left (read from the proxy,
     /// which shows our edits at once), so the host's report of it is never taken for an outside change.
     func recordOwnEdit(now: TimeInterval) {
+        forgetSelectionEvidence()
         ownEdits.removeAll { now - $0.at > Self.ownEditLifetime || now < $0.at }
         ownEdits.append((Self.state(before: document.contextBefore, after: document.contextAfter), now))
         if ownEdits.count > Self.ownEditLimit { ownEdits.removeFirst(ownEdits.count - Self.ownEditLimit) }
@@ -212,6 +234,69 @@ final class EditingCore {
             correction.start(requestID: requestID, inserted: text, contextBefore: before, contextAfter: after,
                              documentID: documentID, at: now)
         }
+        // Keep the exact insertion including fitted spaces. A prefix or suffix of a repeated
+        // sentence cannot establish completeness. The correction watch can outlive this evidence.
+        if !document.isSecure, documentID != nil, !text.hasSuffix("\n"),
+           let view = SelectionContext(before: before ?? "", selection: text, after: after ?? "", dictation: true) {
+            dictatedContext = (view, now, correction.isWatching ? DictationCorrectionWatch.lifetime : UndoTracker.window)
+        }
+    }
+
+    // MARK: Punctuation
+
+    private func observeSelectionContext() {
+        guard currentDocumentID != nil, !document.isSecure, adjustments?.isActive != true, !undo.isUndoing else {
+            forgetSelectionEvidence()
+            return
+        }
+        let selected = document.selectedText ?? ""
+        // Keep the last independent observation as the handles move. A selection containing
+        // punctuation must never become evidence for itself, even on repeated callbacks.
+        guard selected.utf16.count <= SelectionContext.limit,
+              selected.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "'" || $0 == "’" }) else { return }
+        selectionContext = SelectionContext(before: document.contextBefore ?? "", selection: selected,
+                                            after: document.contextAfter ?? "")
+    }
+
+    private func punctuationEdit(now: TimeInterval) -> PunctuationEdit? {
+        guard currentDocumentID != nil, !document.isSecure, adjustments?.isActive != true,
+              !undo.isUndoing else { return nil }
+        if let selected = document.selectedText, !selected.isEmpty {
+            let before = document.contextBefore ?? "", after = document.contextAfter ?? ""
+            return PunctuationEdit(selected, besideUndo: false, before: before, after: after, generation: generation) {
+                guard let view = SelectionContext(before: before, selection: selected, after: after, dictation: true)
+                else { return false }
+                if selected.utf16.count <= SelectionContext.limit, view == selectionContext { return true }
+                guard let saved = dictatedContext, (0..<saved.lifetime).contains(now - saved.insertedAt) else { return false }
+                return saved.view == view
+            }
+        }
+        guard let text = undo.insertion?.text, text.hasSuffix(".") || text.hasSuffix(". "),
+              canUndo(now: now), let before = document.contextBefore else { return nil }
+        let suffix = text.hasSuffix(". ") ? ". " : "."
+        guard before.hasSuffix(suffix), !text.dropLast(suffix.count).hasSuffix(".") else { return nil }
+        return PunctuationEdit(suffix, besideUndo: true, before: String(before.dropLast(suffix.count)),
+                               after: document.contextAfter ?? "", generation: generation)
+    }
+
+    func punctuation(now: TimeInterval) -> PunctuationOffer? { punctuationEdit(now: now)?.offer }
+
+    func applyPunctuation(_ action: PunctuationOffer.Action, shown: PunctuationOffer, now: TimeInterval) -> Bool {
+        guard let edit = punctuationEdit(now: now), edit.offer == shown,
+              let replacement = edit.replacement(for: action) else { return false }
+        if shown.besideUndo {
+            guard let mark = action.mark, !document.hasSelection else { return false }
+            generation &+= 1
+            for _ in replacement { document.deleteBackward() }
+            document.insertText(replacement)
+            undo.changeEnding(to: mark, generation: generation)
+        } else {
+            userEdit()
+            document.insertText(replacement)
+        }
+        recordOwnEdit(now: now)
+        correction.activity(at: now)
+        return true
     }
 
     // MARK: Dictation corrections
@@ -223,6 +308,7 @@ final class EditingCore {
 
     /// Another dictation starts, or the offer was accepted: the watch ends.
     func endCorrectionWatch() {
+        dictatedContext = nil
         correction.end()
     }
 
@@ -230,6 +316,7 @@ final class EditingCore {
     /// gesture runs: that is activity).
     func serviceCorrection(now: TimeInterval) {
         correction.expire(now: now)
+        expireSelectionEvidence(now: now)
         guard let due = correction.checkDue, now >= due else { return }
         guard adjustments?.isActive != true else { return correction.activity(at: now) }
         correction.check(documentID: currentDocumentID, before: document.contextBefore, after: document.contextAfter,
@@ -260,7 +347,14 @@ final class EditingCore {
         return run(nextUndoStep(now: now), now: now)
     }
 
+    private func expireSelectionEvidence(now: TimeInterval) {
+        if let saved = dictatedContext, !(0..<saved.lifetime).contains(now - saved.insertedAt) {
+            dictatedContext = nil
+        }
+    }
+
     func expireUndo(now: TimeInterval) {
+        expireSelectionEvidence(now: now)
         undo.expire(now: now)
     }
 

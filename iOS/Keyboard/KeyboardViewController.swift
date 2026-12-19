@@ -117,7 +117,10 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
         keyArea.inputModeController = self
         keyArea.keyHapticsAllowed = { [weak self] in self?.client.keyHapticsAllowed ?? false }
         input.onTrackpadChange = { [weak self] active in self?.trackpadChanged(active) }
-        input.onUndoAvailabilityChanged = { [weak self] in self?.client.publishUndoState() }
+        input.onUndoAvailabilityChanged = { [weak self] in
+            self?.client.publishUndoState()
+            self?.refreshPunctuation()
+        }
         input.trackpadMultipliers = { [weak self] in self?.cursorMultipliers ?? (1, 1) }
         input.onTouchRateMeasured = { [weak self] rate, scale in self?.recordTouchRate(rate, scale: scale) }
         input.fieldLayout = { [weak self] in self?.layoutForGesture() ?? FieldLayoutParameters.standard.defaultLayout }
@@ -136,7 +139,11 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
             // Only with Full Access, which the watch needed to start (ARCHITECTURE.md, "Dictation corrections").
             dictionaryOffer.show(hasFullAccess ? input.correctionOffer : nil)
         }
-        input.onTextMayHaveChanged = { [weak self] in self?.updateReturnKey() }
+        input.onTextMayHaveChanged = { [weak self] in
+            guard let self else { return }
+            updateReturnKey()
+            if chrome.punctuation != nil { refreshPunctuation() }
+        }
         // Swipe typing comes on once its bundle has loaded off the main thread.
         input.loadSwipeEngine()
 
@@ -145,6 +152,9 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
             controls: barControls,
             onMenu: { [weak self] in self?.setMenu(visible: self?.chrome.isMenuOpen != true) },
             onAction: { [weak self] in self?.setMenu(visible: false) },
+            onPunctuation: { [weak self] action, shown in
+                self?.input.applyPunctuation(action, shown: shown)
+            },
             onCandidate: { [weak self] index in self?.input.chooseSwipeCandidate(at: index) },
             onNeverCorrect: { [weak self] in self?.input.acceptNeverCorrect() },
             onAddToDictionary: { [weak self] in
@@ -281,6 +291,11 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
         readField()
     }
 
+    private func refreshPunctuation() {
+        let next = input.punctuation
+        if chrome.punctuation != next { chrome.punctuation = next }
+    }
+
     private func documentDidChange() {
         let proxy = textDocumentProxy
         client.documentChanged(to: proxy.documentIdentifierIfAvailable)
@@ -404,7 +419,10 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
             fieldProfile.gestureEnded()
             updateLayoutReadout()
         }
-        if active { setMenu(visible: false) }
+        if active {
+            setMenu(visible: false)
+            chrome.punctuation = nil
+        }
         UIView.animate(withDuration: 0.15) { self.bar?.view.alpha = active ? 0.3 : 1 }
         guard active, client.hapticsAllowed else { return }
         let haptics = trackpadHaptics ?? UIImpactFeedbackGenerator(style: .light, view: view)
@@ -478,6 +496,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardTextTarget {
 
     func dictationStarting() {
         input.endCorrectionWatch()
+        refreshPunctuation()
     }
 
     func localDictationStarted() {
