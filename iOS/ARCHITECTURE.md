@@ -2829,8 +2829,8 @@ unchanged and always wins.
 ### Top row
 
 `DictationBarView` (SwiftUI) renders `KeyboardDictationClient.state`, the
-candidate strip and the "Never correct" offer only, so typing re-renders it
-only when the strip's words change (suggestions while a word is typed). It reports its controls' frames to the key area, which takes
+candidate strip, punctuation actions and correction offers. The bar sees
+which punctuation actions are available, never the selection itself. It reports its controls' frames to the key area, which takes
 every other point of the bar
 ([Reach and touch regions](#reach-and-touch-regions)).
 
@@ -3075,7 +3075,8 @@ every other point of the bar
   ([Dictation corrections](#dictation-corrections)). None covers
   dictation's own UI (`BarMiddleContent`): while a dictation is starting,
   recording, transcribing or waiting for the model, while a notice is up,
-  or while its Undo chip shows, the middle stays dictation's.
+  or while its Undo chip shows, the middle stays dictation's. See also
+  [Punctuation in the top row](#punctuation-in-the-top-row).
 - The status line describes and never instructs (a tap on it types the
   top-row key under it). Its ink is the system's secondary text in dark
   mode (about 6:1); on the light keyboard, where that measures 3.1:1
@@ -3339,7 +3340,7 @@ The highlighted candidate's text reaches 4.5:1 on its pill.
 Everything here is Foundation-only (plus Accelerate for the tap and word
 models and the in-keyboard dictation's audio), pure where possible, and tested on the Mac through the same entry points the UIKit layer calls. Context read from the
 proxy (`documentContextBeforeInput`, `documentContextAfterInput`,
-`documentIdentifier`, whether text is selected) is held in memory only, never
+`documentIdentifier`, selection for punctuation) is held in memory only, never
 stored, logged or transmitted, and dropped when the operation ends or the
 keyboard hides.
 
@@ -3804,6 +3805,58 @@ Values measured on Apple's keyboard (`DeleteRepeatParameters`):
 - Measured: neither UIKit nor WKWebView reports the keyboard's own inserts
   and deletes, so in practice every callback resets the shift and spacing
   timing.
+
+### Punctuation in the top row
+
+- In an idle keyboard, a selection can replace the suggestions in the
+  middle with monochrome actions. A comma in a delete key removes commas,
+  two inward arrows pointing at a dot join sentences,
+  and plain marks replace the selected ending. AA uppercases the whole
+  selection and aa lowercases it, using Unicode casing. Omit no-ops. When
+  both would leave less than 36 pt per action, Aa opens those two choices
+  and a back button in the same row. Menu,
+  Start, notices and a running dictation keep their places.
+- Preserve spacing, numeric commas, decimal points, ellipses, common
+  abbreviations and the final mark when joining. Join only at a single
+  sentence period before a space and another word. Lowercase the first
+  letter of that word if plainly capitalized, preserving I, its contractions
+  and words with other capitals. Names with a single leading capital can
+  change too. Skip joins where the selection cuts through either
+  adjacent word. Leave the first sentence alone. Never edit a mark
+  outside the highlight. Replacing a selection inserts plain text once,
+  so mixed formatting may be lost.
+- The proxy can silently splice the first and last sentences of a selection
+  together. Length alone cannot rule that out. Reject line breaks, attachment
+  placeholders, incomplete characters and selections over 4096 UTF-8 bytes.
+  Treat internal sentence boundaries, double spaces (a blank-line splice
+  can look like this), and selections longer than 64 UTF-16 units as
+  needing evidence. There are two ways to check completeness.
+  First, for selections up to 64 UTF-16 units, the entire visible text
+  (before + selection + after) can match a previous view of that field with
+  a caret or one word selected. Keep only a process-local fingerprint of
+  at most 512 UTF-16 units, never the text. A longer selection cannot
+  supply its own evidence. A field change, hiding, a keyboard edit or a
+  secure field clears the fingerprint. In the iOS 26.5 simulator a
+  three-sentence selection of 65 units returned the same 10 units as a
+  complete short selection. The length cap alone proves nothing.
+  Second, the entire visible text can match a fingerprint taken at
+  insertion, including spaces at either end of the dictation and the
+  surrounding text. This check lasts up to 60 s for host dictations and
+  30 s for local ones. A partial match at either end is insufficient.
+  A keyboard edit or an outside text change invalidates both checks,
+  even while the dictionary correction watch continues. UIKit also sends
+  text callbacks for selection alone. With a new highlight keep the prior
+  evidence unless a double space makes that callback ambiguous. Never reconstruct missing words
+  or extend either deadline.
+  The proxy gives no independent guarantee of completeness.
+- After dictation, while Undo is available, offer ? and ! beside it for a
+  single final period, including before one trailing space. Replace only
+  that suffix and update what Undo owns, keeping the original expiry.
+  Typing a period alone never offers these actions.
+- Recheck the field, edit generation, context, selection and action on tap.
+  A stale control, secure field, active trackpad or running Undo edits nothing.
+  The bar receives actions and an in-memory fingerprint only. Selected
+  text lives only during computation or application of an edit.
 
 ### Undo last dictation
 
@@ -5961,7 +6014,10 @@ app reads only the count. The models are fixed.
    app that registers the scheme can receive the bounce.
 5. The keyboard reads `documentContextBeforeInput`,
    `documentContextAfterInput`, `documentIdentifier` and whether text is
-   selected in memory only, for spacing, result binding, shift, cursor
+   selected, plus the selection itself for punctuation and case actions
+   and a temporary fingerprint for checking short selections (see
+   [Punctuation in the top row](#punctuation-in-the-top-row)), in memory
+   only, for spacing, result binding, shift, cursor
    movement, word deletion, Undo, swipe insertion, predicting the next letter
    (soft key edges), correcting the word before the caret, predicting the
    next word (autocorrect), finding emoji (emoji search) and noticing a fix to

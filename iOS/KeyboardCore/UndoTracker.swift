@@ -66,6 +66,14 @@ struct UndoTracker: Equatable, Sendable {
                               documentID: documentID, generation: generation, insertedAt: time)
     }
 
+    /// A verified ending edit is still the same insertion, with the original anchors and deadline.
+    mutating func changeEnding(to mark: Character, generation: Int) {
+        guard var record = insertion, let period = record.text.lastIndex(of: ".") else { return }
+        record.text.replaceSubrange(period...period, with: [mark])
+        record.generation = generation
+        insertion = record
+    }
+
     /// Drops the text and anchors: any other edit, a focus change, hiding, or the end of the window.
     mutating func invalidate() {
         insertion = nil

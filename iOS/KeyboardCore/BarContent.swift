@@ -8,12 +8,15 @@ import Foundation
 enum BarMiddleContent: Equatable, Sendable {
     case neverCorrect
     case addToDictionary
+    case punctuation
     case candidates
     case dictation
 
     static func resolve(neverCorrectOffer: Bool, dictionaryOffer: Bool = false, candidates: Bool,
-                        dictationInProgress: Bool, notice: Bool, dictationUndoShown: Bool) -> BarMiddleContent {
+                        dictationInProgress: Bool, notice: Bool, dictationUndoShown: Bool,
+                        selectionActions: Bool = false) -> BarMiddleContent {
         guard !dictationInProgress, !notice, !dictationUndoShown else { return .dictation }
+        if selectionActions { return .punctuation }
         if neverCorrectOffer { return .neverCorrect }
         if dictionaryOffer { return .addToDictionary }
         return candidates ? .candidates : .dictation

@@ -5,6 +5,7 @@ enum BarContentTests {
     static var tests: [TestCase] {
         [
             ("dictationIsNeverHiddenByTheStripOrTheOffer", testDictationIsNeverHiddenByTheStripOrTheOffer),
+            ("punctuationYieldsToDictationAndNotices", testPunctuation),
             ("theDictionaryOfferSitsBelowNeverCorrect", testTheDictionaryOfferSitsBelowNeverCorrect),
             ("returnKeyFollowsEnablesReturnKeyAutomatically", testReturnKeyFollowsEnablesReturnKeyAutomatically),
             ("emojiRecentsAreNewestFirstAndBounded", testEmojiRecentsAreNewestFirstAndBounded),
@@ -12,6 +13,17 @@ enum BarContentTests {
             ("longCandidatesAreDroppedRatherThanShrunk", testLongCandidatesAreDroppedRatherThanShrunk),
             ("candidatesShareOneTextSize", testCandidatesShareOneTextSize),
         ]
+    }
+
+    private static func testPunctuation() {
+        func content(recording: Bool = false, notice: Bool = false, undo: Bool = false) -> BarMiddleContent {
+            BarMiddleContent.resolve(neverCorrectOffer: false, candidates: true, dictationInProgress: recording,
+                                      notice: notice, dictationUndoShown: undo, selectionActions: true)
+        }
+        TestSupport.expectEqual(content(), .punctuation)
+        TestSupport.expectEqual(content(recording: true), .dictation)
+        TestSupport.expectEqual(content(notice: true), .dictation)
+        TestSupport.expectEqual(content(undo: true), .dictation)
     }
 
     /// Dictation in progress, a notice, or dictation's Undo chip keep the middle, whatever the strip or offer.
