@@ -35,6 +35,9 @@ struct UndoTracker: Equatable, Sendable {
         var documentID: UUID
         var generation: Int
         var insertedAt: TimeInterval
+        // Stable across ending changes and word deletions, so a hold cannot follow a new insertion.
+        let originalGeneration: Int
+        var trimmed = false
     }
 
     enum Step: Equatable, Sendable {
@@ -63,7 +66,7 @@ struct UndoTracker: Equatable, Sendable {
         guard !text.isEmpty, let documentID else { return }
         insertion = Insertion(text: text, anchorBefore: String((contextBefore ?? "").suffix(Self.anchorLength)),
                               anchorAfter: String((contextAfter ?? "").prefix(Self.anchorLength)),
-                              documentID: documentID, generation: generation, insertedAt: time)
+                              documentID: documentID, generation: generation, insertedAt: time, originalGeneration: generation)
     }
 
     /// A verified ending edit is still the same insertion, with the original anchors and deadline.
@@ -71,6 +74,26 @@ struct UndoTracker: Equatable, Sendable {
         guard var record = insertion, let period = record.text.lastIndex(of: ".") else { return }
         record.text.replaceSubrange(period...period, with: [mark])
         record.generation = generation
+        insertion = record
+    }
+
+    /// The whole next word must be visible. Unlike Undo, a tap cannot progressively
+    /// discover the rest of a partly exposed word.
+    func lastWord(documentID: UUID?, generation: Int, before: String?, after: String?,
+                  now: TimeInterval) -> (id: Int, count: Int)? {
+        guard let insertion, remaining == nil, !insertion.text.hasSuffix("\n"),
+              owns(insertion, documentID: documentID, generation: generation, now: now) else { return nil }
+        let count = WordBoundaries.previousWord(before: insertion.text).graphemes
+        guard count > 0, Self.provenCount(of: insertion.text, insertion: insertion, before: before, after: after,
+                                         continuing: false) >= count else { return nil }
+        return (insertion.originalGeneration, count)
+    }
+
+    mutating func trimLastWord(_ count: Int, generation: Int) {
+        guard var record = insertion, record.text.count > count else { return invalidate() }
+        record.text.removeLast(count)
+        record.generation = generation
+        record.trimmed = true
         insertion = record
     }
 
@@ -138,7 +161,7 @@ struct UndoTracker: Equatable, Sendable {
     /// Whether to show Undo: the insertion is still owned (field, generation, window) and the
     /// context proves it is right before the caret.
     func isOffered(documentID: UUID?, generation: Int, before: String?, after: String?, now: TimeInterval) -> Bool {
-        guard let insertion, remaining == nil, owns(insertion, documentID: documentID, generation: generation, now: now)
+        guard let insertion, !insertion.trimmed, remaining == nil, owns(insertion, documentID: documentID, generation: generation, now: now)
         else { return false }
         return Self.provenCount(of: insertion.text, insertion: insertion, before: before, after: after,
                                 continuing: false) > 0

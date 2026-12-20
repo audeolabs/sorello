@@ -537,6 +537,7 @@ final class KeyboardInput: KeyAreaViewDelegate {
 
     /// The undo was made, used or ended: its timers follow, and Undo's availability is published.
     private func undoChanged() {
+        keyArea?.deletesWord = editor.core.dictatedWord(now: now) != nil
         if let insertion = editor.core.undo.insertion {
             if undoExpiry?.insertedAt != insertion.insertedAt { scheduleUndoExpiry(insertedAt: insertion.insertedAt) }
         } else {
@@ -551,7 +552,7 @@ final class KeyboardInput: KeyAreaViewDelegate {
             guard let self else { return }
             self.undoExpiry = nil
             self.editor.core.expireUndo(now: self.now + 0.001)
-            self.onUndoAvailabilityChanged?()
+            self.undoChanged()
         }
         undoExpiry = (timer, insertedAt)
     }
@@ -616,7 +617,8 @@ final class KeyboardInput: KeyAreaViewDelegate {
         // Measured on device: the first deletion comes 0.12 s after touch-down (or at release, if
         // sooner), and the repeats follow on the schedule from touch-down. The press is bound to this
         // field; every deletion it makes carries its token.
-        let press = deleteKey.began(at: timestamp, documentID: proxy?.documentIdentifierIfAvailable)
+        let press = deleteKey.began(at: timestamp, documentID: proxy?.documentIdentifierIfAvailable,
+                                    dictation: editor.core.dictatedWord(now: now)?.id)
         schedule(press.token, at: press.firstAt, pressedAt: timestamp)
     }
 
@@ -626,7 +628,7 @@ final class KeyboardInput: KeyAreaViewDelegate {
         endDeleteRepeat()
         guard let ended = deleteKey.ended(cancelled: cancelled, documentID: proxy?.documentIdentifierIfAvailable),
               ended.deleteOnce else { return }
-        editor.heldDelete(.character, field: ended.field, now: now)
+        editor.heldDelete(ended.unit, field: ended.field, now: now)
     }
 
     /// Schedules the press's next deletion `time` seconds after touch-down.
@@ -642,7 +644,11 @@ final class KeyboardInput: KeyAreaViewDelegate {
             endDeleteRepeat()
             return
         }
-        editor.heldDelete(fired.unit, field: fired.field, now: now)
+        guard editor.heldDelete(fired.unit, field: fired.field, now: now) else {
+            deleteKey.cancel()
+            endDeleteRepeat()
+            return
+        }
         schedule(token, at: fired.nextAt, pressedAt: pressedAt)
     }
 

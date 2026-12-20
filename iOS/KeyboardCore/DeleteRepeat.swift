@@ -26,6 +26,7 @@ struct DeleteRepeat: Equatable, Sendable {
     enum Unit: Equatable, Sendable {
         case character
         case words(Int)
+        case dictatedWord(Int)
     }
 
     let parameters: DeleteRepeatParameters
@@ -68,6 +69,7 @@ struct HeldDeleteKey: Equatable, Sendable {
         /// The field it began in; nil until one has been identified.
         var documentID: UUID?
         var pressedAt: TimeInterval
+        var dictation: Int?
         /// Deletions done so far: the first, then the repeats.
         var deletions = 0
 
@@ -92,10 +94,10 @@ struct HeldDeleteKey: Equatable, Sendable {
 
     /// Touch-down, in the field identified as `documentID` (nil while it connects): returns the press's
     /// token and when its first deletion is due (seconds after touch-down).
-    mutating func began(at time: TimeInterval, documentID: UUID?) -> (token: Int, firstAt: TimeInterval) {
+    mutating func began(at time: TimeInterval, documentID: UUID?, dictation: Int? = nil) -> (token: Int, firstAt: TimeInterval) {
         let token = nextToken
         nextToken += 1
-        press = Press(token: token, documentID: documentID, pressedAt: time)
+        press = Press(token: token, documentID: documentID, pressedAt: time, dictation: dictation)
         return (token, schedule.firstDeletion)
     }
 
@@ -108,6 +110,13 @@ struct HeldDeleteKey: Equatable, Sendable {
             press = nil
             return nil
         }
+        if let id = current.dictation {
+            let next = schedule.firstDeletion + schedule.parameters.initialDelay
+                + Double(current.deletions) * schedule.parameters.wordInterval
+            current.deletions += 1
+            press = current
+            return (.dictatedWord(id), current.documentID, next)
+        }
         let unit: DeleteRepeat.Unit = current.deletions == 0 ? .character : schedule.repeatAt(current.deletions).unit
         current.deletions += 1
         press = current
@@ -117,11 +126,12 @@ struct HeldDeleteKey: Equatable, Sendable {
     /// The touch ended while the keyboard serves `documentID`. Returns the press's field and whether to
     /// delete once now: a release before the first deletion, unless another identified field is
     /// current. A cancellation never deletes.
-    mutating func ended(cancelled: Bool, documentID: UUID?) -> (field: UUID?, deleteOnce: Bool)? {
+    mutating func ended(cancelled: Bool, documentID: UUID?) -> (field: UUID?, deleteOnce: Bool, unit: DeleteRepeat.Unit)? {
         guard var current = press else { return nil }
         press = nil
         let sameField = current.bind(to: documentID)
-        return (current.documentID, !cancelled && current.deletions == 0 && sameField)
+        return (current.documentID, !cancelled && current.deletions == 0 && sameField,
+                current.dictation.map(DeleteRepeat.Unit.dictatedWord) ?? .character)
     }
 
     /// The keyboard is hiding: the press ends, deleting nothing.

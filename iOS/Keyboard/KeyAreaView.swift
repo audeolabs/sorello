@@ -340,6 +340,10 @@ final class KeyAreaView: UIView {
         if UIAccessibility.isVoiceOverRunning { UIAccessibility.post(notification: .layoutChanged, argument: nil) }
     }
 
+    var deletesWord = false {
+        didSet { if deletesWord != oldValue { relabel() } }
+    }
+
     private func relabel() {
         let compact = isCompact
         // Bold Text makes the captions bold, as on Apple's keyboard.
@@ -360,7 +364,7 @@ final class KeyAreaView: UIView {
                 // Caps lock is a state that stays: the accent key, like an action key.
                 view.configure(title: nil, symbol: symbol, font: wordFont, weight: symbolWeight, prominent: shift == .capsLock)
             case .delete:
-                view.configure(title: nil, symbol: "delete.left", font: wordFont, weight: symbolWeight)
+                view.configure(title: nil, symbol: deletesWord ? "delete.left.fill" : "delete.left", font: wordFont, weight: symbolWeight)
             case .space:
                 view.configure(title: nil, symbol: nil, font: wordFont, weight: symbolWeight)
             case .returnKey:
@@ -792,7 +796,7 @@ final class KeyAreaView: UIView {
                 element.accessibilityValue = shift == .capsLock ? "Caps lock" : (shift == .once ? "On" : nil)
                 element.accessibilityIdentifier = "sorello.shift"
             case .delete:
-                element.accessibilityLabel = "Delete"
+                element.accessibilityLabel = deletesWord ? "Delete word" : "Delete"
                 element.accessibilityIdentifier = "sorello.delete"
             case .space:
                 element.accessibilityLabel = "Space"

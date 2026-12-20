@@ -24,6 +24,9 @@ enum KeyboardEditorTests {
             ("keyInsideAClusterIsUndoneByOneDelete", testKeyInsideAClusterIsUndoneByOneDelete),
             ("keysAfterReturnFollowTheFocus", testKeysAfterReturnFollowTheFocus),
             ("hidingLosesNothingTyped", testHidingLosesNothingTyped),
+            ("deleteDictatedWords", testDeleteDictatedWords),
+            ("holdStopsAtDictation", testHoldStopsAtDictation),
+            ("dictationDeleteLosesOwnership", testDictationDeleteLosesOwnership),
             ("dictationIsInsertedAtOnce", testDictationIsInsertedAtOnce),
             ("outsideCaretTapResetsDoubleSpace", testOutsideCaretTapResetsDoubleSpace),
             ("newFieldsFirstLetterIsCasedFromItsText", testNewFieldsFirstLetterIsCasedFromItsText),
@@ -456,6 +459,80 @@ enum KeyboardEditorTests {
         TestSupport.expectEqual(gesture.document.text, "Alpha beta ga saidmma")
         gesture.hide()
         TestSupport.expectEqual(gesture.document.text, "Alpha beta ga saidmma")
+    }
+
+    private static func testDeleteDictatedWords() {
+        let h = KeyboardHarness(FakeTextHost(text: "Keep", model: .uikit))
+        h.editor.insertDictation(" we don’t owe 1,500. ", now: h.time)
+        guard let offer = h.editor.punctuation(now: h.time) else { return TestSupport.expect(false, "no ending") }
+        h.editor.applyPunctuation(.question, shown: offer, now: h.time)
+        h.tap(.delete)
+        TestSupport.expectEqual(h.document.text, "Keep we don’t owe")
+        TestSupport.expect(!h.editor.canUndo(now: h.time), "partial deletion left Undo")
+        h.press(.delete) // VoiceOver
+        TestSupport.expectEqual(h.document.text, "Keep we don’t")
+        h.tap(.delete)
+        TestSupport.expectEqual(h.document.text, "Keep we")
+        h.tap(.delete)
+        TestSupport.expectEqual(h.document.text, "Keep")
+        h.tap(.delete)
+        TestSupport.expectEqual(h.document.text, "Kee")
+    }
+
+    private static func testHoldStopsAtDictation() {
+        let h = KeyboardHarness(FakeTextHost(text: "Keep "))
+        h.editor.insertDictation("this last part.", now: h.time, watching: UUID())
+        let key = h.touchDown(.delete)
+        h.frames(20)
+        TestSupport.expectEqual(h.document.text, "Keep this last")
+        h.frames(65)
+        TestSupport.expectEqual(h.document.text, "Keep this")
+        h.frames(400)
+        h.touchUp(key)
+        TestSupport.expectEqual(h.document.text, "Keep ")
+        let next = KeyboardHarness(FakeTextHost(text: "Keep"))
+        next.editor.insertDictation(" this word", now: next.time)
+        let held = next.touchDown(.delete)
+        next.frames(20)
+        next.editor.insertDictation(" new words", now: next.time)
+        next.frames(120)
+        next.touchUp(held)
+        TestSupport.expectEqual(next.document.text, "Keep this new words")
+    }
+
+    private static func testDictationDeleteLosesOwnership() {
+        func dictated() -> KeyboardHarness {
+            let h = KeyboardHarness(FakeTextHost(text: ""))
+            h.editor.insertDictation("First second.", now: h.time)
+            return h
+        }
+        let typed = dictated()
+        typed.tap(.delete)
+        typed.type("xy")
+        typed.tap(.delete)
+        TestSupport.expectEqual(typed.document.text, "Firstx")
+        let moved = dictated()
+        moved.document.host.moveCaret(to: 5)
+        moved.document.report(after: 1)
+        moved.frame()
+        moved.tap(.delete)
+        TestSupport.expectEqual(moved.document.text, "Firs second.")
+        let stale = dictated()
+        let held = stale.touchDown(.delete)
+        stale.document.host.moveCaret(to: 5)
+        stale.frames(110)
+        stale.touchUp(held)
+        TestSupport.expectEqual(stale.document.text, "First second.")
+        let expired = dictated()
+        expired.frames(3500)
+        expired.tap(.delete)
+        expired.frames(120)
+        expired.tap(.delete)
+        TestSupport.expectEqual(expired.document.text, "Firs")
+        let clipped = KeyboardHarness(FakeTextHost(text: "Keep", window: 17))
+        clipped.editor.insertDictation(" supercalifragilistic.", now: clipped.time)
+        clipped.tap(.delete)
+        TestSupport.expectEqual(clipped.document.text, "Keep supercalifragilistic")
     }
 
     // MARK: Shift and double space
@@ -929,8 +1006,8 @@ final class KeyboardHarness {
             perform(model.holdElapsed(id))
         }
         if let due = deleteDue, due.at <= time {
-            if let fired = deleteKey.fire(token: due.token, documentID: document.documentID) {
-                editor.heldDelete(fired.unit, field: fired.field, now: time)
+            if let fired = deleteKey.fire(token: due.token, documentID: document.documentID),
+               editor.heldDelete(fired.unit, field: fired.field, now: time) {
                 deleteDue = (due.token, due.pressedAt + fired.nextAt, due.pressedAt)
             } else {
                 deleteDue = nil
@@ -1082,13 +1159,14 @@ final class KeyboardHarness {
             case .typeDecided(let action, let x, let y, let field):
                 editor.press(action, field: field, at: time, now: time, point: TapPoint(x: x, y: y))
             case .beginDelete:
-                let press = deleteKey.began(at: time, documentID: document.documentID)
+                let press = deleteKey.began(at: time, documentID: document.documentID,
+                                            dictation: editor.core.dictatedWord(now: time)?.id)
                 deleteDue = (press.token, time + press.firstAt, time)
             case .endDelete(let cancelled):
                 deleteDue = nil
                 guard let ended = deleteKey.ended(cancelled: cancelled, documentID: document.documentID),
                       ended.deleteOnce else { break }
-                editor.heldDelete(.character, field: ended.field, now: time)
+                editor.heldDelete(ended.unit, field: ended.field, now: time)
             case .startHoldTimer(let id):
                 holdDue[id] = time + model.parameters.holdDuration
             case .cancelHoldTimer(let id):

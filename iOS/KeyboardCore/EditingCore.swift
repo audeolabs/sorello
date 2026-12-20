@@ -323,6 +323,24 @@ final class EditingCore {
                          hasSelection: document.hasSelection, now: now)
     }
 
+    func dictatedWord(now: TimeInterval) -> (id: Int, count: Int)? {
+        guard undo.insertion != nil, adjustments?.isActive != true, !document.isSecure,
+              !document.hasSelection else { return nil }
+        return undo.lastWord(documentID: currentDocumentID, generation: generation,
+                             before: document.contextBefore, after: document.contextAfter, now: now)
+    }
+
+    /// Recheck even on the first tick. Never let a failed word deletion turn into a character deletion.
+    func deleteDictatedWord(id: Int, now: TimeInterval) -> Bool {
+        guard let word = dictatedWord(now: now), word.id == id else { return false }
+        forgetSelectionEvidence()
+        generation &+= 1
+        undo.trimLastWord(word.count, generation: generation)
+        for _ in 0 ..< word.count { document.deleteBackward() }
+        recordOwnEdit(now: now)
+        return true
+    }
+
     func canUndo(now: TimeInterval) -> Bool {
         guard adjustments?.isActive != true, !document.hasSelection else { return false }
         return undo.isOffered(documentID: currentDocumentID, generation: generation, before: document.contextBefore,
