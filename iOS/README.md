@@ -461,7 +461,11 @@ dev builds.
   - Faster swipes travel further.
   - Diagnostics → Cursor has sensitivity and acceleration sliders for tuning
     against Apple's keyboard.
-- **Delete:** hold to repeat; after about 2.5 s it deletes whole words.
+- **Delete:** after dictation, a filled Delete key removes one word with
+  its punctuation. Hold to keep deleting words up to the start of the
+  dictation. Typing, moving the cursor or waiting 30 seconds restores
+  normal Delete. With the ordinary key, hold to repeat and after about
+  2.5 seconds it deletes whole words.
 - Apple's own globe and dictation microphone below the keyboard belong to iOS
   and cannot be replaced. Turning off Settings → General → Keyboard → Enable
   Dictation hides Apple's microphone system-wide.

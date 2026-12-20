@@ -459,6 +459,10 @@ final class KeyboardEditor {
     /// field identified when the key was pressed (nil if none was). `point`: a letters-layer tap's
     /// touch-down point, recorded with the character it types for autocorrect.
     func press(_ action: KeyAction, field: UUID?, at timestamp: TimeInterval, now: TimeInterval, point: TapPoint? = nil) {
+        if action == .delete, let id = core.dictatedWord(now: now)?.id {
+            heldDelete(.dictatedWord(id), field: field, now: now)
+            return
+        }
         // Whatever the key did, the strip then follows the word being typed, or predicts the next.
         defer {
             refreshTypingSuggestions()
@@ -552,7 +556,8 @@ final class KeyboardEditor {
     /// One deletion of the held delete key, pressed in `field` (nil if none was identified).
     /// While the strip shows, the first deletion (a tap, or a held delete's first) removes the whole
     /// swiped word instead; the strip closes, so repeats are the usual ones.
-    func heldDelete(_ unit: DeleteRepeat.Unit, field: UUID?, now: TimeInterval) {
+    @discardableResult
+    func heldDelete(_ unit: DeleteRepeat.Unit, field: UUID?, now: TimeInterval) -> Bool {
         defer {
             refreshTypingSuggestions()
             syncContextWatch(now: now, notifyIfArmed: true)
@@ -566,26 +571,37 @@ final class KeyboardEditor {
         autoSpace = nil
         neverCorrectOffer = nil
         observeShownSwipeEdits(now: now)
-        if revertCorrection(field: field, now: now) { return }
-        if deleteSwipedWord(field: field, now: now) { return }
+        if case .dictatedWord(let id) = unit {
+            let before = document.contextBefore
+            guard field == document.documentID, core.deleteDictatedWord(id: id, now: now) else {
+                onUndoChanged?()
+                return false
+            }
+            tail.forget()
+            typing.didDelete()
+            finishReplacement(before: before, now: now)
+            return core.undo.insertion != nil
+        }
+        if revertCorrection(field: field, now: now) { return true }
+        if deleteSwipedWord(field: field, now: now) { return true }
         swipe = nil
         type(field: field, now: now) { [self] before in
             var deleted = 0
             var text = before ?? ""
-            switch unit {
-            case .character:
-                deleted = 1
-            case .words(let count):
+            if case .words(let count) = unit {
                 for _ in 0 ..< max(count, 1) {
                     // One grapheme when nothing before the caret is visible (often a hidden line break).
                     let graphemes = max(WordBoundaries.previousWord(before: text).graphemes, 1)
                     deleted += graphemes
                     text = String(text.dropLast(graphemes))
                 }
+            } else {
+                deleted = 1
             }
             typing.didDelete()
             return (deleted, "")
         }
+        return true
     }
 
     /// Inserts dictated text, undoable, at once, in the field the proxy serves now (the caller has bound

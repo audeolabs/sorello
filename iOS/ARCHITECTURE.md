@@ -3772,7 +3772,23 @@ The views are touchable ("Touchable backgrounds",
 
 ### Delete key
 
-Values measured on Apple's keyboard (`DeleteRepeatParameters`):
+Immediately after inserting a dictation, Delete (including VoiceOver)
+removes one word at a time, with its attached punctuation and the spaces
+before it (`WordBoundaries`). A filled Delete key and “Delete word” label
+indicate this. Use only the inserted text, including any fitted spaces.
+The ending shortcuts keep this behavior. The first deletion ends Undo,
+but its anchors and original 30 s deadline still protect the remaining
+prefix. Recheck the field, generation and visible suffix before each word.
+Require proof of the entire word. No word mode for selections, secure
+fields, Return-ending insertions or unverified text. Typing, moving the
+caret, hiding or losing ownership ends word mode.
+
+A press bound to a dictation deletes once at lift or after 0.12 s, then
+after 0.50 s and every 0.354 s thereafter. Stop that press on losing
+proof or exhausting the insertion, even while held. A new press then
+uses the ordinary schedule.
+
+Ordinary values measured on Apple's keyboard (`DeleteRepeatParameters`):
 
 - The first deletion happens 0.12 s after touch-down, or at lift if that is
   sooner. A system-cancelled touch deletes nothing.
