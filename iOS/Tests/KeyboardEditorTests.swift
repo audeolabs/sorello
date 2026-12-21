@@ -24,6 +24,7 @@ enum KeyboardEditorTests {
             ("keyInsideAClusterIsUndoneByOneDelete", testKeyInsideAClusterIsUndoneByOneDelete),
             ("keysAfterReturnFollowTheFocus", testKeysAfterReturnFollowTheFocus),
             ("hidingLosesNothingTyped", testHidingLosesNothingTyped),
+            ("deleteDictatedEnding", testDeleteDictatedEnding),
             ("deleteDictatedWords", testDeleteDictatedWords),
             ("holdStopsAtDictation", testHoldStopsAtDictation),
             ("dictationDeleteLosesOwnership", testDictationDeleteLosesOwnership),
@@ -461,11 +462,43 @@ enum KeyboardEditorTests {
         TestSupport.expectEqual(gesture.document.text, "Alpha beta ga saidmma")
     }
 
+    private static func testDeleteDictatedEnding() {
+        for ending in [".", ",", "?", "!", ":", ";", "…", "...", "?!"] {
+            let h = KeyboardHarness(FakeTextHost(text: "Keep "))
+            h.editor.insertDictation("Wait, I don’t" + ending, now: h.time)
+            h.tap(.delete)
+            TestSupport.expectEqual(h.document.text, "Keep Wait, I don’t")
+            TestSupport.expect(!h.editor.canUndo(now: h.time), "punctuation deletion left Undo")
+            h.tap(.delete)
+            TestSupport.expectEqual(h.document.text, "Keep Wait, I")
+            h.tap(.delete)
+            h.tap(.delete)
+            TestSupport.expectEqual(h.document.text, "Keep ")
+        }
+        let middle = KeyboardHarness(FakeTextHost(text: "Next", caret: 0))
+        middle.editor.insertDictation("Pay 3.14. ", now: middle.time)
+        TestSupport.expectEqual(middle.editor.core.dictationDeletion(now: middle.time)?.kind, .punctuation)
+        middle.press(.delete) // VoiceOver
+        TestSupport.expectEqual(middle.document.text, "Pay 3.14 Next")
+        TestSupport.expectEqual(middle.editor.core.dictationDeletion(now: middle.time)?.kind, .word)
+        middle.tap(.delete)
+        TestSupport.expectEqual(middle.document.text, "Pay Next")
+        middle.tap(.delete)
+        TestSupport.expectEqual(middle.document.text, "Next")
+        TestSupport.expectEqual(middle.editor.core.dictationDeletion(now: middle.time)?.kind, nil)
+        let plain = KeyboardHarness(FakeTextHost(text: ""))
+        plain.editor.insertDictation("Pay 3.14", now: plain.time)
+        plain.tap(.delete)
+        TestSupport.expectEqual(plain.document.text, "Pay")
+    }
+
     private static func testDeleteDictatedWords() {
         let h = KeyboardHarness(FakeTextHost(text: "Keep", model: .uikit))
         h.editor.insertDictation(" we don’t owe 1,500. ", now: h.time)
         guard let offer = h.editor.punctuation(now: h.time) else { return TestSupport.expect(false, "no ending") }
         h.editor.applyPunctuation(.question, shown: offer, now: h.time)
+        h.tap(.delete)
+        TestSupport.expectEqual(h.document.text, "Keep we don’t owe 1,500 ")
         h.tap(.delete)
         TestSupport.expectEqual(h.document.text, "Keep we don’t owe")
         TestSupport.expect(!h.editor.canUndo(now: h.time), "partial deletion left Undo")
@@ -484,8 +517,10 @@ enum KeyboardEditorTests {
         h.editor.insertDictation("this last part.", now: h.time, watching: UUID())
         let key = h.touchDown(.delete)
         h.frames(20)
-        TestSupport.expectEqual(h.document.text, "Keep this last")
+        TestSupport.expectEqual(h.document.text, "Keep this last part")
         h.frames(65)
+        TestSupport.expectEqual(h.document.text, "Keep this last")
+        h.frames(42)
         TestSupport.expectEqual(h.document.text, "Keep this")
         h.frames(400)
         h.touchUp(key)
@@ -510,7 +545,7 @@ enum KeyboardEditorTests {
         typed.tap(.delete)
         typed.type("xy")
         typed.tap(.delete)
-        TestSupport.expectEqual(typed.document.text, "Firstx")
+        TestSupport.expectEqual(typed.document.text, "First secondx")
         let moved = dictated()
         moved.document.host.moveCaret(to: 5)
         moved.document.report(after: 1)
@@ -528,11 +563,14 @@ enum KeyboardEditorTests {
         expired.tap(.delete)
         expired.frames(120)
         expired.tap(.delete)
-        TestSupport.expectEqual(expired.document.text, "Firs")
+        TestSupport.expectEqual(expired.document.text, "First secon")
         let clipped = KeyboardHarness(FakeTextHost(text: "Keep", window: 17))
         clipped.editor.insertDictation(" supercalifragilistic.", now: clipped.time)
         clipped.tap(.delete)
         TestSupport.expectEqual(clipped.document.text, "Keep supercalifragilistic")
+        // The period was visible, but the next word extends beyond the proxy window.
+        clipped.tap(.delete)
+        TestSupport.expectEqual(clipped.document.text, "Keep supercalifragilisti")
     }
 
     // MARK: Shift and double space
@@ -1160,7 +1198,7 @@ final class KeyboardHarness {
                 editor.press(action, field: field, at: time, now: time, point: TapPoint(x: x, y: y))
             case .beginDelete:
                 let press = deleteKey.began(at: time, documentID: document.documentID,
-                                            dictation: editor.core.dictatedWord(now: time)?.id)
+                                            dictation: editor.core.dictationDeletion(now: time)?.id)
                 deleteDue = (press.token, time + press.firstAt, time)
             case .endDelete(let cancelled):
                 deleteDue = nil

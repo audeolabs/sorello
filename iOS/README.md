@@ -461,8 +461,9 @@ dev builds.
   - Faster swipes travel further.
   - Diagnostics → Cursor has sensitivity and acceleration sliders for tuning
     against Apple's keyboard.
-- **Delete:** after dictation, a filled Delete key removes one word with
-  its punctuation. Hold to keep deleting words up to the start of the
+- **Delete:** after dictation, tap once to remove ending punctuation
+  while keeping the last word. When the key is filled, each tap removes
+  a word. Holding follows the same steps and stops at the start of the
   dictation. Typing, moving the cursor or waiting 30 seconds restores
   normal Delete. With the ordinary key, hold to repeat and after about
   2.5 seconds it deletes whole words.

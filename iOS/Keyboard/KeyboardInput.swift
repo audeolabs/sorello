@@ -537,7 +537,7 @@ final class KeyboardInput: KeyAreaViewDelegate {
 
     /// The undo was made, used or ended: its timers follow, and Undo's availability is published.
     private func undoChanged() {
-        keyArea?.deletesWord = editor.core.dictatedWord(now: now) != nil
+        keyArea?.dictationDelete = editor.core.dictationDeletion(now: now)?.kind
         if let insertion = editor.core.undo.insertion {
             if undoExpiry?.insertedAt != insertion.insertedAt { scheduleUndoExpiry(insertedAt: insertion.insertedAt) }
         } else {
@@ -618,7 +618,7 @@ final class KeyboardInput: KeyAreaViewDelegate {
         // sooner), and the repeats follow on the schedule from touch-down. The press is bound to this
         // field; every deletion it makes carries its token.
         let press = deleteKey.began(at: timestamp, documentID: proxy?.documentIdentifierIfAvailable,
-                                    dictation: editor.core.dictatedWord(now: now)?.id)
+                                    dictation: editor.core.dictationDeletion(now: now)?.id)
         schedule(press.token, at: press.firstAt, pressedAt: timestamp)
     }
 
