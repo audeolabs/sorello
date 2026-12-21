@@ -77,21 +77,37 @@ struct UndoTracker: Equatable, Sendable {
         insertion = record
     }
 
-    /// The whole next word must be visible. Unlike Undo, a tap cannot progressively
-    /// discover the rest of a partly exposed word.
-    func lastWord(documentID: UUID?, generation: Int, before: String?, after: String?,
-                  now: TimeInterval) -> (id: Int, count: Int)? {
-        guard let insertion, remaining == nil, !insertion.text.hasSuffix("\n"),
-              owns(insertion, documentID: documentID, generation: generation, now: now) else { return nil }
-        let count = WordBoundaries.previousWord(before: insertion.text).graphemes
-        guard count > 0, Self.provenCount(of: insertion.text, insertion: insertion, before: before, after: after,
-                                         continuing: false) >= count else { return nil }
-        return (insertion.originalGeneration, count)
+    struct Deletion {
+        enum Kind { case punctuation, word }
+        let id: Int
+        let kind: Kind
+        let count: Int
+        let restoreSpace: Bool
     }
 
-    mutating func trimLastWord(_ count: Int, generation: Int) {
-        guard var record = insertion, record.text.count > count else { return invalidate() }
-        record.text.removeLast(count)
+    /// Only the original ending gets a step of its own. Once trimmed, a comma
+    /// exposed by deleting a word stays attached to the preceding word.
+    func nextDeletion(documentID: UUID?, generation: Int, before: String?, after: String?,
+                      now: TimeInterval) -> Deletion? {
+        guard let insertion, remaining == nil, !insertion.text.hasSuffix("\n"),
+              owns(insertion, documentID: documentID, generation: generation, now: now) else { return nil }
+        let text = insertion.text
+        let space = text.last == " " ? 1 : 0
+        let marks = insertion.trimmed ? 0 : text.dropLast(space).reversed().prefix { ".,;:!?…".contains($0) }.count
+        let count = marks > 0 ? marks + space : WordBoundaries.previousWord(before: text).graphemes
+        guard count > 0, Self.provenCount(of: text, insertion: insertion, before: before, after: after,
+                                         continuing: false) >= count else { return nil }
+        // Removing punctuation leaves spacing alone. A word takes its trailing
+        // space too, unless that would join the remaining text to the next word.
+        let keepSpace = space > 0 && (marks > 0 || !insertion.anchorAfter.isEmpty)
+        return Deletion(id: insertion.originalGeneration, kind: marks > 0 ? .punctuation : .word, count: count,
+                        restoreSpace: keepSpace && text.dropLast(count).last?.isWhitespace == false)
+    }
+
+    mutating func trim(_ deletion: Deletion, generation: Int) {
+        guard var record = insertion, record.text.count > deletion.count else { return invalidate() }
+        record.text.removeLast(deletion.count)
+        if deletion.restoreSpace { record.text.append(" ") }
         record.generation = generation
         record.trimmed = true
         insertion = record

@@ -26,7 +26,7 @@ struct DeleteRepeat: Equatable, Sendable {
     enum Unit: Equatable, Sendable {
         case character
         case words(Int)
-        case dictatedWord(Int)
+        case dictation(Int)
     }
 
     let parameters: DeleteRepeatParameters
@@ -115,7 +115,7 @@ struct HeldDeleteKey: Equatable, Sendable {
                 + Double(current.deletions) * schedule.parameters.wordInterval
             current.deletions += 1
             press = current
-            return (.dictatedWord(id), current.documentID, next)
+            return (.dictation(id), current.documentID, next)
         }
         let unit: DeleteRepeat.Unit = current.deletions == 0 ? .character : schedule.repeatAt(current.deletions).unit
         current.deletions += 1
@@ -131,7 +131,7 @@ struct HeldDeleteKey: Equatable, Sendable {
         press = nil
         let sameField = current.bind(to: documentID)
         return (current.documentID, !cancelled && current.deletions == 0 && sameField,
-                current.dictation.map(DeleteRepeat.Unit.dictatedWord) ?? .character)
+                current.dictation.map(DeleteRepeat.Unit.dictation) ?? .character)
     }
 
     /// The keyboard is hiding: the press ends, deleting nothing.

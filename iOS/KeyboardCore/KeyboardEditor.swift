@@ -459,8 +459,8 @@ final class KeyboardEditor {
     /// field identified when the key was pressed (nil if none was). `point`: a letters-layer tap's
     /// touch-down point, recorded with the character it types for autocorrect.
     func press(_ action: KeyAction, field: UUID?, at timestamp: TimeInterval, now: TimeInterval, point: TapPoint? = nil) {
-        if action == .delete, let id = core.dictatedWord(now: now)?.id {
-            heldDelete(.dictatedWord(id), field: field, now: now)
+        if action == .delete, let id = core.dictationDeletion(now: now)?.id {
+            heldDelete(.dictation(id), field: field, now: now)
             return
         }
         // Whatever the key did, the strip then follows the word being typed, or predicts the next.
@@ -571,9 +571,9 @@ final class KeyboardEditor {
         autoSpace = nil
         neverCorrectOffer = nil
         observeShownSwipeEdits(now: now)
-        if case .dictatedWord(let id) = unit {
+        if case .dictation(let id) = unit {
             let before = document.contextBefore
-            guard field == document.documentID, core.deleteDictatedWord(id: id, now: now) else {
+            guard field == document.documentID, core.deleteDictationStep(id: id, now: now) else {
                 onUndoChanged?()
                 return false
             }
