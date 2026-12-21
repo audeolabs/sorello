@@ -14,7 +14,8 @@ private final class ProxyDocument: TextDocument, TrackpadHost {
     nonisolated var documentID: UUID? { MainActor.assumeIsolated { proxy?.documentIdentifierIfAvailable } }
     nonisolated var contextBefore: String? { MainActor.assumeIsolated { proxy?.documentContextBeforeInput } }
     nonisolated var contextAfter: String? { MainActor.assumeIsolated { proxy?.documentContextAfterInput } }
-    /// Only whether text is selected; the selection's text is not kept.
+    nonisolated var isSecure: Bool { MainActor.assumeIsolated { proxy?.isSecureTextEntry == true } }
+    nonisolated var selectedText: String? { MainActor.assumeIsolated { proxy?.selectedText } }
     nonisolated var hasSelection: Bool { MainActor.assumeIsolated { proxy?.selectedText?.isEmpty == false } }
 
     nonisolated func insertText(_ text: String) {
@@ -495,8 +496,20 @@ final class KeyboardInput: KeyAreaViewDelegate {
         correctionTimer = Timer.mainLoop(after: Self.correctionTick, repeats: true, tolerance: 0.05) { [weak self] timer in
             guard let self else { return timer.invalidate() }
             self.editor.serviceCorrection(now: self.now)
-            if !self.editor.isWatchingCorrection { self.updateCorrectionTimer() }
+            if !self.editor.isWatchingCorrection {
+                self.updateCorrectionTimer()
+                self.onUndoAvailabilityChanged?()
+            }
         }
+    }
+
+    var punctuation: PunctuationOffer? {
+        editor.punctuation(now: now)
+    }
+
+    func applyPunctuation(_ action: PunctuationOffer.Action, shown: PunctuationOffer) {
+        editor.applyPunctuation(action, shown: shown, now: now)
+        updateCorrectionTimer()
     }
 
     var canUndoLastDictation: Bool { editor.canUndo(now: now) }
@@ -546,7 +559,7 @@ final class KeyboardInput: KeyAreaViewDelegate {
     private func stopUndoTimers() {
         undoTimer?.invalidate()
         undoTimer = nil
-        if editor.core.undo.insertion == nil {
+        if editor.core.undo.insertion == nil, !editor.core.hasDictatedContext {
             undoExpiry?.timer.invalidate()
             undoExpiry = nil
         }

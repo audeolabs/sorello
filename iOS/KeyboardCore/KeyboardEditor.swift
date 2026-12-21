@@ -604,11 +604,7 @@ final class KeyboardEditor {
         tail.forget()
         let beforeDictation = document.contextBefore
         core.insertDictation(text, now: now, watching: requestID)
-        typing.resetTiming()
-        unconfirmedProxyBefore = document.contextBefore == beforeDictation ? .some(beforeDictation) : nil
-        syncContextWatch(now: now)
-        updateAutomaticShift()
-        onUndoChanged?()
+        finishReplacement(before: beforeDictation, now: now)
     }
 
     /// While `needsService`, every frame: the proxy may show an own edit only now, with no callback
@@ -622,6 +618,7 @@ final class KeyboardEditor {
         }
         if case .some(let stale) = unconfirmedProxyBefore, proxyBefore != stale {
             unconfirmedProxyBefore = nil
+            if core.undo.insertion != nil { onUndoChanged?() }
         }
         observeShownSwipeEdits(now: now)
         retryTypingSuggestions()
@@ -1502,6 +1499,37 @@ final class KeyboardEditor {
         return trackpad.begin(layout: layout, linePitch: linePitch, layoutWidth: layoutWidth)
     }
 
+    // MARK: Punctuation
+
+    func punctuation(now: TimeInterval) -> PunctuationOffer? {
+        appeared ? core.punctuation(now: now) : nil
+    }
+
+    func applyPunctuation(_ action: PunctuationOffer.Action, shown: PunctuationOffer, now: TimeInterval) {
+        guard appeared, !isBusy else { return }
+        let before = document.contextBefore
+        guard core.applyPunctuation(action, shown: shown, now: now) else {
+            onUndoChanged?()
+            return
+        }
+        parkedWord = nil
+        swipe = nil
+        pendingSpace = nil
+        autoSpace = nil
+        forgetWord()
+        tail.forget()
+        finishReplacement(before: before, now: now)
+        reportCorrectionOffer()
+    }
+
+    private func finishReplacement(before: String?, now: TimeInterval) {
+        unconfirmedProxyBefore = document.contextBefore == before ? .some(before) : nil
+        syncContextWatch(now: now)
+        typing.resetTiming()
+        updateAutomaticShift()
+        onUndoChanged?()
+    }
+
     // MARK: Undo
 
     func canUndo(now: TimeInterval) -> Bool {
@@ -1524,13 +1552,7 @@ final class KeyboardEditor {
 
     private func finishUndoStep(_ step: UndoTracker.Step, before: String?, now: TimeInterval) -> UndoTracker.Step {
         reportCorrectionOffer()
-        if step != .wait {
-            unconfirmedProxyBefore = document.contextBefore == before ? .some(before) : nil
-            syncContextWatch(now: now)
-            typing.resetTiming()
-            updateAutomaticShift()
-            onUndoChanged?()
-        }
+        if step != .wait { finishReplacement(before: before, now: now) }
         return step
     }
 

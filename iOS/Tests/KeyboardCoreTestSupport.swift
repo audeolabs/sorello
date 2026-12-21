@@ -432,6 +432,13 @@ final class FakeDocument: TextDocument, TrackpadHost {
     }
     var contextAfter: String? { host.context.after.isEmpty ? nil : host.context.after }
     var hasSelection: Bool { host.hasSelection }
+    /// UIKit can supply only the first and last sentences of a larger selection.
+    var isSecure = false
+    var reportedSelection: String?
+    var selectedText: String? {
+        guard host.hasSelection else { return nil }
+        return reportedSelection ?? (text as NSString).substring(with: NSRange(location: host.caret, length: host.selectionLength))
+    }
 
     /// Every `insertText` call, in order, as the host received it (one call per string).
     private(set) var insertions: [String] = []

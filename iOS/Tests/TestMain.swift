@@ -62,6 +62,7 @@ struct SorelloIOSTests {
             ("TypingRules", TypingRulesTests.tests),
             ("UndoTracker", UndoTrackerTests.tests),
             ("EditingCore", EditingCoreTests.tests),
+            ("Punctuation", PunctuationTests.tests),
             ("DictationCorrection", DictationCorrectionTests.tests),
             ("ExpectedDocument", ExpectedDocumentTests.tests),
             ("KeyboardEditor", KeyboardEditorTests.tests),
